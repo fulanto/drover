@@ -2929,6 +2929,32 @@ class RoutingOncallTests(InstallTestBase):
         self.assertIn("不显示 `preview`", ask)
         self.assertIn("之前的文字也不推", ask)
 
+    def test_rendered_block_has_readable_relay_rules(self) -> None:
+        """转达要让用户读一遍就能定：转达前先审有第 6 条（没按那几行写、缺来由、代价没查清的打回，不自己补、
+        不自己换成大白话再转）；"等你决定"第 6 条过了才转，先讲背景、再说每一项、然后是要定的事、最后才是选项，
+        要先讲背景的用文字；用户没看懂时不再弹提问框，先回答他问的那一句、再用文字从头讲"""
+        self.install_json("--host", "claude", *self.ws_args())
+        text = self.agents.read_text()
+        block = text[text.index(BEGIN):text.index(END)]
+        relay = block[block.index("## 追踪与转达"):block.index("## 派发约定")]
+        review = relay[relay.index("- **转达前先审**"):relay.index("- **等你决定**")]
+        sixth = next((line for line in review.splitlines() if line.strip().startswith("6. ")), "")
+        for phrase in ("用户读一遍能不能定", "来由 / 是什么 / 你要定的就是 / 选项 / 建议 / 答法", "在产品上是什么",
+                       "代价没查清", "打回", "不自己补", "换成大白话再转"):
+            self.assertIn(phrase, sixth)
+        decide = relay[relay.index("- **等你决定**"):relay.index("- **完成**")]
+        head = decide.splitlines()[0]
+        steps = ("第 6 条过了才转", "先背景", "再说每一项是什么", "你要定的就 N 件事", "最后是选项、建议、答法")
+        for step in steps:
+            self.assertIn(step, head)
+        order = [head.index(step) for step in steps]
+        self.assertEqual(order, sorted(order))
+        as_text = next(line for line in decide.splitlines() if "不用提问工具" in line)
+        self.assertIn("要先讲背景才能选", as_text)
+        lost = next((line for line in decide.splitlines() if line.strip().startswith("- **用户没看懂**")), "")
+        for phrase in ("不再弹提问框", "先直接回答他问的那一句", "用文字从头讲", "`drover prompt`", "不拿自己的推断讲"):
+            self.assertIn(phrase, lost)
+
     def test_rendered_block_has_board_rules(self) -> None:
         """主会话用 watch --main 追踪（Claude Code 放后台 Bash，Monitor 是退路），rollup 用 drover rollup 读，
         转达末尾附 board --pending，会话开始开看板分屏，问进度 / 飞书"看板"回 drover board，Codex 每条消息跑 board --json；

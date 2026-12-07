@@ -354,7 +354,7 @@ drover/
 ├── <slug>/                          # 一个任务一个目录（slug 不能和固定目录重名：pkg、src、bin、backups、baselines、locks、oncall-images、tools）
 │   ├── request.md                   # 主会话写的需求：你的原话、目标（复述）、标题（看板的任务列）、@仓库和参数、已知上下文
 │   ├── dispatch.md                  # 编排者的状态文件：目标、计划、每一步的 ID 和结果、最终汇报（history 从这里摘）
-│   ├── rollup.md                    # 一页汇报（≤ 40 行）：状态 / 标题 / 摘要 / 要你做 / 收尾 / 提醒 / 需要你决定 / 当前进度 / 结论
+│   ├── rollup.md                    # 一页汇报（"需要你决定"之外 ≤ 40 行）：状态 / 标题 / 摘要 / 要你做 / 收尾 / 提醒 / 需要你决定 / 当前进度 / 结论
 │   ├── orch.json                    # 编排者名、宿主（claude / codex）、default_kind（主会话的宿主，没写 --agent 的 worker 用它）、model / effort（任务默认，orch-start 给的或继承来的，没指定是 null；同宿主的 worker、复审、子编排者不传时继承）、tab / pane、resume_reported_session（报给 herdr 的续命令用的会话 ID，没报是 null，后台维护会改它）、retired_names（这个任务换下来的编排者名，一个列表：换编排者（resume）名字变了时把前任的名字加进去，连着换几次累积，同名再起不记；这些名字仍归这个任务——旧编排者在关 tab 之前还活着，不能落回更早的同名任务——但不拿去对活 agent，之后有更新的任务再用这个名字就归它），orch-status 靠它；orch-start 起 agent 之前写、起不来就恢复原样；几个任务的编排者同名时，活着的那个算修改时间最新的那份的
 │   ├── main-seen.json               # 主会话读过的那一版 rollup（内容哈希、规范化后的行、读的时间），主会话跑 drover rollup 时写（别人跑不写），判断未读靠它
 │   ├── main-watch.json              # watch --main 报过的事和报的时间（rollup、弹框指纹：仍未读 / 还在的 10 分钟后再报；api-error、gone、停住的起点），重挂不重报

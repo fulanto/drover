@@ -8,7 +8,7 @@
 
 1. 用 Write 写 `~/.drover/<上层 slug>-<仓库>/request.md`：用户原话（从你的 request.md 原样抄）；"目标"：开头是用户的目标，后面接这个仓库要做成的事；这个仓库的条目和范围；你定下的跨仓约定（接口字段、发布顺序、迁移先后）；不做什么。
 2. 启动：`drover orch-start --slug <上层 slug>-<仓库> --name orch-<缩写>-<仓库缩写> --parent <上层 slug> --request-file <上一步的文件> --args "@<仓库> <用户写的参数>"`。脚本会在你的状态文件里追加一行子编排者的记录，在子任务目录写 `parent.json`。
-3. 用 watch 把子编排者和你自己的 worker 一起追踪。它变成 done / idle，或者 watch 报它的 `rollup:<状态>` 事件时（它写完 rollup 可能还挂着 watch 盯自己的 worker，这时状态行是 `waiting-background(N)`，只有 rollup 事件会叫醒你），读它的 `rollup.md`（直接读文件，或者 `drover rollup --slug <子 slug>` 都行；看别的任务的 rollup 也一样。`drover rollup` 只有主会话读才记成已读，你读不会让主会话漏转，输出开头会多一行"不是主会话，没记已读"）：能定的事你直接定，用 `drover prompt --name <子编排者>` 回复；要用户定的，写进你自己的 rollup 交给用户。你的 rollup 里只写汇总，不转贴子编排者的原文。
+3. 用 watch 把子编排者和你自己的 worker 一起追踪。它变成 done / idle，或者 watch 报它的 `rollup:<状态>` 事件时（它写完 rollup 可能还挂着 watch 盯自己的 worker，这时状态行是 `waiting-background(N)`，只有 rollup 事件会叫醒你），读它的 `rollup.md`（直接读文件，或者 `drover rollup --slug <子 slug>` 都行；看别的任务的 rollup 也一样。`drover rollup` 只有主会话读才记成已读，你读不会让主会话漏转，输出开头会多一行"不是主会话，没记已读"）：能定的事你直接定，用 `drover prompt --name <子编排者>` 回复；要用户定的，写进你自己的 rollup 交给用户（照主干"需要你决定这样写"；子编排者没写来由、代价的，打回它补，你没读它那个仓库的代码）。你的 rollup 里只写汇总，不转贴子编排者的原文。
 4. 用户要求提交推送之后（integrate.md 的前提，没要求就不发），按跨仓推送顺序逐个给子编排者转"提交推送"：写明"用户已要求推送"，带用户原话和这个仓库的目标分支（以用户这次的授权为准，同 integrate.md 第 5 步）；它推完写"完成"再发下一个仓库的。
 5. 用户说"收尾"时，给每个子编排者发"收尾"，它们各自先写自己的 wrapup.md 再清理（wrapup.md）。它们的 rollup 都写了收尾的"完成"后，读它们的 wrapup.md（子编排者的汇总，不是 worker 原文，可以读），合进你自己的 wrapup.md：`drover wrapup --slug <上层 slug>` 会自动带上子任务的推送记录，变更总结、数据库、配置、上线这几节从它们的 wrapup.md 里合进来。然后用 `herdr tab close` 关掉它们的 tab，再做你自己的清理。
 6. 子编排者上下文用满（rollup 标"需要换编排者"）时，由你用 `orch-start --parent … --args "resume <子 slug>"` 换人。
