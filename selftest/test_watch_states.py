@@ -1,8 +1,9 @@
-"""6. watch 认出后台命令（· N shell / · N monitor → waiting-background(N)）；8. api-error（API Error: 503、codex stream error）；
-9. herdr 报 done 但屏幕底部是确认弹框（WebFetch 授权）→ blocked。
+"""6. watch 认出后台命令（· N shell / · N monitor → waiting-background(N)）；8. api-error（API Error: 503、codex stream error；
+Claude Code 2.1.337 起错误行以 ∷ 开头）；9. herdr 报 done 但屏幕底部是确认弹框（WebFetch 授权）→ blocked；确认框滚出了屏幕、
+只剩一行 "Waiting for your answer" 的也是 blocked。
 
 屏幕内容由假 herdr 的 agent read 返回。503 屏幕取自真实屏幕（网关域名换成了占位符）；
-弹框屏幕取自临时 agent 实测（selftest_screens）。
+弹框屏幕、2.1.337 的接口错误和滚出屏幕的确认框取自临时 agent 实测（selftest_screens）。
 """
 
 from __future__ import annotations
@@ -13,7 +14,9 @@ import subprocess
 import sys
 import unittest
 
-from selftest_screens import (BASH_DIALOG, BASH_NAMED, QUOTE, QUOTE_IN_REPORT, QUOTE_NAMED, WEBFETCH, WEBFETCH_NAMED)
+from selftest_screens import (API_337_ARCHIVED, API_337_EARLIER, API_337_LIVE, API_337_QUOTED, BASH_DIALOG, BASH_NAMED,
+                              HIDDEN_DIALOG_337, HIDDEN_DIALOG_337_FAR, HIDDEN_DIALOG_ARCHIVED, HIDDEN_QUOTED_IDLE, QUOTE,
+                              QUOTE_IN_REPORT, QUOTE_NAMED, SCROLLED_UP_IDLE_337, WEBFETCH, WEBFETCH_NAMED)
 from selftest_support import DROVER, DroverTestCase, events
 
 SHELL = """⏺ Bash(npm test) running in background
@@ -142,6 +145,14 @@ class DoneStateTests(DroverTestCase):
             with self.subTest(name):
                 self.assertEqual(self.done_state(screen), "")
 
+    def test_api_error_line_starting_with_notice_mark(self) -> None:
+        """Claude Code 2.1.337 的接口错误行以 ∷ 开头、顶格（真实样本："∷ API Error: …"，"∷ Please run /login · API Error: 403 …"）
+        → api-error。原有的两条保护照留：正文里引用了这一行（缩进的续行）、错误之后续上又有了正常输出 → 不报"""
+        for name, screen, want in [("archived", API_337_ARCHIVED, "api-error"), ("live-403", API_337_LIVE, "api-error"),
+                                   ("quoted-in-text", API_337_QUOTED, ""), ("earlier-block", API_337_EARLIER, "")]:
+            with self.subTest(name):
+                self.assertEqual(self.done_state(screen), want)
+
     def test_permission_dialog_blocked(self) -> None:
         """herdr 报 done、屏幕底部是确认弹框 → blocked：WebFetch 授权（实测 herdr 报 done 的那屏）、Bash 确认框，
         带 / 不带会话名横线（弹框底部那条 "──── worker-<slug> ─"），弹框顶部横线超出读到的范围"""
@@ -154,6 +165,19 @@ class DoneStateTests(DroverTestCase):
     def test_quoted_dialog_not_blocked(self) -> None:
         """正文里引用了弹框文字、底部是正常输入框（输入框上边框带 / 不带会话名，引用在 ⏺ 行或续行里）→ 不报 blocked"""
         for name, screen in [("quote", QUOTE), ("quote-named", QUOTE_NAMED), ("quote-in-report", QUOTE_IN_REPORT)]:
+            with self.subTest(name):
+                self.assertEqual(self.done_state(screen), "")
+
+    def test_dialog_scrolled_off_screen_blocked(self) -> None:
+        """确认框在、画面被往上翻了：屏幕上没有确认框，只在最后一行内容的末尾有一句 "Waiting for your answer"（真实样本两种写法、
+        最早撞到的那一屏）→ blocked，herdr 这时报 idle / done、working 时也一样。往上翻了但没有确认框（"Jump to bottom"，
+        输入框还在）、正文里引用了这句提示而底部是正常输入框 → 不报"""
+        for name, screen in [("near-bottom", HIDDEN_DIALOG_337), ("far-up", HIDDEN_DIALOG_337_FAR),
+                             ("archived", HIDDEN_DIALOG_ARCHIVED)]:
+            with self.subTest(name):
+                self.assertEqual(self.done_state(screen), "blocked")
+                self.assertEqual(self.d.screen_override("working", screen, "claude"), "blocked")
+        for name, screen in [("scrolled-up-no-dialog", SCROLLED_UP_IDLE_337), ("quoted-hint", HIDDEN_QUOTED_IDLE)]:
             with self.subTest(name):
                 self.assertEqual(self.done_state(screen), "")
 
@@ -190,6 +214,18 @@ class WatchStateCliTests(DroverTestCase):
         rc, evs, secs = self.watch("w", "x", "b", "y", "--until-event", "--interval", "1", "--stall-minutes", "0",
                                    "--quiet-minutes", "0", "--timeout", "5")
         self.assertEqual((rc, evs[-1], secs >= 5), (0, "EVENT timeout", True))
+
+    def test_once_reports_2_1_337_screens(self) -> None:
+        """watch --once 对 Claude Code 2.1.337 的两种屏幕（herdr 都报 idle / done）：行首 ∷ 的接口错误 → api-error；确认框滚出屏幕、
+        只剩 "Waiting for your answer" → blocked；空闲时往上翻了、没有确认框的照报 idle"""
+        self.assert_fake_herdr()
+        self.set_agents(api={"status": "done", "screen": API_337_ARCHIVED}, live={"status": "idle", "screen": API_337_LIVE},
+                        hidden={"status": "idle", "screen": HIDDEN_DIALOG_337},
+                        up={"status": "idle", "screen": SCROLLED_UP_IDLE_337})
+        rc, evs, _ = self.watch("--once", "api", "live", "hidden", "up")
+        self.assertEqual((rc, evs), (0, ["EVENT api api-error", "EVENT live api-error", "EVENT hidden blocked",
+                                         "EVENT up idle"]))
+
     def test_once_reports_each_state(self) -> None:
         """watch --once：done / idle 看屏幕改报 blocked（确认弹框）/ waiting-background / api-error，working 也读屏幕
         （只认确认框，停在 API Error 的屏幕照样报 working），不在列表里的报 gone"""

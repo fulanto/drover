@@ -22,7 +22,8 @@ import threading
 import time
 import unittest
 
-from selftest_screens import BASH_NAMED, IDLE_AFTER_START, TRUST_ADD_DIR, TRUST_ADD_DIR_YES, TRUST_MOVE_DIR
+from selftest_screens import (API_337_ARCHIVED, BASH_NAMED, HIDDEN_DIALOG_337, IDLE_337, IDLE_AFTER_START, TRUST_ADD_DIR,
+                              TRUST_ADD_DIR_337, TRUST_ADD_DIR_337_YES, TRUST_ADD_DIR_YES, TRUST_MOVE_DIR, TRUST_QUOTED_IDLE)
 from selftest_support import DROVER, DroverTestCase, FakeClock, events, run_cli, wait_for
 
 MINUTE = 60
@@ -297,14 +298,17 @@ class ManualReleaseTests(ReleaseCase):
         self.assertEqual((again["ok"], again.get("already_released"), again["session_id"]), (True, True, "sess-2"))
 
     def test_refused_unless_idle(self) -> None:
-        """在干活、卡在确认框、挂着后台命令、停在接口错误上：都拒绝并写明原因，进程不动、记录不变"""
+        """在干活、卡在确认框、挂着后台命令、停在接口错误上：都拒绝并写明原因，进程不动、记录不变。Claude Code 2.1.337 的两种
+        屏幕 herdr 报 idle / done，同样不放：确认框滚出了屏幕（只剩一行 "Waiting for your answer"）、接口错误行以 ∷ 开头"""
         spec = self.start_worker("w1")
         cases = (({"status": "working"}, "working", "在干活"),
                  ({"status": "idle", "screen": BASH_NAMED}, "blocked", "卡在确认框上"),
+                 ({"status": "idle", "screen": HIDDEN_DIALOG_337}, "blocked", "卡在确认框上"),
                  ({"status": "done", "screen": BACKGROUND_SCREEN}, "waiting-background(1)", "挂着后台命令"),
-                 ({"status": "idle", "screen": API_ERROR_SCREEN}, "api-error", "接口错误"))
+                 ({"status": "idle", "screen": API_ERROR_SCREEN}, "api-error", "接口错误"),
+                 ({"status": "done", "screen": API_337_ARCHIVED}, "api-error", "接口错误"))
         for fields, status, why in cases:
-            with self.subTest(status):
+            with self.subTest(status, screen=fields.get("screen", "")[-60:]):
                 self.set_agent("w1", **fields)
                 out = self.release(rc=1)
                 self.assertEqual((out["ok"], out["status"]), (False, status))
@@ -1108,25 +1112,27 @@ class ResumeReportTests(ReleaseCase):
 # ---------------------------------------------------------------- herdr 拉回的 claude 停在信任框上：后台维护顺带批
 
 
-def trust_screen(shown: str, yes: bool = False) -> str:
-    """"Adding a new directory" 信任框（真实样本 TRUST_ADD_DIR），问的目录换成 shown（窄 pane 里折了行的写成 "a\\n b"）；
-    yes 是按过一次 down、光标在 "Yes, add it" 的样子。"""
-    return (TRUST_ADD_DIR_YES if yes else TRUST_ADD_DIR).replace(" /Users/me/.drover/demo\n", f" {shown}\n")
+def trust_screen(shown: str, yes: bool = False, v337: bool = False) -> str:
+    """"Adding a new directory" 信任框（真实样本 TRUST_ADD_DIR；v337 是 Claude Code 2.1.337 的 TRUST_ADD_DIR_337），问的目录换成
+    shown（窄 pane 里折了行的写成 "a\\n b"）；yes 是按过一次 down、光标在 "Yes, add it" 的样子。"""
+    screen = (TRUST_ADD_DIR_337_YES if yes else TRUST_ADD_DIR_337) if v337 else (TRUST_ADD_DIR_YES if yes else TRUST_ADD_DIR)
+    return screen.replace(" /Users/me/.drover/demo\n", f" {shown}\n")
 
 
 class TrustDialogTests(ReleaseCase):
-    def blocked_on(self, name: str, *dialogs: str) -> None:
-        """让 agent（herdr 报 blocked）停在一串信任框上，dialogs 是每个框上显示的目录：按 down 光标移到 "Yes, add it"，再按
-        enter 换成下一个框，最后一个批完回到空闲输入框。按别的键（esc、enter 落在 "No, exit"）屏幕不变、不会被当成批过。"""
+    def blocked_on(self, name: str, *dialogs: str, herdr: str = "blocked", v337: bool = False) -> None:
+        """让 agent 停在一串信任框上（herdr 报 blocked；Claude Code 2.1.337 的框 herdr 认不出，报的是 idle / done：herdr 传它报的
+        状态、v337 用新样本），dialogs 是每个框上显示的目录：按 down 光标移到 "Yes, add it"，再按 enter 换成下一个框，最后一个
+        批完回到空闲输入框。按别的键（esc、enter 落在否定项上）屏幕不变、不会被当成批过。"""
         keys: list = []
         on_keys: dict = {}
         for i, shown in enumerate(dialogs):
             keys.append("down")
-            on_keys[" ".join(keys)] = {"screen": trust_screen(shown, yes=True)}
+            on_keys[" ".join(keys)] = {"screen": trust_screen(shown, True, v337)}
             keys.append("enter")
-            on_keys[" ".join(keys)] = ({"screen": trust_screen(dialogs[i + 1])} if i + 1 < len(dialogs)
-                                       else {"status": "idle", "screen": IDLE_AFTER_START})
-        self.set_agent(name, status="blocked", screen=trust_screen(dialogs[0]), keys=[], on_keys=on_keys)
+            on_keys[" ".join(keys)] = ({"screen": trust_screen(dialogs[i + 1], v337=v337)} if i + 1 < len(dialogs)
+                                       else {"status": "idle", "screen": IDLE_337 if v337 else IDLE_AFTER_START})
+        self.set_agent(name, status=herdr, screen=trust_screen(dialogs[0], v337=v337), keys=[], on_keys=on_keys)
 
     def keys_sent(self, name: str = "w1") -> list:
         return self.herdr_state()["agents"][name].get("keys", [])
@@ -1162,9 +1168,54 @@ class TrustDialogTests(ReleaseCase):
                                         "busy": []})
         self.assertEqual((self.keys_sent("orch-t1"), self.keys_sent("orch-t2")), (["down", "enter"], []))
 
+    def test_approves_when_herdr_reports_idle(self) -> None:
+        """Claude Code 2.1.337 的信任框 herdr 认不出、报 idle（或 done）：照样按屏幕认、照样批。worker 连着问 ~/.drover/<slug> 和
+        --add-dir 给的目录，编排者问 ~/.drover，都是 down 再 enter；批完屏幕回到输入框"""
+        extra = str(self.tmp / "another-worktree")
+        self.start_worker("w1", args=("--add-dir", extra))
+        self.start_worker("w2", "w1:p2")
+        self.write_orch("t1", name="orch-t1", kind="claude", pane_id="w9:p2")
+        self.set_agents(**{**self.herdr_state()["agents"],
+                           "orch-t1": {"agent": "claude", "pane_id": "w9:p2", "session": "o-1"}})
+        self.blocked_on("w1", str(self.state / "s1"), extra, herdr="idle", v337=True)
+        self.blocked_on("w2", str(self.state / "s1"), herdr="done", v337=True)
+        self.blocked_on("orch-t1", str(self.state), herdr="idle", v337=True)
+        code, out, err = run_cli(self.d, "upkeep")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["trust_dialogs"], {"busy": [], "approved": [
+            {"name": "w1", "pane": "w1:p1", "dirs": [str(self.state / "s1"), extra]},
+            {"name": "w2", "pane": "w1:p2", "dirs": [str(self.state / "s1")]},
+            {"name": "orch-t1", "pane": "w9:p2", "dirs": [str(self.state)]}]})
+        self.assertEqual([self.keys_sent(name) for name in ("w1", "w2", "orch-t1")],
+                         [["down", "enter", "down", "enter"], ["down", "enter"], ["down", "enter"]])
+        self.assertEqual(self.herdr_state()["agents"]["w1"]["screen"], IDLE_337)
+        self.assertIn("批了 w2（pane w1:p2）的 \"Adding a new directory\" 信任框", err)
+
+    def test_idle_agents_left_alone(self) -> None:
+        """herdr 报 idle / done 的 drover claude 每轮读一次屏，不该批的一个键都不按：问的目录不是 drover 给它加的（/etc）、
+        屏幕底部是正常输入框（刚起好的；正文里原样出现了信任框的文字）、同一组件的 "Moving to a new directory:"。在干活的
+        （herdr 报 working）屏幕都不读；不是 drover 起的、codex 也不读"""
+        for i, kind in enumerate(("claude", "claude", "claude", "claude", "claude", "codex"), 1):
+            self.start_worker(f"w{i}", f"w1:p{i}", kind=kind)
+        self.blocked_on("w1", "/etc", herdr="idle", v337=True)
+        self.set_agent("w2", status="idle", screen=IDLE_337, keys=[])
+        self.set_agent("w3", status="done", screen=TRUST_QUOTED_IDLE, keys=[])
+        self.set_agent("w4", status="idle", screen=TRUST_MOVE_DIR, keys=[])
+        self.blocked_on("w5", str(self.state / "s1"), herdr="working", v337=True)
+        self.blocked_on("w6", str(self.state / "s1"), herdr="idle", v337=True)
+        state = self.herdr_state()
+        state["agents"]["mine"] = {"status": "idle", "agent": "claude", "pane_id": "w8:p1",
+                                   "screen": trust_screen(str(self.state / "s1"), v337=True)}
+        self.set_herdr_state(state)
+        before = len(self.calls("agent", "read"))
+        self.assertEqual(self.trust(), {"approved": [], "busy": []})
+        names = ("w1", "w2", "w3", "w4", "w5", "w6", "mine")
+        self.assertEqual({name: self.keys_sent(name) for name in names}, dict.fromkeys(names, []))
+        self.assertEqual(sorted(c[2] for c in self.calls("agent", "read")[before:]), ["w1", "w2", "w3", "w4"])
+
     def test_leaves_everything_else_alone(self) -> None:
         """不碰（不按任何键）：问的目录不是 drover 给它加的（/etc）、不是这个框（Bash 确认框、标题是 "Moving to a new directory:"
-        的同类框）、不是 drover 起的 agent（没有记录）、codex（屏幕上就算有这个框的字）、herdr 没报 blocked 的"""
+        的同类框）、不是 drover 起的 agent（没有记录）、codex（屏幕上就算有这个框的字）、在干活的（herdr 报 working）"""
         for i, kind in enumerate(("claude", "claude", "claude", "codex", "claude"), 1):
             self.start_worker(f"w{i}", f"w1:p{i}", kind=kind)
         self.blocked_on("w1", "/etc")
@@ -1172,7 +1223,7 @@ class TrustDialogTests(ReleaseCase):
         self.set_agent("w3", status="blocked", screen=TRUST_MOVE_DIR, keys=[])
         self.blocked_on("w4", str(self.state / "s1"))
         self.blocked_on("w5", str(self.state / "s1"))
-        self.set_agent("w5", status="idle")
+        self.set_agent("w5", status="working")
         state = self.herdr_state()
         state["agents"]["mine"] = {"status": "blocked", "agent": "claude", "pane_id": "w8:p1",
                                    "screen": trust_screen(str(self.state / "s1"))}

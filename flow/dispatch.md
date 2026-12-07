@@ -265,7 +265,7 @@ agent 名：`[a-z][a-z0-9_-]{0,31}`，在 `herdr agent list` 中唯一。用 `<�
 
 `--kind` 只在用户写了 `--agent`、或第 6.2 节换 kind 时传；不传时脚本用 orch.json 的 `default_kind`（主会话的宿主），返回的 `kind_source` 说明用的是哪个（`explicit` / `orch` / `caller`）。原因：默认写死 claude 的话，主会话是 Codex 时派出去的编排者和 worker 仍是 Claude Code。`--model` / `--effort` 不传时继承 orch.json 记的任务默认（宿主和编排者相同才继承），再是 config、内置默认。
 
-脚本拼好宿主的启动参数（见 docs/reference.md 的 agent-start；codex 带关升级检查的开关，不弹升级提示），并自动处理启动时的已知弹窗（新目录信任弹窗），启动几秒后再确认一次 agent 还活着；起好就把续命令报给 herdr（herdr 重启后按原参数拉回，会话变了由后台维护重报，不用你管）。
+脚本拼好宿主的启动参数（见 docs/reference.md 的 agent-start；codex 带关升级检查的开关，不弹升级提示），并自动处理启动时的已知弹窗（新目录信任弹窗；有没有弹窗它自己读屏认，不看 herdr 报的是 blocked 还是 idle，批了哪些在返回的 `startup_dialogs_handled` 里），启动几秒后再确认一次 agent 还活着；起好就把续命令报给 herdr（herdr 重启后按原参数拉回，会话变了由后台维护重报，不用你管）。起不来（`herdr agent start` 失败）时返回里的 `pane_output` 是 pane 最后的输出，先看它。
 
 结果：
 
@@ -480,7 +480,7 @@ PARTIAL / FAILED 时先读报告和屏幕（`herdr agent read <name> --source re
 - agent 提出的实现选型问题：按任务意图和仓库现有约定选，理由记到状态文件
 - claude 弹窗优先选 "Yes, and don't ask again for … this session" 这类免重复选项（限常规开发命令）；一次性删除类只选 "Yes"；前缀是会改状态的程序（`drover`、`herdr` 的写子命令、git 写操作、podman / docker / kubectl、安装脚本）也只选 "Yes" 批单次：不再询问放行的是整个前缀，而且 Bash 命令的这一条会存进仓库主检出根目录的 `.claude/settings.local.json`（worktree 里批的也存到主检出，[官方文档](https://code.claude.com/docs/en/permissions)），之后这个仓库所有 worker 同前缀的推送、删除都不再弹框
 - codex 审批同理：选 "Yes" 或 "Yes, and don't ask again for this session"
-- herdr 重启后 drover 起的 claude 停在 "Adding a new directory" 信任框上（问 `~/.drover/<slug>` 或 `~/.drover`）：后台维护（`drover upkeep`）一分钟内会自动批，先等一轮 watch 再看；还在就照下面的方法批（光标移到 "Yes, add it" 再回车，不能直接回车，也不能按 Esc：这两样都会让 claude 退出）
+- herdr 重启后 drover 起的 claude 停在 "Adding a new directory" 信任框上（问 `~/.drover/<slug>` 或 `~/.drover`）：后台维护（`drover upkeep`）一分钟内会自动批，先等一轮 watch 再看；还在就照下面的方法批（光标移到 "Yes, add it" 再回车。不能直接回车：光标默认在否定项上，新版 Claude Code 是不带这个目录起来、它之后写不了报告，旧版是退出；也不能按 Esc：claude 会退出）。这个框 herdr 不一定报 blocked（Claude Code 2.1.337 的框 herdr 0.9.5 报 idle，watch 跟着报 idle / done）：刚被拉回的 claude 发话没反应（`agent_prompt_stalled`）时先读它的屏幕
 - 探测 / 调研用的 worktree（不交付改动）：报告记进状态文件后用 `drover cleanup --probe` 删（第 9 节"pane 清理"）
 
 **必须升级给用户（等答复；提问方式见附录，编排者模式写 rollup）**
@@ -497,6 +497,8 @@ PARTIAL / FAILED 时先读报告和屏幕（`herdr agent read <name> --source re
 - 需求本身的歧义会导致交付物完全不同，且无法从上下文判断
 
 回答弹窗的方法：先 `herdr agent read <name> --source visible` 看清选项和**光标当前在哪一项**（Claude Code 用 ❯、codex 用 › 标记）；用 `herdr agent send-keys <name> <key>` 发 `down` / `up` 移到目标项再发 `enter`，或发数字 / `esc`；自由文本回答用脚本的 `prompt` 子命令。永远先读再按键，不盲发回车：默认选项不一定是你想要的。
+
+watch 报 `blocked`，读屏却没有确认框、最后一行内容的末尾只有一句 "Waiting for your answer…"：确认框还在，只是滚出了屏幕（Claude Code 2.1.337，确认框弹着的时候画面被往上翻了；herdr 这时报 idle，watch 是按这句提示报的 blocked）。先把它翻回来再读屏，看清问的是什么再按上面的方法批，不要没看清就按键。翻法是给那个 pane 发 PageDown 的原始序列（ESC 字符后面跟 `[6~`），一次翻半屏，多发几次，到读得到 "Do you want to …?" 和选项为止。herdr 的 `send-keys` 不认 pagedown 这类键名（报 `invalid_key`），`pane send-text` 发的是字面文本、不认 `\x1b` 这类转义写法，ESC 字符得由调用方给，实测能用的两种：把 `import subprocess, sys; subprocess.run(["herdr", "pane", "send-text", sys.argv[1], "\x1b[6~"])` 写成脚本文件，再 `python3 <脚本> <pane_id>`（优先用这种）；或者直接 `herdr pane send-text <pane_id> $'\x1b[6~'`（zsh、bash 都发得出去，但 `$'…'` 这种写法在 Claude Code 的 Bash 里可能触发不能加白名单的审批、要人工批一次，会不会触发没测过）。翻不回来就读那个 agent 会话记录里最后一条没有结果的 tool_use（就是在等确认的那次调用）。另见 docs/troubleshooting.md "其他"里讲这种屏幕的那一条。
 
 ## 8. 复审：codex 做 code review（可选，参数带 `--review` 时才做）
 

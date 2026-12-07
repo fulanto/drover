@@ -21,6 +21,7 @@
     真的 `git worktree remove [--force]`（有改动不带 --force 会被 git 拒，同真的 herdr），删掉记录、关掉 workspace_id 是 W
     的 agent，W 记进 state["removed_workspaces"]
   - pane list：返回固定的假 ID；workspace list：state["workspaces"]（默认空列表）；status：server 在运行
+  - pane read <pane>：打印 state["pane_output"][pane]（pane 里最近的输出，没设就是空的）
   - 按 pane 登记的 agent（main-register 用）：state["panes"][pane_id] = {name（没有 = 没名字）, workspace_id, agent,
     session（agent_session.value，没有就不输出）, present（False = herdr 里还没有这个 agent）, pending（每次 agent get
     之前先弹出一项 update 进记录，模拟 /clear 后 herdr 过一会儿才换 session、清名字）, cwd / foreground_cwd（设了才输出）}。
@@ -381,6 +382,9 @@ if cmd == ["pane", "list"] and opt("--workspace") is None:
         [*panes, *shells, *[a["pane_id"] for a in agents.values() if a.get("pane_id")]])], "type": "pane_list"})
 if cmd == ["pane", "list"]:
     ok({"panes": [{"pane_id": "%s:p1" % opt("--workspace"), "workspace_id": opt("--workspace")}]})
+if cmd == ["pane", "read"]:  # pane 里最近的输出（起 agent 失败时 drover 带进报错）：state["pane_output"][pane]，没设是空的
+    print(state.get("pane_output", {}).get(args[2] if len(args) > 2 else "", ""))
+    sys.exit(0)
 if cmd == ["pane", "process-info"]:
     pane = opt("--pane")
     owner = next((a for a in agents.values() if a.get("pane_id") == pane and a.get("pgid")), None)

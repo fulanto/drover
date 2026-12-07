@@ -6,7 +6,10 @@
   探针没带 --name，屏幕上没有这条；*_NAMED 按读到的 dr-watch 真实屏幕的结构补上（会话名换成了 worker 的命名）。
 - SUBAGENT_*：复现后台子 agent 确认框漏报时抓的（带 --name，终端 147 列）：后台子 agent 的确认框，连着两个的第一个、第二个，
   见那一节的说明。
-- TRUST_* / IDLE_AFTER_START：agent-start / orch-start 的启动弹窗用例（test_startup_dialogs.py），见文件末尾那一节。
+- TRUST_* / IDLE_AFTER_START / IDLE_337：agent-start / orch-start 的启动弹窗用例（test_startup_dialogs.py）和后台维护批信任框的
+  用例（test_release.py），见"启动弹窗"那一节。
+- API_337_* / HIDDEN_* / SCROLLED_UP_IDLE_337：Claude Code 2.1.337 的接口错误行（行首 ∷）、确认框滚出屏幕（只剩一行
+  "Waiting for your answer"），见文件末尾那一节。
 """
 
 from __future__ import annotations
@@ -327,6 +330,70 @@ IDLE_AFTER_START = f"""{RULE_154}
 ❯
 {RULE_154}
   ⏵⏵ accept edits on (shift+tab to cycle)"""
+# TRUST_ADD_DIR_337：真实样本，Claude Code 2.1.337 的同一个信任框（两个 worker 启动时卡住的屏幕，终端 173 列；herdr 0.9.5 这时报
+# idle、不是 blocked：herdr agent explain 是 rule: none、fallback_reason: default_known_agent_idle_fallback）。和 2.1.327 的差别：
+# 否定项从 "No, exit" 变成 "No, start without it"，底部从 "Esc to cancel" 变成 "Esc to exit"，问句和正文之间没有空行。
+# 只改了两处：家目录换成 /Users/me，任务名换成 demo；第一行是起 worker 的命令（换名以后不到 173 列，不折行）。
+RULE_173 = "─" * 173
+TRUST_ADD_DIR_337 = f"""➜  task-demo-cli git:(task/demo-cli) claude --model claude-fable-5-2 --effort xhigh --permission-mode acceptEdits --name worker-demo --add-dir /Users/me/.drover/demo
+
+{RULE_173}
+ Adding a new directory:
+
+ /Users/me/.drover/demo
+
+ This session hasn't worked here before. Is this a directory you created or one you trust?
+ Claude Code'll be able to read, edit, and execute files here. Its skills, commands, and agents load and can run commands, and so can the git settings of its repository.
+ Your answer holds for this session. Starting Claude Code in this directory and trusting it there lasts, and covers its whole repository or everything below it.
+
+ Security guide
+
+ ❯ No, start without it
+   Yes, add it
+
+ Enter to confirm · Esc to exit
+"""
+# 按一次 down 之后（光标在 "Yes, add it"）、连着弹的下一个框刚出现时（实测约 0.5 秒没有光标，这时按键不生效）：两种选项区都是
+# 隔离的 herdr 里实测看到的画法，这里从上面的样本改出来。
+TRUST_ADD_DIR_337_YES = TRUST_ADD_DIR_337.replace(" ❯ No, start without it\n   Yes, add it",
+                                                  "   No, start without it\n ❯ Yes, add it")
+TRUST_ADD_DIR_337_NO_CURSOR = TRUST_ADD_DIR_337.replace(" ❯ No, start without it", "   No, start without it")
+# IDLE_337：真实样本，Claude Code 2.1.337 起好以后的空闲输入框（隔离的 herdr 里抓的，终端 119 列、40 行；会话名、目录换成了 demo）。
+# 输入框里是占位提示（❯ 后面是一个不换行空格），上边框嵌着会话名、下边框是纯横线。
+RULE_119 = "─" * 119
+NAMED_RULE_119 = "─" * 105 + " worker-demo ─"
+IDLE_337_BOX = f"""  ⚠ claude.ai connectors are disabled because ANTHROPIC_API_KEY or another auth source is set and takes precedence o…
+{NAMED_RULE_119}
+❯ Try "edit drover to…"
+{RULE_119}
+  ➜ task-demo-cli git:(task/demo-cli) Haiku 5.5
+  ⏵⏵ accept edits on (shift+tab to cycle) · ← 1 agent"""
+IDLE_337 = f"""
+ ▐▛███▛█   Claude Code v2.1.337
+▝▜██████▀  Haiku 5.5 with low effort · API Usage Billing
+ ▝▝   ▝▝   ~/.herdr/worktrees/drover/task-demo-cli
+{chr(10) * 29}
+{IDLE_337_BOX}"""
+# 正文里原样出现了信任框（编排者 herdr agent read 出 worker 卡住的屏幕），底部是正常的输入框：不是弹窗，一个键都不该按。
+# 构造的：信任框的文字取自 TRUST_ADD_DIR_337，输入框取自 IDLE_337。
+TRUST_QUOTED_IDLE = f"""⏺ Bash(herdr agent read demo-a --source visible --lines 40)
+  ⎿  {"─" * 100}
+      Adding a new directory:
+
+      /Users/me/.drover/demo
+
+      This session hasn't worked here before. Is this a directory you created or one you trust?
+
+      Security guide
+
+      ❯ No, start without it
+        Yes, add it
+
+      Enter to confirm · Esc to exit
+
+✻ Cooked for 5s · done 3:16 PM
+
+{IDLE_337_BOX}"""
 # codex 0.170.0 有新版本时启动（新起、续上都一样）弹的升级框：真实样本，herdr pane read --source visible 抓的（pane 约 73 列，
 # 链接和安装命令折了行）。drover 起 codex 时带 -c check_for_update_on_startup=false，不再弹它。
 CODEX_UPDATE = """
@@ -342,3 +409,88 @@ CODEX_UPDATE = """
 
   enter continue · esc skip
 """
+
+# ---- Claude Code 2.1.337：接口错误行换了行首、确认框滚出屏幕（test_watch_states.py、test_release.py）
+# API_337_LIVE：真实样本（隔离的 herdr，终端 119 列、40 行；claude 的接口地址指到本机一个一律回 403 的服务，发一句话之后读的屏）。
+# 错误行以 ∷ 开头、顶格，"API Error" 前面还有一句 "Please run /login ·"；输入框里是占位提示。herdr 这时报 idle。
+API_337_LIVE = f"""
+ ▐▛███▛█   Claude Code v2.1.337
+▝▜██████▀  Haiku 5.5 with low effort · API Usage Billing
+ ▝▝   ▝▝   ~/.herdr/worktrees/drover/task-demo-cli
+
+
+❯ 只回复 ok
+
+∷ Please run /login · API Error: 403 Upstream access forbidden, please contact administrator
+{chr(10) * 24}
+  ⚠ claude.ai connectors are disabled because ANTHROPIC_API_KEY or another auth source is set and takes precedence o…
+{NAMED_RULE_119}
+❯ Once fixed, resend your message
+{RULE_119}
+  ➜ task-demo-cli git:(task/demo-cli) ✗ Haiku 5.5
+  ⏵⏵ accept edits on (shift+tab to cycle) · ← 1 agent"""
+# API_337_ARCHIVED：真实样本，一个 worker 被接口错误打断、续上之后读到的屏幕（存档里只有 ❯ 以上这四行：⚠ 那行按 119 列截短了，
+# 输入框的下边框和状态栏按 IDLE_337 的结构补上）。"API Error" 紧跟在 ∷ 后面。watch 当时报的是 done，10 分钟后它被当成闲置释放了。
+API_337_ARCHIVED = f"""∷ API Error: Upstream access forbidden, please contact administrator
+  ⚠ claude.ai connectors are disabled because ANTHROPIC_API_KEY or another auth source is set and takes precedence o…
+{NAMED_RULE_119}
+❯
+{RULE_119}
+  ➜ task-demo-cli git:(task/demo-cli) ✗ ctx:41% Fable 5.2
+  ⏵⏵ accept edits on (shift+tab to cycle) · ← 1 agent"""
+# 构造的两种不该报的：错误之后续上、又有了正常输出；正文里引用了这一行（编排者读过 worker 的屏幕，引用在缩进的续行里）。
+API_337_EARLIER = API_337_ARCHIVED.split("\n", 1)[0] + f"""
+
+❯ 上一轮被接口错误打断了，从中断的地方接着做
+
+⏺ 接着做完了，报告已写到 ~/.drover/demo/d1.md。
+
+✻ Cooked for 2m · done 4:30 PM
+{NAMED_RULE_119}
+❯
+{RULE_119}
+  ⏵⏵ accept edits on (shift+tab to cycle) · ← 1 agent"""
+API_337_QUOTED = f"""⏺ demo-a 的屏幕最后一行是接口错误，已经给它发了"接着做"：
+  ∷ API Error: Upstream access forbidden, please contact administrator
+
+✻ Cooked for 20s · done 4:31 PM
+{NAMED_RULE_119}
+❯
+{RULE_119}
+  ⏵⏵ accept edits on (shift+tab to cycle) · ← 1 agent"""
+
+
+def filler(first: int, last: int) -> str:
+    """复现时用来把一条消息撑长的占位行（第 first 条到第 last 条），和抓到的屏幕上的一样。"""
+    return "\n".join(f"  第 {i} 条：这一行是占位文字，只用来把这条消息撑长，不用处理。" for i in range(first, last + 1))
+
+
+# 确认框滚出屏幕：Bash 确认框在的时候画面被往上翻了（复现时发的是 PageUp 的原始序列；用户在 pane 里滚滚轮估计也一样）。屏幕上
+# 没有确认框、没有输入框和状态栏，只在最后一行内容的末尾盖着一句提示，最下面是带会话名的横线。herdr 0.9.5 这时报 idle
+# （herdr agent explain：rule: osc_title_idle），一个 worker 就这样被当成闲置释放过。
+# HIDDEN_DIALOG_337_FAR：真实样本（隔离的 herdr，119 列、40 行），往上翻了三页，提示是 "Waiting for your answer · fn+↓ to scroll"。
+# HIDDEN_DIALOG_337：再往下翻一页（离底部近了），提示变成 "Waiting for your answer (click) ↓"；抓的时候只留了底部 6 行，
+# 上面的占位行按翻一页挪 20 行补齐。
+# HIDDEN_DIALOG_ARCHIVED：最早撞到的那一屏（存档只有这几行，中间略掉的任务书正文用一行代替；会话名换成了 demo）。
+HIDDEN_DIALOG_337_FAR = f"""{filler(106, 143)}
+  第 144 条：这一行是占位文字，只用来把 Waiting for your answer · fn+↓ to scroll
+{NAMED_RULE_119}"""
+HIDDEN_DIALOG_337 = f"""{filler(126, 163)}
+  第 164 条：这一行是占位文字，只用来把这  Waiting for your answer (click) ↓
+{NAMED_RULE_119}"""
+HIDDEN_DIALOG_ARCHIVED = f"""  ──── (115 lines hidden) {"─" * 47}
+  （任务书里编码规范的几行）
+    - **守好边界**（Boundary Discipline）：数据在进来的地方检查，进来  Waiting for your answer (click) ↓
+{"─" * 82} worker-demo ─"""
+# 不该报的两种。SCROLLED_UP_IDLE_337：真实样本，空闲时往上翻了（没有确认框）：提示是 "Jump to bottom"，输入框和状态栏都在。
+# HIDDEN_QUOTED_IDLE：构造的，正文里引用了那行提示（编排者读过 worker 的屏幕），底部是正常输入框。
+SCROLLED_UP_IDLE_337 = f"""{filler(105, 137)}
+  第 138 条：这一行是占位文字，只用来把这条 Jump to bottom · fn+↓ to scroll
+{IDLE_337_BOX}"""
+HIDDEN_QUOTED_IDLE = f"""⏺ Bash(herdr agent read demo-a --source visible --lines 40)
+  ⎿    第 164 条：这一行是占位文字，只用来把这  Waiting for your answer (click) ↓
+     {"─" * 90} worker-demo-a ─
+
+✻ Cooked for 5s · done 3:16 PM
+
+{IDLE_337_BOX}"""

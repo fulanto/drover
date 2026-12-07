@@ -53,10 +53,10 @@ herdr integration status                          # claude、codex 要是 curren
 - 你在 pane 里自己退出又手动续了同一个会话：herdr 清掉了报过的续命令，drover 看不出来（会话 ID 没变）。用 `drover agent-start --resume` 续，或者等它下一次换会话。
 - claude 起好或 `/clear` 之后还没对过话就重启：`--resume` 一个空会话会报 "No conversation found" 退出（herdr 自己的裸续也一样），`watch` 报 `gone`，按 `gone` 重起。
 - codex 起好以后、发出第一句话之前就重启：herdr 那时还没有它的会话 ID，pane 只回到 shell；用 `drover agent-start --resume`（加上原来的参数）续。
-- 拉回来的 claude 停在 "Adding a new directory" 信任框上（herdr 报 `blocked`）：它问的是 `--add-dir` 加进来的任务状态目录（worker 是 `~/.drover/<slug>`，编排者是 `~/.drover`），这个框的信任只管一个进程，续同一个会话也要重新批。后台维护（`upkeep`）会自动批：只认 drover 起的 claude、只认这个框、只认 drover 给它加的目录，光标移到 "Yes, add it" 再回车，`~/.drover/upkeep.log` 里有一行"upkeep：批了 <名>…"。多久放行：
+- 拉回来的 claude 停在 "Adding a new directory" 信任框上：它问的是 `--add-dir` 加进来的任务状态目录（worker 是 `~/.drover/<slug>`，编排者是 `~/.drover`），这个框的信任只管一个进程，续同一个会话也要重新批。herdr 这时报什么看 Claude Code 的版本：2.1.327 的框 herdr 报 `blocked`，2.1.337 的框 herdr 0.9.5 认不出、报 `idle`（`watch` 跟着报 idle / done，不报卡住）。后台维护（`upkeep`）按屏幕认、不看 herdr 报的状态，会自动批：只认 drover 起的 claude、只认这个框、只认 drover 给它加的目录，光标移到 "Yes, add it" 再回车，`~/.drover/upkeep.log` 里有一行"upkeep：批了 <名>…"。多久放行：
   - 重启后最早触发后台维护的是主会话的 SessionStart hook：主会话被 herdr 拉回、会话一开始，hook 跑 `main-register --hook`，它在后台起一次 `upkeep`。前提是主会话是装了 drover hook 的 Claude Code（install.py 装的）、开在主工作台、在 Herdr 里，而且离上一次后台维护满 60 秒（重启前那次一般早就过了）。Codex 主会话没有这个 hook，要等它下一条消息跑看板 / main-register。主会话这条路是读代码确认的，没在真实重启里测过（测试会话里没有主会话）。
   - 那一次只批到当时已经停在框上的。herdr 按 workspace / tab 的顺序每隔 100 毫秒拉起一个 agent（herdr 配置 `session.startup_per_agent_delay_ms`，默认 100），实测一个 claude worker 拉回后约 4.6 秒停到框上，后台维护起来后约 2 秒批完、回到 idle。比主会话晚停到框上的，要等下一次后台维护：满 60 秒以后，而且得有 `watch`、看板或 `main-register` 在跑（重启后通常是你给主会话发下一条消息、它重新挂上 `watch --main` 或跑看板的时候）。
-  - 等不及就手动跑一次 `~/.drover/bin/drover upkeep`。自己批也行：读屏确认是这个框，按 ↓ 移到 "Yes, add it" 再回车；直接回车或按 Esc 会让 claude 退出（退出了就用 `agent-start --resume` 加原来的参数续）。
+  - 等不及就手动跑一次 `~/.drover/bin/drover upkeep`。自己批也行：读屏确认是这个框，按 ↓ 移到 "Yes, add it" 再回车。不要直接回车（光标默认在否定项上：2.1.337 是 "No, start without it"，claude 不带这个目录起来，之后写不了任务状态目录里的报告；2.1.327 是 "No, exit"，直接退出），也不要按 Esc（退出）。退出了、或者没带目录起来的，用 `agent-start --resume` 加原来的参数续。
 - 主会话（你自己起的）drover 不管，参数按你起的时候的。
 
 ## codex 编排者 / 主会话连不上 Herdr
@@ -65,10 +65,27 @@ herdr integration status                          # claude、codex 要是 curren
 
 ## 启动卡在信任 / MCP 弹窗
 
-- worker 在新 worktree 里启动时的信任弹窗、Claude Code 对 `--add-dir` 加进来的目录（任务状态目录）弹的 "Adding a new directory" 信任框，`agent-start` 和 `orch-start` 会自动处理（信任弹窗会把光标移到"Yes"再确认：Claude Code 的默认选项是"No, exit"，直接回车 agent 就退出了）。codex 的升级提示不会弹：drover 起 codex 都带 `-c check_for_update_on_startup=false`；要是还弹了（新版 codex 不认这个键），agent 停在 `blocked`，按 Esc 跳过，升级你自己决定。
+- worker 在新 worktree 里启动时的信任弹窗、Claude Code 对 `--add-dir` 加进来的目录（任务状态目录）弹的 "Adding a new directory" 信任框，`agent-start` 和 `orch-start` 会自动处理：把光标移到 "Yes" 那项再确认，连着弹的（每个 `--add-dir` 一个）逐个批。不能直接回车，光标默认在否定项上：Claude Code 2.1.337 是 "No, start without it"（agent 不带这个目录起来），2.1.327 是 "No, exit"（agent 退出）。有没有弹窗 drover 按屏幕认，不看 herdr 报的状态：2.1.337 的这个框 herdr 0.9.5 认不出，agent 停在框上时它报 `idle`（只按 `blocked` 认的旧版 drover 会把它当成起好了，发给它的话留在输入框里没提交）。返回里的 `startup_dialogs_handled` 记着批了哪些。codex 的升级提示不会弹：drover 起 codex 都带 `-c check_for_update_on_startup=false`；要是还弹了（新版 codex 不认这个键），agent 停在 `blocked`，按 Esc 跳过，升级你自己决定。
 - 其他弹窗（比如 MCP server 的批准）会让 agent 停在 `blocked`：worker 的由编排者看屏幕后处理，编排者的由主会话处理，破坏性的才问你。
 - 编排者的工作目录就是主工作台：**先在主工作台里手动开一次 claude / codex，把信任和 MCP 弹窗点掉**，之后起编排者就不会卡在这里。
 - 实在卡住了：`herdr agent focus <名字>` 过去手动选。
+
+## 起 agent 超时，pane 里是 `command not found: laude`
+
+`agent-start` / `orch-start` 等了两分钟报 "herdr agent start 失败"（herdr 的超时），返回里的 `pane_output` 是 pane 最后的输出，里面有 `zsh: command not found: laude`（或 `odex`）。
+
+- 原因：这个 pane 的 shell 启动脚本停下来等你按键，herdr 打进去的启动命令被它吃掉了第一个字符，剩下的 `laude …` 当成命令执行、找不到。最常见的是 oh-my-zsh 的更新提示 `[oh-my-zsh] Would you like to update? [Y/n]`（默认每隔一段时间问一次，赶上了就中招），别的会在启动时提问的脚本（比如某些版本管理器、公司的登录脚本）也一样。
+- 确认：看 `pane_output` 开头有没有一句提问；或者自己新开一个终端，看 shell 起来时是不是先停在一句提问上。
+- 修：让启动脚本不再提问。oh-my-zsh 在 `~/.zshrc` 里 `source $ZSH/oh-my-zsh.sh` **之前**加一行（三选一）：
+
+  ```zsh
+  zstyle ':omz:update' mode reminder   # 只提醒有更新，不停下来问（推荐）
+  zstyle ':omz:update' mode auto       # 不问，自动更新
+  zstyle ':omz:update' mode disabled   # 不检查更新
+  ```
+
+  改完在同一个 pane 里重新 `agent-start`（那条没执行成的命令不用管）。
+- drover 不替你回答这类提问，也不认它：它只把 pane 的输出带进报错，让你一眼看出原因。
 
 ## 权限弹窗太多
 
@@ -172,6 +189,7 @@ find ~/.claude ~/.codex ~/.drover <主工作台> -maxdepth 3 -name "*.bak-drover
 - **worker 好像卡住了**：`watch` 会报 `working-no-output(Nm)`（屏幕几分钟没动）或 `working-no-diff(Nm)`（worktree 很久没改动），编排者会去看、必要时打断并催报告。你不用盯。
 - **worker 的 pane 里只剩 shell、`watch` 显示 `released`**：它做完后闲置 10 分钟，进程被自动释放了（腾内存），不是崩了。再给它派活时会按会话 ID 自动续上。不想自动释放：config 的 `worker_idle_release_minutes` 写 `0`。**做完的 worker 一直不退、内存越占越多**：`~/.drover/bin/drover release --idle --dry-run` 看每个 worker 为什么没放，最常见的是 herdr 拿不到会话 ID（`herdr integration status` 里 claude / codex 不是 current）。细节见 [release](reference.md#release)。
 - **卡在确认上**：`watch` 报 `blocked`，编排者看屏幕后批，破坏性的才问你。worker 连着弹两个确认时会报两次：同一状态下 herdr 的状态序号变了（中间那下 working 没被轮询到），或者弹框内容换了，`watch` 都会重报，不会再出现"批完第一个、第二个没人管"的空等。Claude Code 的 WebFetch 域名授权弹框（"Do you want to allow Claude to fetch this content?"）herdr 有时报成 done，`watch` 看到屏幕底部是确认弹框就改报 `blocked`。编排者 / worker 派的后台子 agent（Explore 等）弹确认时，主 agent 停在 "Waiting for N background agent(s) to finish"，herdr 按这一行报 working；`watch` 在 working 时也每 10 秒看一次屏幕，底部是确认框就报 `blocked`，子 agent 连着弹的每一个都会报（一直有弹框、herdr 的状态在 blocked 和 working 之间变了，也当作换了弹框重报一次）。唯一认不出的是两个弹框一字不差、中间那下又没轮询到，所以批完都会再看一眼屏幕。
-- **被接口错误打断**：`watch` 报 `api-error`，屏幕上最后一个输出块是行首的 `API Error: 503 …`（Claude Code）或 `■ stream error …`（codex）；正文里提到这几个字、或者更早报过错但之后又有正常输出，都不算。这一轮被接口错误打断了，agent 自己不会再动。主会话会等一两分钟再让编排者接着做，编排者也会续上它的 worker。连续 3 次还报错，多半是 API 服务端（或你用的代理）的问题，会告诉你。
+- **`watch` 报 `blocked`，读屏却没有确认框，底部只有一行 "Waiting for your answer"**：确认框还在，只是滚出了屏幕（Claude Code 2.1.337）。确认框弹着的时候画面被往上翻了（在 pane 里滚了滚轮、按了 PageUp），屏幕上就只剩正文，最后一行内容的末尾盖着一句 `Waiting for your answer (click) ↓`（翻得远时是 `Waiting for your answer · fn+↓ to scroll`），没有输入框和状态栏。herdr 0.9.5 这时报 `idle`，旧版 drover 的 `watch` 跟着报 done，等确认的 worker 10 分钟后被当成闲置释放过；现在 `watch`、`orch-status`、看板都按这行提示报 `blocked`，释放前的检查也不放它。把确认框翻回来再批：给那个 pane 发 PageDown 的原始序列，`herdr pane send-text <pane_id> $'\x1b[6~'`，一次翻半屏，多发几次，到 `herdr agent read <名> --source visible` 读到 "Do you want to …?" 和选项为止（实测发到底以后再多发几次，光标还在第一项上）；herdr 的 `send-keys` 不认 `pagedown` / `end` 这类键名（报 `invalid_key`），发 `down` / `up` 画面不动；`pane send-text` 发的是字面文本，不认 `\x1b` 这类转义写法，所以上面那条命令靠 shell 的 `$'…'` 给出 ESC 字符。翻不回来时，要批的是什么可以从它的会话记录里看：最后一条没有结果的 tool_use 就是在等确认的那次调用。编排者碰到时怎么做（含命令行里不带 `$'…'` 的发法）写在 flow/dispatch.md 第 7 节末尾。
+- **被接口错误打断**：`watch` 报 `api-error`，屏幕上最后一个输出块是行首的 `API Error: 503 …`（Claude Code；2.1.337 起这一行以顶格的 `∷` 开头，如 `∷ API Error: …`、`∷ Please run /login · API Error: 403 …`）或 `■ stream error …`（codex）；正文里提到这几个字、或者更早报过错但之后又有正常输出，都不算。这一轮被接口错误打断了，agent 自己不会再动。主会话会等一两分钟再让编排者接着做，编排者也会续上它的 worker。连续 3 次还报错，多半是 API 服务端（或你用的代理）的问题，会告诉你。
 - **编排者写完 rollup**：`watch` 对编排者另外单独报一行 `rollup:<状态>`（状态变了就报；"等你决定 / 完成 / 受阻 / 需要换编排者"时内容变了也报，"进行中"只改进度不报）。改没改按内容判断：每行去掉首尾空白、删掉空行后比较，原样重写、只改空白空行不报；不看编排者手写的"更新："行（手写的时间不准，状态没变时还会漏报；这一行现在可以不写）。主会话用的 `watch --main` 再多一层：只报主会话还没用 `drover rollup` 读过的那一版，报过一次就记在磁盘上，重挂、`/clear` 都不重报。编排者写完"等你决定"后会继续挂着 watch 盯 worker（状态是 `waiting-background(N)`），主会话靠这行事件去读 rollup 转给你。
 - **想知道某次为什么这么做**：读 `~/.drover/<slug>/dispatch.md`（状态文件），编排者每一步的决定和理由都记在里面。

@@ -144,14 +144,18 @@ DROVER_CMD = "~/.drover/bin/drover"
 TRUST_PROMPT_RE = re.compile(
     r"(?i)(do you trust|trust (the|this) (files|folder|directory|workspace|project)|trust the contents)"
 )
-# Claude Code 对 --add-dir 加进来、这个会话没用过的目录弹的信任框（实测，样本见 selftest_screens.TRUST_ADD_DIR）：
-# 标题 "Adding a new directory:"，问句 "This session hasn't worked here before. Is this a directory you created or one you trust?"，
-# 选项 "No, exit" / "Yes, add it"，光标默认在 No（2.1.327 的包里 cancelFirst、focus: "cancel"）。同一个组件另有
-# "Moving to a new directory:"、"Now in a new directory:" 两种标题，启动时没见过，不认。
-# 标题和问句都要有；单词之间用 \s+，窄 pane 里问句折行也认。
+# Claude Code 对 --add-dir 加进来、这个会话没用过的目录弹的信任框（实测，样本见 selftest_screens.TRUST_ADD_DIR、
+# TRUST_ADD_DIR_337）：标题 "Adding a new directory:"，问句 "This session hasn't worked here before. Is this a directory you
+# created or one you trust?"，两个选项、光标默认在否定项上。2.1.327 是 "No, exit" / "Yes, add it"，直接回车 agent 退出；
+# 2.1.337 是 "No, start without it" / "Yes, add it"，直接回车 agent 不带这个目录起来（实测）。弹不弹看目录在哪：2.1.337 实测
+# ~/.drover 下的目录（空的、有文件的）都弹，/tmp 下的不弹。同一个组件另有 "Moving to a new directory:"、
+# "Now in a new directory:" 两种标题，启动时没见过，不认。标题和问句都要有；单词之间用 \s+，窄 pane 里问句折行也认。
 TRUST_ADD_DIR_RE = re.compile(r"Adding a new directory:[\s\S]*hasn't\s+worked\s+here\s+before")
 # 启动时已知、可以安全自动处理的弹窗：(匹配文案, 动作, 记录名)。不在表里的弹窗一律交给编排者判断。
-# - 信任弹窗不能直接按回车：Claude Code 的默认选项是"No, exit"，回车会直接退出。要把光标移到肯定项再确认。
+# - 信任弹窗不能直接按回车：光标默认在否定项上（见上）。要把光标移到肯定项再确认（select_affirmative）。
+# - 有没有弹窗按屏幕认（startup_dialog），不按 herdr 报的状态：herdr 0.9.5 认不出 2.1.337 的信任框，agent 停在框上时它报 idle
+#   （herdr agent explain：rule: none、fallback_reason: default_known_agent_idle_fallback），2.1.327 的框它报的是 blocked。
+#   只按 blocked 认的那一版把停在框上的 agent 当成起好了：话发不进去，编排者的开场 prompt 留在输入框里没提交。
 # codex 的升级提示不在表里：drover 起 codex 都带关掉启动版本检查的开关（CODEX_BASE_ARGS），不会弹；万一弹了（以后的 codex
 # 不认这个键）当成认不出的界面交给编排者，不自动按键（升级是全局 npm install -g，由用户决定）。
 STARTUP_DIALOGS = [
@@ -2312,16 +2316,29 @@ def cursor_option(screen: str) -> Optional[str]:
     return current
 
 
+def startup_dialog(screen: str) -> Optional[tuple]:
+    """屏幕底部是哪个已知的启动弹窗：返回 STARTUP_DIALOGS 里的 (动作, 记录名)，都不是返回 None。只看最后一条纯横线以下
+    （below_last_hrule）：弹窗在的时候那里是整个弹窗；起好以后那里只剩状态栏，正文里原样出现的弹窗文字（编排者读过 worker
+    卡住的屏幕、续上的会话里讨论过它）都在输入框上面，不会被当成弹窗去按键。codex 的屏幕没有横线，看的是整屏。"""
+    region = below_last_hrule(screen)
+    return next(((action, label) for pattern, action, label in STARTUP_DIALOGS if pattern.search(region)), None)
+
+
+# select_affirmative 最多看几次屏幕（每次隔 0.5 秒）：等光标画出来、把光标挪到肯定项都算在里面。
+SELECT_TRIES = 8
+
+
 def select_affirmative(name: str) -> bool:
-    """把选择菜单的光标移到肯定项（Yes / trust / allow）再回车。找不到肯定项就什么都不确认。"""
-    for _ in range(5):
-        option = cursor_option(agent_screen(name))
-        if option is None:
-            return False
-        if AFFIRMATIVE_RE.search(option) and not NEGATIVE_START_RE.match(option):
+    """把屏幕底部选择菜单（below_last_hrule）的光标移到肯定项（Yes / trust / allow）再回车。找不到肯定项就什么都不确认。
+    菜单刚画出来时可能还没有光标：Claude Code 2.1.337 连着弹的第二个信任框，实测头 0.5 秒左右没有光标，这时按键不生效，
+    还会让它进入"先打的字留着"的状态。所以没有光标时等一下再看，不放弃、也不抢着按。"""
+    for _ in range(SELECT_TRIES):
+        option = cursor_option(below_last_hrule(agent_screen(name)))
+        if option and AFFIRMATIVE_RE.search(option) and not NEGATIVE_START_RE.match(option):
             herdr(["agent", "send-keys", name, "enter"], timeout=30)
             return True
-        herdr(["agent", "send-keys", name, "down"], timeout=30)
+        if option:
+            herdr(["agent", "send-keys", name, "down"], timeout=30)
         time.sleep(0.5)
     return False
 
@@ -2383,6 +2400,8 @@ PANE_READY_WAIT_SECONDS = 2
 # codex 第一轮对话之后才报会话，不等。
 SESSION_START_WAIT = 15
 SESSION_START_POLL = 0.5
+# agent start 返回以后最多看几轮（settle_startup）：处理一个弹窗、等一次还没稳定的状态各占一轮，最后确认起好再占一轮。
+STARTUP_ROUNDS = 8
 
 
 def wait_session_start(name: str) -> Optional[str]:
@@ -2397,6 +2416,111 @@ def wait_session_start(name: str) -> Optional[str]:
         time.sleep(SESSION_START_POLL)
 
 
+def pane_tail(pane: str) -> str:
+    """pane 最后的输出，放进起 agent 失败的报错里（不用再去读 pane）。读不到（pane 没了、herdr 超时）是空串，不盖掉原来的报错。"""
+    try:
+        return tail(pane_output(pane), 3000)
+    except DroverError:
+        return ""
+
+
+def answer_startup_dialog(name: str, status: str, action: str, label: str) -> dict:
+    """处理屏幕上的已知启动弹窗（STARTUP_DIALOGS 的动作），返回 startup_step 的一步：处理掉了是 {dialog: 记录名}，
+    信任弹窗上找不到肯定项是 {error, screen}（没有按任何确认键）。"""
+    if action != "select_yes":
+        herdr(["agent", "send-keys", name, action], timeout=30)
+    elif not select_affirmative(name):
+        return {"status": status, "screen": tail(agent_screen(name), 3000),
+                "error": "识别到信任弹窗，但没找到可选的肯定项，没有按任何确认键；看 screen 手动处理"}
+    herdr(["agent", "wait", name, "--timeout", "60000"], timeout=90)
+    return {"status": status, "dialog": label}
+
+
+def claude_ready(name: str, status: str) -> dict:
+    """claude 报 idle / done、屏幕底部没有弹窗：等会话开始（wait_session_start），等到了就是起好了。没等到再看一眼屏幕：
+    信任框在的时候会话不会开始（实测，herdr 一直没有会话 ID），机器忙时 herdr 先报了 idle、框是之后才画出来的，这时回去
+    按弹窗处理（again）；屏幕上还是没有弹窗（没装 herdr 的 claude 状态 hook，一直等不到会话 ID）照常算起好。"""
+    session = wait_session_start(name)
+    if session:
+        return {"status": status, "ready": True, "session_id": session}
+    if startup_dialog(agent_screen(name)):
+        return {"status": status, "again": True}
+    return {"status": status, "ready": True}
+
+
+def startup_step(name: str, kind: str) -> dict:
+    """看一眼刚起的 agent、走一步，返回 {status, …}，多出来的键说明走到了哪：
+    - again：还没稳定（working / unknown，已经等过它一次），或者 claude 等不到会话开始而屏幕上出了弹窗，再看一轮；
+    - dialog（记录名）：屏幕底部是已知弹窗，已经处理掉；
+    - ready（claude 等到会话开始时带 session_id）：起好了；
+    - error 和 screen：卡在不认识的界面上，或者信任弹窗上找不到肯定项；
+    - 都没有、status 是 gone：agent 退出了。
+    有没有弹窗看屏幕，不看 herdr 报的是 blocked 还是 idle（见 STARTUP_DIALOGS 上面的说明）。codex 报 idle / done 时不读屏：
+    它的屏幕没有横线可切，续上的会话正文里出现信任框的字会被当成弹窗；它的弹窗 herdr 报 blocked 的照旧认。"""
+    status = agent_status(name)
+    if status is None:
+        return {"status": "gone"}
+    if status not in ("idle", "done", "blocked"):
+        # working / unknown：启动期的瞬时状态（比如接受信任后加载配置），等它稳定再看。
+        herdr(["agent", "wait", name, "--timeout", "60000"], timeout=90)
+        return {"status": status, "again": True}
+    if status != "blocked" and kind != "claude":
+        return {"status": status, "ready": True}
+    screen = agent_screen(name)
+    found = startup_dialog(screen)
+    if found:
+        return answer_startup_dialog(name, status, *found)
+    if status == "blocked":
+        return {"status": status, "screen": tail(screen, 3000),
+                "error": "agent 卡在不认识的界面上，按 dispatch.md 第 7 节决策表处理"}
+    return claude_ready(name, status)
+
+
+def settle_startup(name: str, kind: str) -> dict:
+    """herdr agent start 返回以后把 agent 带到就绪：一轮一轮看（startup_step），已知的启动弹窗逐个处理掉（每个 --add-dir
+    一个信任框，连着弹），直到起好、卡住或者退出。返回最后那一步（startup_step 的返回，去掉 again / dialog）加上
+    startup_dialogs_handled；看满 STARTUP_ROUNDS 轮还没起好的是 {status, screen, error}。"""
+    handled: list = []
+    step: dict = {"status": None}
+    for _ in range(STARTUP_ROUNDS):
+        time.sleep(STARTUP_SETTLE_SECONDS if not handled else 1)
+        step = startup_step(name, kind)
+        if "dialog" in step:
+            handled.append(step.pop("dialog"))
+        elif not step.pop("again", False):
+            break
+    else:
+        step = {"status": step["status"], "screen": tail(agent_screen(name), 3000),
+                "error": "启动后状态一直没稳定到 idle（连续处理弹窗或等待后仍不就绪），看 screen 后按第 7 节决策表处理"}
+    return {**step, "startup_dialogs_handled": handled}
+
+
+def launch_agent(cmd: list, pane: str) -> dict:
+    """执行 herdr agent start（cmd），返回 herdr 报的这个 agent（工作目录、会话 ID；会话开始了才有会话 ID，见
+    SESSION_START_WAIT）。herdr 报 agent_not_ready 的算起来了（返回空的，之后 settle_startup 接着看），别的失败抛 DroverError。"""
+    # 刚分屏 / 新建 tab 的 pane，shell 可能还没初始化完，herdr 会报 agent_pane_busy（复审起不来过）。
+    # 这种情况等一下再试；其它错误照旧直接失败。
+    for attempt in range(PANE_READY_RETRIES + 1):
+        ok, res = herdr(cmd, timeout=150)
+        if ok or res.get("code") != "agent_pane_busy" or attempt == PANE_READY_RETRIES:
+            break
+        time.sleep(PANE_READY_WAIT_SECONDS)
+    if not ok and res.get("code") != "agent_not_ready":
+        # 带上 pane 最后的输出：herdr 只说超时（实测 code 是 timeout、"timed out waiting for agent startup"），原因在 pane 里。
+        # 出过一次：shell 的启动脚本在等按键（oh-my-zsh 问要不要更新），把 herdr 打进去的命令的第一个字符吃掉了，pane 里是
+        # "command not found: laude"，等满 120 秒才报超时（用一个启动时等按键的 shell 复现过）。
+        raise DroverError("herdr agent start 失败", command="herdr " + shlex.join(cmd), error=res,
+                          pane_output=pane_tail(pane))
+    return (res.get("agent") or {}) if ok else {}
+
+
+def started_facts(started: dict, session: Optional[str]) -> dict:
+    """起好的 agent 要带进返回的：herdr 报的工作目录 cwd、会话 ID session_id（有才有）。session 是等会话开始等到的那个
+    （settle_startup），没等到用 agent start 返回里的。"""
+    session = session or (started.get("agent_session") or {}).get("value")
+    return {k: v for k, v in (("cwd", started.get("cwd")), ("session_id", session)) if v}
+
+
 def start_agent(name: str, kind: str, pane: str, agent_args: list, dry_run: bool) -> dict:
     check_agent_name(name)
     cmd = ["agent", "start", name, "--kind", kind, "--pane", pane, "--timeout", "120000", "--", *agent_args]
@@ -2407,62 +2531,16 @@ def start_agent(name: str, kind: str, pane: str, agent_args: list, dry_run: bool
     if ok and any(x.get("name") == name for x in listing.get("agents", [])):
         raise DroverError(f"agent 名 {name} 已被占用，换一个名字")
 
-    # 刚分屏 / 新建 tab 的 pane，shell 可能还没初始化完，herdr 会报 agent_pane_busy（复审起不来过）。
-    # 这种情况等一下再试；其它错误照旧直接失败。
-    for attempt in range(PANE_READY_RETRIES + 1):
-        ok, res = herdr(cmd, timeout=150)
-        if ok or res.get("code") != "agent_pane_busy" or attempt == PANE_READY_RETRIES:
-            break
-        time.sleep(PANE_READY_WAIT_SECONDS)
-    if not ok and res.get("code") != "agent_not_ready":
-        raise DroverError("herdr agent start 失败", command="herdr " + shlex.join(cmd), error=res)
-    started = (res.get("agent") or {}) if ok else {}  # herdr 报的工作目录、会话 ID（会话开始了才有，见 SESSION_START_WAIT）
-    seen = {k: v for k, v in (("cwd", started.get("cwd")),
-                              ("session_id", (started.get("agent_session") or {}).get("value"))) if v}
-
-    handled: list = []
-    status: Optional[str] = None
-    for _ in range(6):
-        time.sleep(STARTUP_SETTLE_SECONDS if not handled else 1)
-        status = agent_status(name)
-        if status is None:
-            return {"ok": False, "name": name, "pane_id": pane, "status": "gone",
-                    "startup_dialogs_handled": handled,
-                    "pane_output": tail(pane_output(pane), 3000),
-                    "command": "herdr " + shlex.join(cmd),
-                    "error": "agent 启动后又退出了，看 pane_output 里的报错；修正参数后可在同一个 pane 重新 agent-start"}
-        if status in ("idle", "done"):
-            break
-        if status != "blocked":
-            # working / unknown：启动期的瞬时状态（比如接受信任后加载配置），等它稳定再看。
-            herdr(["agent", "wait", name, "--timeout", "60000"], timeout=90)
-            continue
-        screen = agent_screen(name)
-        match = next(((key, label) for pattern, key, label in STARTUP_DIALOGS if pattern.search(screen)), None)
-        if match is None:
-            return {"ok": False, "name": name, "pane_id": pane, "status": status,
-                    "startup_dialogs_handled": handled, "screen": tail(screen, 3000),
-                    "error": "agent 卡在不认识的界面上，按 dispatch.md 第 7 节决策表处理"}
-        action, label = match
-        if action == "select_yes":
-            if not select_affirmative(name):
-                return {"ok": False, "name": name, "pane_id": pane, "status": status,
-                        "startup_dialogs_handled": handled, "screen": tail(agent_screen(name), 3000),
-                        "error": "识别到信任弹窗，但没找到可选的肯定项，没有按任何确认键；看 screen 手动处理"}
-        else:
-            herdr(["agent", "send-keys", name, action], timeout=30)
-        herdr(["agent", "wait", name, "--timeout", "60000"], timeout=90)
-        handled.append(label)
-    else:
-        return {"ok": False, "name": name, "pane_id": pane, "status": status,
-                "startup_dialogs_handled": handled, "screen": tail(agent_screen(name), 3000),
-                "error": "启动后状态一直没稳定到 idle（连续处理弹窗或等待后仍不就绪），看 screen 后按第 7 节决策表处理"}
-    if kind == "claude":
-        session = wait_session_start(name)
-        if session:
-            seen["session_id"] = session
-    return {"ok": status in ("idle", "done"), "name": name, "kind": kind, "pane_id": pane, "status": status,
-            "startup_dialogs_handled": handled, **seen,
+    started = launch_agent(cmd, pane)
+    outcome = settle_startup(name, kind)
+    stuck = {"ok": False, "name": name, "pane_id": pane, "status": outcome["status"],
+             "startup_dialogs_handled": outcome["startup_dialogs_handled"]}
+    if outcome["status"] == "gone":
+        return {**stuck, "pane_output": pane_tail(pane), "command": "herdr " + shlex.join(cmd),
+                "error": "agent 启动后又退出了，看 pane_output 里的报错；修正参数后可在同一个 pane 重新 agent-start"}
+    if "error" in outcome:
+        return {**stuck, "screen": outcome["screen"], "error": outcome["error"]}
+    return {**stuck, "ok": True, "kind": kind, **started_facts(started, outcome.get("session_id")),
             "command": "herdr " + shlex.join(cmd)}
 
 
@@ -3198,20 +3276,29 @@ def sync_resume_reports(launches: list) -> dict:
 
 
 # herdr 按续命令拉回的 claude 先停在 "Adding a new directory" 信任框上（问 --add-dir 加的目录；这个框的信任只管一个进程，续同一个
-# 会话也要重新批，实测），光标默认在 "No, exit"。drover 起、续的时候 start_agent 自动批；herdr 拉回的由后台维护顺带批
-# （approve_trust_dialogs，每轮先做这一步）。只认：drover 起的 claude（drover_launches 对得上名字、pane、宿主）、herdr 报 blocked、
-# 屏幕是这个框（TRUST_ADD_DIR_RE）、框里问的目录是 drover 起它时 --add-dir 加的（launch_target 重建的参数里的：worker 是
-# ~/.drover/<slug> 和记录里的 add_dirs，编排者是 ~/.drover）。对不上的一律不碰。照 start_agent 用 select_affirmative 把光标移到
-# 肯定项再回车，绝不发 esc（这个框里 esc 就是退出）；连着弹的（每个 --add-dir 一个）逐个批，目录对不上的那个停下不碰。拿这个
-# agent 的锁（和发话、释放、agent-start 互斥，不和 start_agent 抢着按键），批了往 stderr 写一行（后台跑时进 upkeep.log）。
+# 会话也要重新批，实测），光标默认在否定项上（见 TRUST_ADD_DIR_RE 上面的说明）。drover 起、续的时候 start_agent 自动批；herdr
+# 拉回的由后台维护顺带批（approve_trust_dialogs，每轮先做这一步）。只认：drover 起的 claude（drover_launches 对得上名字、
+# pane、宿主）、herdr 报的是停着的状态（TRUST_CHECK_STATUSES）、屏幕底部是这个框（最后一条纯横线以下，TRUST_ADD_DIR_RE）、
+# 框里问的目录是 drover 起它时 --add-dir 加的（launch_target 重建的参数里的：worker 是 ~/.drover/<slug> 和记录里的 add_dirs，
+# 编排者是 ~/.drover）。对不上的一律不碰。照 start_agent 用 select_affirmative 把光标移到肯定项再回车，绝不发 esc（这个框里
+# esc 就是退出）；连着弹的（每个 --add-dir 一个）逐个批，目录对不上的那个停下不碰。拿这个 agent 的锁（和发话、释放、
+# agent-start 互斥，不和 start_agent 抢着按键），批了往 stderr 写一行（后台跑时进 upkeep.log）。
+# 有没有框看屏幕、不看 herdr 报的是不是 blocked：herdr 0.9.5 对 Claude Code 2.1.337 的这个框报 idle（见 STARTUP_DIALOGS 上面
+# 的说明），只认 blocked 的那一版就不批了。代价是每轮（一分钟一次）给每个 drover 起的、停着的 claude 多读一次屏
+# （herdr agent read，实测连读 10 次平均 7 毫秒、最慢 11 毫秒，含起 herdr 客户端进程）；先不拿锁读一眼，屏幕上真是这个框
+# 才去拿锁，平时不占锁。没有按"herdr 有没有会话 ID"再缩小范围：新起的 claude 停在框上时 herdr 没有会话 ID（实测），
+# 但 herdr 拉回的那种有没有，没测过；读一次屏的开销也不值得为它多一条没验证的条件。
 TRUST_DIR_RE = re.compile(r"Adding a new directory:[ \t]*\n([\s\S]*?)\n[ \t]*\n[ \t]*This\s+session")
 TRUST_SETTLE_SECONDS = 1.5  # 批完一个框等这么久再看是不是还有下一个
 TRUST_MAX_DIALOGS = 4       # 一轮最多连着批几个
+TRUST_CHECK_STATUSES = ("blocked", "idle", "done")  # 停着的状态：2.1.327 的框 herdr 报 blocked，2.1.337 的报 idle
 
 
 def trust_dialog_dir(screen: str) -> Optional[str]:
-    """屏幕上 "Adding a new directory" 信任框问的目录（窄 pane 里折了行的拼回去）；不是这个框（TRUST_ADD_DIR_RE）是 None。"""
-    found = TRUST_DIR_RE.findall(screen) if TRUST_ADD_DIR_RE.search(screen) else []
+    """屏幕底部（最后一条纯横线以下）"Adding a new directory" 信任框问的目录（窄 pane 里折了行的拼回去）；底部不是这个框
+    （TRUST_ADD_DIR_RE）是 None：正文里原样出现的框（编排者读过 worker 卡住的屏幕）在输入框上面，不算。"""
+    region = below_last_hrule(screen)
+    found = TRUST_DIR_RE.findall(region) if TRUST_ADD_DIR_RE.search(region) else []
     return "".join(line.strip() for line in found[-1].splitlines()) if found else None
 
 
@@ -3220,26 +3307,48 @@ def real_path(path: str) -> str:
     return str(Path(path).expanduser().resolve())
 
 
+def trust_dir_asked(t: dict) -> Optional[str]:
+    """t（drover_launches 的一项）现在是不是停在 drover 给它加的目录的信任框上：是就返回框里问的目录，屏幕不是这个框、问的
+    目录不是 drover 加的都是 None。"""
+    allowed = {real_path(v) for k, v in zip(t["args"], t["args"][1:]) if k == "--add-dir"}
+    shown = trust_dialog_dir(agent_screen(t["name"]))
+    return shown if shown and real_path(shown) in allowed else None
+
+
+def on_trust_dialog(t: dict) -> bool:
+    """（不拿锁先看一眼）t 是不是停在 drover 给它加的目录的信任框上；读屏失败（herdr 超时）当成不是，下一轮再看。"""
+    try:
+        return trust_dir_asked(t) is not None
+    except DroverError:
+        return False
+
+
 def approve_trust(t: dict) -> list:
     """（拿着 t 这个 agent 的锁）t 停在 drover 给它加的目录的信任框上就批（select_affirmative），连着弹的逐个批；返回批了的目录。
     屏幕不是这个框、目录不是 drover 加的、找不到肯定项时停下，不按别的键；herdr 调用失败（读屏、按键超时）也停下，下一轮再看。"""
-    allowed = {real_path(v) for k, v in zip(t["args"], t["args"][1:]) if k == "--add-dir"}
     approved: list = []
     with contextlib.suppress(DroverError):
         for _ in range(TRUST_MAX_DIALOGS):
-            shown = trust_dialog_dir(agent_screen(t["name"]))
-            if not shown or real_path(shown) not in allowed or not select_affirmative(t["name"]):
+            shown = trust_dir_asked(t)
+            if not shown or not select_affirmative(t["name"]):
                 break
             approved.append(shown)
             time.sleep(TRUST_SETTLE_SECONDS)
     return approved
 
 
+def trust_candidates(launches: list) -> list:
+    """drover 起的 claude 里这一轮要批信任框的：停着（TRUST_CHECK_STATUSES），屏幕上是 drover 给它加的目录的信任框
+    （on_trust_dialog，每个读一次屏）。"""
+    return [t for t in launches
+            if t["kind"] == "claude" and t["status"] in TRUST_CHECK_STATUSES and on_trust_dialog(t)]
+
+
 def approve_trust_dialogs(launches: list) -> dict:
-    """后台维护的第一步（见上面的说明）：drover 起的 claude 里 herdr 报 blocked 的，停在 drover 加的目录的信任框上就批
-    （approve_trust，拿着这个 agent 的锁）。返回 approved（name、pane、dirs：批了的目录）、busy（锁被拿着、这一轮跳过的名字）。"""
-    blocked = [t for t in launches if (t["kind"], t["status"]) == ("claude", "blocked")]
-    done, busy = locked_each(blocked, approve_trust)
+    """后台维护的第一步（见上面的说明）：停在 drover 加的目录的信任框上的 drover claude（trust_candidates）逐个批
+    （approve_trust，拿着这个 agent 的锁）。返回 approved（name、pane、dirs：批了的目录）、busy（停在框上、锁被拿着、
+    这一轮跳过的名字）。"""
+    done, busy = locked_each(trust_candidates(launches), approve_trust)
     approved = [{"name": t["name"], "pane": t["pane"], "dirs": dirs} for t, dirs in done if dirs]
     for a in approved:
         print(f"{clock(time.time())} upkeep：批了 {a['name']}（pane {a['pane']}）的 \"Adding a new directory\" 信任框："
@@ -5059,7 +5168,10 @@ def background_shells(name: str) -> int:
 # codex 是 "■ stream error / stream disconnected / unexpected status 502"。只认行首的错误行，而且它得是屏幕上最后一个输出块：
 # 正文里提到 "API Error"（误报过两次：worker 报告里写了 "API_ERROR_RE 不认 API Error"，编排者的收尾总结里也写了）、
 # 更早的块是错误但之后又有正常输出，都不算。
-CLAUDE_API_ERROR_RE = re.compile(r"^\s*(?:[⏺⎿]\s*)?API Error\b")
+# Claude Code 2.1.337 起错误行换了行首，是顶格的 ∷（实测 "∷ API Error: Upstream access forbidden, …"、
+# "∷ Please run /login · API Error: 403 …"：前面可能还有一句别的）。只认 ⏺ / ⎿ 的那一版把它报成 done，被打断的 worker 没人
+# 叫它接着做、10 分钟后被当成闲置释放了。∷ 必须顶格：正文里引用这一行时是缩进的续行，不算。
+CLAUDE_API_ERROR_RE = re.compile(r"^\s*(?:[⏺⎿]\s*)?API Error\b|^∷.*\bAPI Error\b")
 CODEX_API_ERROR_RE = re.compile(r"(?i)^\s*■\s*(?:stream (?:error|disconnected)|unexpected status \d{3})")
 # 输出块的开头：Claude Code 的 ⏺、codex 的 •，都在行首。从下往上先碰到它，说明错误行（如果有）不是最后一个块。
 # codex 的输入框以 › / » 开头、一定在错误行下面，不能算块开头。
@@ -5077,6 +5189,16 @@ HRULE_RE = re.compile(r"^\s*─{10,}\s*$")
 DIALOG_QUESTION_RE = re.compile(r"^\s*(?:Do you want to|Would you like to)\b")
 DIALOG_FIRST_OPTION_RE = re.compile(r"^\s*(?:❯\s*)?1\.\s")
 DIALOG_CURSOR_RE = re.compile(r"^\s*❯\s*\d+\.\s")
+# 确认框滚出了屏幕（Claude Code 2.1.337，实测）：确认框在的时候画面被往上翻了（复现时发的是 PageUp；用户在 pane 里滚滚轮估计
+# 也一样），屏幕上没有确认框、也没有输入框和状态栏，只在最后一行内容的末尾盖着一句提示："Waiting for your answer (click) ↓"
+# （离底部近）或 "Waiting for your answer · fn+↓ to scroll"（翻得远），最下面是带会话名的横线。herdr 0.9.5 这时报 idle
+# （herdr agent explain：rule: osc_title_idle），watch 跟着报 done，一个等确认的 worker 就这样被当成闲置释放了。
+# 只认"最后一行内容以这句提示结尾"（横线和空行不算内容）：平时最后一行是状态栏，正文里引用这句提示的在输入框上面，不算；
+# 空闲时往上翻的提示是 "Jump to bottom"，也不算。提示后面的写法各版本、各平台可能不同，留 40 个字符的余地。
+# 把它翻回来：给 pane 发 PageDown 的原始序列，herdr pane send-text <pane> $'\x1b[6~'，多发几次到确认框出现为止（实测发到底
+# 以后再多发几次，光标还在第一项上）；herdr 的 send-keys 不认 pagedown。drover 不替编排者翻，见 docs/troubleshooting.md。
+DIALOG_OFFSCREEN_RE = re.compile(r"Waiting for your answer\b.{0,40}$")
+RULE_LINE_RE = re.compile(r"^\s*─{10,}(?:\s.*─)?\s*$")
 # 弹框指纹里抹掉的时长（3s、1m 12s）和时钟；普通数字保留（连续两个确认常常只差数字，比如 sips -Z 512 和 sips -Z 1024）。
 DURATION_RE = re.compile(r"(?:\d+(?:\.\d+)?(?:ms|s|m|h)\b\s*)+|\d{1,2}:\d{2}(?::\d{2})?")
 # 判断弹框读多少行屏幕：完整的 Bash 确认框从顶部横线到底部有 16 行（实测），14 行读不全。
@@ -5100,11 +5222,21 @@ def last_hrule(lines: list) -> Optional[int]:
     return None
 
 
-def permission_dialog(screen: str) -> bool:
-    """屏幕底部是不是 Claude Code 的确认弹框。弹框太高、顶部横线不在读到的范围里时看整屏（这时屏幕上也没有输入框）。"""
+def below_last_hrule(screen: str) -> str:
+    """屏幕上最后一条纯横线以下的部分，没有纯横线就是整屏（见 HRULE_RE 上面的说明）：弹框在的时候是整个弹框，平时只剩状态栏。"""
     lines = screen.splitlines()
     top = last_hrule(lines)
-    region = lines if top is None else lines[top + 1:]
+    return "\n".join(lines if top is None else lines[top + 1:])
+
+
+def dialog_offscreen(lines: list) -> bool:
+    """确认框是不是滚出了屏幕、只剩一句提示（见 DIALOG_OFFSCREEN_RE 上面的说明）：最后一行内容（横线、空行不算）以它结尾。"""
+    last = next((text for text in reversed(lines) if text.strip() and not RULE_LINE_RE.match(text)), "")
+    return bool(DIALOG_OFFSCREEN_RE.search(last))
+
+
+def dialog_in(region: list) -> bool:
+    """region（最后一条纯横线以下的那些行）里有没有确认弹框："Do you want to …?" 问句后面紧跟带光标 ❯ 的编号选项。"""
     for i, line in enumerate(region):
         if not DIALOG_QUESTION_RE.match(line):
             continue
@@ -5117,6 +5249,14 @@ def permission_dialog(screen: str) -> bool:
                     return True
                 break
     return False
+
+
+def permission_dialog(screen: str) -> bool:
+    """屏幕底部是不是 Claude Code 的确认弹框（dialog_in），或者确认框滚出了屏幕、只剩一句提示（dialog_offscreen）。
+    弹框太高、顶部横线不在读到的范围里时看整屏（这时屏幕上也没有输入框）。"""
+    lines = screen.splitlines()
+    top = last_hrule(lines)
+    return dialog_offscreen(lines) or dialog_in(lines if top is None else lines[top + 1:])
 
 
 def dialog_fingerprint(screen: str) -> str:
