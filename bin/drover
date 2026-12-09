@@ -53,7 +53,8 @@ JSON 对象，字段 ok 表示是否成功；失败时 error 字段说明原因�
   wrapup        收尾汇总的事实（只读）：各仓库推到哪条分支哪个提交、远端核对、改动文件分类、新增配置键引用、整体检查、
                 待清理的 worktree；--draft 写 ~/.drover/<slug>/wrapup.md 骨架
   main-register 把当前 pane 的 agent 登记成主会话（herdr 里改名为 drover，飞书 oncall 按这个名字认主会话）；
-                --hook 给 Claude Code 的 SessionStart hook 用（静默，退出码恒为 0）；登记上了写 main-session.json，
+                --hook 给 Claude Code 的 SessionStart hook 用（退出码恒为 0；登记上了在后台开看板 tab；只在主工作台里、
+                终端是桌面版 Herdr 的时候往会话里说一句，别的情况不输出）；登记上了写 main-session.json，
                 顺带记下主会话载入时的规则（main-rules.json）、触发自动更新检查
   oncall        飞书 oncall（内置的 herdr-oncall 插件）：pair 发起配对并给出配对链接（--wait 等到配上再发测试消息），
                 unpair / test / on / off 交给插件执行，status 看插件、飞书配对和主会话登记状态
@@ -542,6 +543,35 @@ def herdr(args: list, *, timeout: Optional[float] = 120) -> tuple[bool, dict]:
     return False, err
 
 
+# 桌面版 Herdr 的终端。drover 只在命令行版 Herdr 里能用（要它的 pane、agent、tab），不适配桌面版。两种终端按环境变量分：
+# 命令行版给每个 pane 设 HERDR_ENV=1（herdr src/pane.rs）；桌面版（herdr-core）不设，给每个终端设 HC_TERMINAL_ID
+# （herdr-core crates/herdr-core/src/api/run.rs）。两个都有，是在桌面版的终端里进了命令行版，按命令行版算。
+# 照 README 装完、却在桌面版里开主会话的人，以前只看到"不在 Herdr 里"，不知道差在哪；这几处在桌面版的终端里改成说清楚。
+HERDR_TUI_URL = "https://herdr.dev/tui"
+HERDR_INSTALL_URL = "https://herdr.dev/tui/docs/install/"
+
+
+def desktop_terminal() -> bool:
+    return os.environ.get("HERDR_ENV") != "1" and bool(os.environ.get("HC_TERMINAL_ID"))
+
+
+def desktop_terminal_text() -> str:
+    """桌面版 Herdr 的终端里说的那句话：这是哪种终端、drover 要在哪用、怎么过去；没有 herdr 命令时先说去哪装（install.py
+    的 plan_herdr：缺 herdr 时加了 --install-deps 才替你装）。一行、句末不带标点，嵌得进"不是主会话（原因）"那样的句子。"""
+    enter = "在这个终端里输入 herdr 进命令行版"
+    if not shutil.which("herdr"):
+        enter = (f"这台机器上还没有 herdr 命令，先照 {HERDR_INSTALL_URL} 装（或者重跑 drover 的 install.py 时加 "
+                 f"--install-deps），再{enter}")
+    where = f"（{home_path(TRUSTED_ROOT)}）" if TRUSTED_ROOT else ""
+    return (f"这是桌面版 Herdr 的终端，drover 要在命令行版 Herdr（{HERDR_TUI_URL}）里用：{enter}，"
+            f"然后 cd 到主工作台{where}、启动 claude 或 codex")
+
+
+def outside_herdr(plain: str) -> str:
+    """原来说"不在 Herdr 里""herdr 连不上"的地方用：桌面版 Herdr 的终端里换成 desktop_terminal_text，别的终端还是 plain。"""
+    return desktop_terminal_text() if desktop_terminal() else plain
+
+
 def is_under(path: str, root: Path) -> bool:
     try:
         Path(path).resolve().relative_to(root.resolve())
@@ -839,7 +869,7 @@ def config_info() -> dict:
 
 def cmd_preflight(a: argparse.Namespace) -> dict:
     if os.environ.get("HERDR_ENV") != "1":
-        raise DroverError("不在 Herdr 中（HERDR_ENV 不是 1），无法派发。请在 Herdr 管理的 pane 里运行。")
+        raise DroverError(outside_herdr("不在 Herdr 中（HERDR_ENV 不是 1），无法派发。请在 Herdr 管理的 pane 里运行。"))
     if not shutil.which("herdr"):
         raise DroverError("找不到 herdr 命令")
     p = run(["herdr", "status"], timeout=30)
@@ -2563,6 +2593,12 @@ HOST_KINDS = ("claude", "codex")
 NO_CALLER_KIND = "认不出调用方的宿主（不在 Herdr 的 pane 里，或这个 pane 里没有 claude / codex agent）"
 
 
+def no_caller_kind(plain: str) -> DroverError:
+    """没给 --kind、又认不出调用方的宿主时抛的错。plain 是原来那句（带 NO_CALLER_KIND，让加 --kind）；桌面版 Herdr 的终端里
+    换成说明这是桌面版的终端（outside_herdr）：加了 --kind 也没有 pane 可起 agent，不提它。明确给了 --kind 的不到这里。"""
+    return DroverError(outside_herdr(plain), caller_pane=os.environ.get("HERDR_PANE_ID"))
+
+
 def agent_kind(target: str) -> Optional[str]:
     """herdr 里这个 agent（pane ID 或 agent 名）的宿主；查不到、类型不是 claude / codex 时 None。"""
     kind = (pane_agent(target) or {}).get("agent")
@@ -2665,8 +2701,7 @@ def agent_start_kind(a: argparse.Namespace, previous: Optional[dict]) -> tuple[s
         return previous["kind"], "record"
     kind, source = task_default_kind(a.slug)
     if kind is None:
-        raise DroverError(f"{STATE_HOME / a.slug / 'orch.json'} 里没有 default_kind，又{NO_CALLER_KIND}：加 --kind claude|codex",
-                          caller_pane=os.environ.get("HERDR_PANE_ID"))
+        raise no_caller_kind(f"{STATE_HOME / a.slug / 'orch.json'} 里没有 default_kind，又{NO_CALLER_KIND}：加 --kind claude|codex")
     return kind, source
 
 
@@ -3537,8 +3572,7 @@ def orch_kinds(explicit: Optional[str], parent: Optional[str]) -> tuple[str, str
     caller = None if explicit and inherited else caller_kind()
     kind = explicit or caller
     if kind is None:
-        raise DroverError(f"{NO_CALLER_KIND}：加 --kind claude|codex 指定编排者跑在哪个宿主里",
-                          caller_pane=os.environ.get("HERDR_PANE_ID"))
+        raise no_caller_kind(f"{NO_CALLER_KIND}：加 --kind claude|codex 指定编排者跑在哪个宿主里")
     return kind, "explicit" if explicit else "caller", inherited or caller or kind
 
 
@@ -4208,17 +4242,18 @@ def in_workspace(path: Optional[str]) -> bool:
 def main_register(hook: bool, info: dict) -> dict:
     """把当前 pane 的 agent 改名为 drover。拒绝时抛 DroverError（reason 说明是哪种情况）。
     --hook 额外要求工作目录就是主工作台，并且先等 herdr 换上 hook 输入里的那个 session。"""
-    pane = os.environ.get("HERDR_PANE_ID")
-    if os.environ.get("HERDR_ENV") != "1" or not pane:
-        raise DroverError("不在 Herdr 的 pane 里（HERDR_ENV 不是 1 或没有 HERDR_PANE_ID）：主会话要在 Herdr 里打开才能登记",
-                          reason="not_in_herdr")
     if hook:
         # 本机每个 Claude Code 会话（worker、编排者、别处开的）都会跑这个 hook：先做不调 herdr 的检查，绝大多数到这里就结束。
+        # 排在"在不在 Herdr 里"前面：桌面版终端里的提示（cmd_main_register_hook）只给在主工作台开的会话。
         if TRUSTED_ROOT is None:
             raise DroverError(NO_WORKSPACE_ERROR, reason="no_workspace")
         cwd = str(info.get("cwd") or os.getcwd())
         if not in_workspace(cwd):
             raise DroverError(f"工作目录 {cwd} 不是主工作台 {TRUSTED_ROOT}，不是主会话", reason="not_workspace")
+    pane = os.environ.get("HERDR_PANE_ID")
+    if os.environ.get("HERDR_ENV") != "1" or not pane:
+        plain = "不在 Herdr 的 pane 里（HERDR_ENV 不是 1 或没有 HERDR_PANE_ID）：主会话要在 Herdr 里打开才能登记"
+        raise DroverError(outside_herdr(plain), reason="not_in_herdr")
     env_ws = os.environ.get("HERDR_WORKSPACE_ID")
     check_not_orch(env_ws)
     # 认出是主会话之后：记下"载入时"的规则、触发自动更新检查（main_session_seen）。hook 里越早越好：下面等 herdr 换 session
@@ -4294,11 +4329,33 @@ def cmd_main_register(a: argparse.Namespace) -> dict:
     return main_register(False, {})
 
 
+def desktop_hook_notice(text: str) -> None:
+    """SessionStart hook 在桌面版 Herdr 的终端里往 stdout 写的一个 JSON（text 是 desktop_terminal_text 那句）。两个字段说同一件
+    事：systemMessage 给用户看（Claude Code hooks 文档 Common JSON output fields："Warning message shown to the user"）；
+    additionalContext 进模型的上下文（SessionStart："String added to Claude's context at the start of the conversation,
+    before the first prompt"），让模型回第一条消息时转告——用户没注意到那行提示也漏不掉。不用退出码 2：install.py 装的
+    hook 命令末尾是 `|| true`，退出码传不到 Claude Code。"""
+    context = (f"（drover 的 SessionStart hook 加的，不是用户的话）{text}。在这里 drover 的登记、看板、派任务、追踪都用不了："
+               "回用户第一条消息时先把这件事原样告诉用户，再处理那条消息；\"会话刚开始\"的那几步不用做（都会报同一句）。")
+    print(json.dumps({"systemMessage": f"drover：{text}。",
+                      "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}},
+                     ensure_ascii=False), flush=True)
+
+
 def cmd_main_register_hook(a: argparse.Namespace) -> int:
-    """SessionStart hook 用：不管成败退出码都是 0，stdout 什么都不写（Claude Code 会把 SessionStart hook 的 stdout
-    塞进会话上下文），不打扰会话。为什么没登记上，手动跑一次不带 --hook 的 main-register 就能看到原因。"""
+    """SessionStart hook 用：不管成败退出码都是 0。登记上了就在后台开看板 tab（board_tab_background，不等它）。
+    stdout 只在一种情况下写：工作目录是主工作台、终端是桌面版 Herdr 的（desktop_hook_notice）——照 README 装完却在桌面版里
+    开了主会话，不说的话 drover 什么都不做，也没有任何提示。别的情况照旧什么都不写（Claude Code 会把 SessionStart hook 的
+    stdout 塞进会话上下文），不打扰会话：为什么没登记上，手动跑一次不带 --hook 的 main-register 就能看到原因。"""
     try:
-        main_register(True, hook_input())
+        try:
+            main_register(True, hook_input())
+        except DroverError as exc:
+            if exc.extra.get("reason") != "not_in_herdr" or not desktop_terminal():
+                raise
+            desktop_hook_notice(exc.message)
+        else:
+            board_tab_background()
     except BaseException:  # noqa: BLE001 —— hook 里任何失败（含 herdr 超时、找不到命令、Ctrl-C）都只能静默放过
         pass
     return 0
@@ -5083,9 +5140,8 @@ def brief_kind(a: argparse.Namespace, warnings: list) -> tuple[str, str]:
         return released["kind"], "record"
     kind, source = task_default_kind(a.slug)
     if kind is None:
-        raise DroverError(f"herdr 里没有 agent {a.name}，{STATE_HOME / a.slug / 'orch.json'} 里没有 default_kind，"
-                          f"又{NO_CALLER_KIND}：加 --kind claude|codex（和要收任务书的 agent 一致）",
-                          caller_pane=os.environ.get("HERDR_PANE_ID"))
+        raise no_caller_kind(f"herdr 里没有 agent {a.name}，{STATE_HOME / a.slug / 'orch.json'} 里没有 default_kind，"
+                             f"又{NO_CALLER_KIND}：加 --kind claude|codex（和要收任务书的 agent 一致）")
     return kind, source
 
 
@@ -5520,6 +5576,11 @@ def list_agents() -> Optional[list]:
         return json.loads(p.stdout).get("result", {}).get("agents", [])
     except (json.JSONDecodeError, AttributeError):
         return None
+
+
+def herdr_unreachable() -> DroverError:
+    """list_agents 没拿到（看板、board --tab / --pane）时抛的错；桌面版 Herdr 的终端里说明要进命令行版（outside_herdr）。"""
+    return DroverError(outside_herdr("herdr 连不上（herdr agent list 失败）"))
 
 
 def live_panes() -> Optional[set]:
@@ -5967,22 +6028,28 @@ def watch_main(a: argparse.Namespace) -> int:
         time.sleep(a.interval)
 
 
-def main_wake_running(now: float) -> bool:
-    """有没有 watch --main --wake 在跑（board --json 的 drover.wake：Codex 主会话在会话刚开始、收到看板的"接上"、拿不准、
-    退路里的每条消息跑 board --json 时靠它决定要不要挂追踪）：心跳是带 --wake 的进程写的、没停满 MAIN_WATCH_STALE_MINUTES、
-    写它的进程还在。说错了都有兜底：说在其实不在，
-    看板的"接上"会送来；说不在其实在，再起的那个拿不到 MAIN_WAKE_LOCK 自己退出。"""
+def main_watch_beat(now: float) -> Optional[dict]:
+    """正在跑的 watch --main 的心跳（MAIN_WATCH_LIVE_FILE：pid、at、wake）；没有在跑的返回 None。在跑 = 心跳没停满
+    MAIN_WATCH_STALE_MINUTES、写它的进程还在。只读一个小文件、探一下进程，不调 herdr。"""
     beat = read_json_dict(MAIN_WATCH_LIVE_FILE)
     at, pid = as_float(beat.get("at")), beat.get("pid")
-    if not beat.get("wake") or at is None or now - at >= MAIN_WATCH_STALE_MINUTES * 60 or not isinstance(pid, int):
-        return False
+    if at is None or now - at >= MAIN_WATCH_STALE_MINUTES * 60 or not isinstance(pid, int):
+        return None
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
-        return False
+        return None
     except OSError:
         pass  # 没权限发信号：进程在
-    return True
+    return beat
+
+
+def main_wake_running(now: float) -> bool:
+    """有没有 watch --main --wake 在跑（board --json 的 drover.wake：Codex 主会话在会话刚开始、收到看板的"接上"、拿不准、
+    退路里的每条消息跑 board --json 时靠它决定要不要挂追踪）：心跳是带 --wake 的进程写的、没停满 MAIN_WATCH_STALE_MINUTES、
+    写它的进程还在（main_watch_beat）。说错了都有兜底：说在其实不在，
+    看板的"接上"会送来；说不在其实在，再起的那个拿不到 MAIN_WAKE_LOCK 自己退出。"""
+    return bool((main_watch_beat(now) or {}).get("wake"))
 
 
 def main_wake_pending() -> list:
@@ -6373,7 +6440,7 @@ def board_rows(read_screens: bool, now: float) -> list:
     时间线只算不记（timeline_view）。herdr 连不上抛 DroverError。"""
     agents = list_agents()
     if agents is None:
-        raise DroverError("herdr 连不上（herdr agent list 失败）")
+        raise herdr_unreachable()
     if read_screens:
         note_observed(now)
     by_name = {x.get("name"): x for x in agents if x.get("name")}
@@ -7056,7 +7123,7 @@ def board_pane_ratio(main_pane: Optional[dict]) -> float:
 def board_main(agents: Optional[list]) -> dict:
     """--pane / --tab：herdr 里叫 drover 的主会话（agent list 的一项，要有 pane_id）。herdr 连不上、没登记都抛 DroverError。"""
     if agents is None:
-        raise DroverError("herdr 连不上（herdr agent list 失败）")
+        raise herdr_unreachable()
     main = next((x for x in agents if x.get("name") == MAIN_AGENT_NAME and x.get("pane_id")), None)
     if main is None:
         raise DroverError(f"herdr 里没有叫 {MAIN_AGENT_NAME} 的主会话：先在主会话里跑 {DROVER_CMD} main-register 登记，再开看板")
@@ -7168,6 +7235,33 @@ def board_tab(a: argparse.Namespace) -> dict:
                           herdr_error=res, tab_id=tab_id, pane_id=pane_id)
     return {**result, "reused": False, "tab_id": tab_id, "pane_id": pane_id, "command": BOARD_LIVE_CMD,
             **board_close_split(False)}
+
+
+# Claude Code 主会话开始时有两处会跑 board --tab：SessionStart hook 登记成功后在后台起的那条（board_tab_background），主会话
+# 照"会话刚开始"第 2 步自己跑的那条（兜底）。两条都看到"还没有看板 tab"就会开出两个，所以一次只跑一条（BOARD_TAB_LOCK）：
+# 后到的等前一条跑完，看到它写的 board-tab.json 就复用。
+BOARD_TAB_LOCK = STATE_HOME / "locks" / "board-tab.lock"
+BOARD_TAB_LOCK_WAIT = float(os.environ.get("DROVER_BOARD_TAB_LOCK_WAIT") or 60)  # 秒：一条 board --tab 平时不到 1 秒
+BOARD_TAB_LOG = STATE_HOME / "board-tab.log"  # 后台那条的输出：每次先一行"# 时间 …"（hook 写的），再是它的 JSON 结果
+BOARD_TAB_ARGV = [sys.executable, str(PKG_ROOT / "bin" / "drover"), "board", "--tab"]
+
+
+def board_tab_locked(a: argparse.Namespace) -> dict:
+    """board --tab：拿着 BOARD_TAB_LOCK 跑 board_tab。--dry-run 什么都不改，不拿；锁文件建不了（沙箱不能写）照常跑。"""
+    with contextlib.nullcontext(True) if a.dry_run else flock_file(BOARD_TAB_LOCK, BOARD_TAB_LOCK_WAIT) as got:
+        if got is False:
+            raise DroverError(f"另一条 board --tab 还没跑完（等了 {BOARD_TAB_LOCK_WAIT:g} 秒锁还没放开），稍后再试")
+        return board_tab(a)
+
+
+def board_tab_background() -> None:
+    """main-register --hook 登记成功后调：在后台起一条 board --tab（spawn_background：独立进程，不等它），结果和主会话自己跑
+    的一样，已有就复用。放后台：这个 hook 只有 15 秒，Claude Code 又要等同步的 SessionStart hook 跑完才发第一条消息（hooks
+    文档 "Claude Code sends your prompt once the synchronous SessionStart hooks finish"），board --tab 要调好几次 herdr，
+    不能让它拖慢启动、拖垮登记。开失败的原因在 BOARD_TAB_LOG 里；主会话照规则再跑 board --tab 时也会看到。不抛异常。"""
+    with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+        spawn_background(BOARD_TAB_ARGV, BOARD_TAB_LOG, "drover-board-tab",
+                         head=f"# {clock(time.time())} main-register --hook 登记成功，后台开看板 tab")
 
 
 def board_live_problem(pane: str) -> Optional[str]:
@@ -7432,7 +7526,7 @@ def board_reregister() -> Optional[tuple]:
 
 def cmd_board(a: argparse.Namespace) -> int:
     if a.pane or a.tab:
-        result = board_tab(a) if a.tab else board_pane(a)
+        result = board_tab_locked(a) if a.tab else board_pane(a)
         emit(result)
         return 0 if result.get("ok") else 1
     if a.live:
@@ -7483,7 +7577,7 @@ def main_caller() -> tuple[bool, Optional[str]]:
     已知限制：主会话退出后，同一个 pane 的 shell 里跑的也认成主会话。"""
     pane = os.environ.get("HERDR_PANE_ID")
     if not pane:
-        return False, "不在 herdr 的 pane 里"
+        return False, outside_herdr("不在 herdr 的 pane 里")
     main_pane = read_json_dict(MAIN_SESSION_FILE).get("pane_id")
     if not main_pane:
         return False, f"还没有登记过主会话（{MAIN_SESSION_FILE} 里没有 pane_id）"
@@ -13583,13 +13677,17 @@ def auto_update_tick() -> str:
         return "error"
 
 
-def spawn_background(argv: list, log_file: Path, label: str) -> None:
-    """后台独立进程跑 argv（自动更新、后台维护）：新会话（start_new_session：hook 超时被杀、终端关掉都不连带它），stdin 接
-    /dev/null，stdout / stderr 追加进 log_file（超过 BACKGROUND_LOG_MAX 先清空：后台维护每分钟追加一条），不继承调用方的其他
-    文件描述符（Claude Code 等 hook 的 stdout 关掉才算 hook 结束）。经 sh 放到后台（"$@" &）再退出：这里只等那个立刻退出的
-    sh，后台进程交给 init 收养，调用方（watch、看板一跑好几天）不用等它，也不会留下没收的子进程。label 是 sh 的 $0（ps 里看得到）。"""
+def spawn_background(argv: list, log_file: Path, label: str, head: Optional[str] = None) -> None:
+    """后台独立进程跑 argv（自动更新、后台维护、hook 开看板 tab）：新会话（start_new_session：hook 超时被杀、终端关掉都不连带它），
+    stdin 接 /dev/null，stdout / stderr 追加进 log_file（超过 BACKGROUND_LOG_MAX 先清空：后台维护每分钟追加一条），不继承调用方
+    的其他文件描述符（Claude Code 等 hook 的 stdout 关掉才算 hook 结束）。经 sh 放到后台（"$@" &）再退出：这里只等那个立刻退出的
+    sh，后台进程交给 init 收养，调用方（watch、看板一跑好几天）不用等它，也不会留下没收的子进程。label 是 sh 的 $0（ps 里看得到）。
+    head 给了就先在日志里写这一行（谁、什么时候起的），后台进程的输出接在它后面。"""
     big = log_file.exists() and log_file.stat().st_size > BACKGROUND_LOG_MAX
     with open(log_file, "w" if big else "a") as log:
+        if head:
+            log.write(head + "\n")
+            log.flush()
         subprocess.run(["/bin/sh", "-c", '"$@" &', label, *argv], stdin=subprocess.DEVNULL,
                        stdout=log, stderr=subprocess.STDOUT, cwd=str(STATE_HOME), start_new_session=True,
                        close_fds=True, timeout=10)
@@ -13965,22 +14063,43 @@ def cmd_rules(a: argparse.Namespace) -> int:
     return 0
 
 
+# rules --hook 顺带看主会话的追踪：Claude Code 主会话靠挂在后台的 watch --main 被叫醒，它没挂上（新开的会话还没接上、报完事件
+# 没重挂、被宿主结束了）时编排者的新结果、确认框都到不了主会话。以前只靠规则里"会话刚开始挂上"那一步和看板的"接上"兜底；
+# 这里在用户每条消息上由程序查一次、没在跑就提醒，不靠模型记得。只给 Claude Code 主会话（Codex 没装这个 hook，它的追踪走
+# watch --main --wake 和 board --json 的 drover.wake）。
+MAIN_WATCH_REMINDER = (
+    "（drover 的 UserPromptSubmit hook 加的提醒，不是用户的话）主会话的追踪没在跑（没有活着的 watch --main）：编排者有新结果、"
+    f"卡在确认框上时没有东西叫你。先用 Bash 的 run_in_background 跑 {DROVER_CMD} watch --main --until-event 挂上，"
+    "再处理这条消息；正要照\"会话刚开始\"那几步接上的，照那几步做就行（第 4 步就是它）。始终只挂一个。\n")
+
+
+def rules_changes() -> tuple[str, Optional[str]]:
+    """rules --hook 用：(要输出的规则改动, 这版区块)。区块和主会话载入时的（main-rules.json）不一样时是 rules_text 那一段和
+    区块；没变、没有区块、没有载入时的记录是 ("", None)。只读两个文件、算一次 sha1。"""
+    block = routing_block()
+    loaded = read_json_dict(MAIN_RULES_FILE)
+    if block is None or not loaded.get("digest") or loaded["digest"] == text_digest(block):
+        return "", None
+    return rules_text(block, loaded, False), block
+
+
 def cmd_rules_hook(a: argparse.Namespace) -> int:
-    """UserPromptSubmit hook（install.py 装的）：主会话的规则在它载入之后变了，就把改动打到 stdout（Claude Code 把它和这条
-    用户消息一起放进上下文），再记成"载入时"、标成已报，所以只输出一次。本机每个 Claude Code 会话的每条消息都跑：先比
-    stdin 里的 session_id 和 main-session.json 的（不调 herdr），不是主会话立刻结束；规则没变也只读两个文件、算一次 sha1，
-    不跑 git。不管成败退出码都是 0、出错不输出：绝不能拦下用户的消息。"""
+    """UserPromptSubmit hook（install.py 装的），输出打到 stdout（Claude Code 把它和这条用户消息一起放进上下文），两样：
+    主会话的规则在它载入之后变了，输出改动，再记成"载入时"、标成已报，所以只输出一次；主会话的追踪没在跑（main_watch_beat：
+    心跳和写它的进程），输出 MAIN_WATCH_REMINDER，挂上之前每条消息都提醒。两样都有时规则在前、空一行。
+    本机每个 Claude Code 会话的每条消息都跑：先比 stdin 里的 session_id 和 main-session.json 的（不调 herdr），不是主会话
+    立刻结束；是主会话、规则没变、追踪挂着也只读三个文件、算一次 sha1、探一下进程，不跑 git、不调 herdr。不管成败退出码都是
+    0、出错不输出：绝不能拦下用户的消息。"""
     try:
         sid = hook_input().get("session_id")
         if not (isinstance(sid, str) and sid and sid == read_json_dict(MAIN_SESSION_FILE).get("session_id")):
             return 0
-        block = routing_block()
-        loaded = read_json_dict(MAIN_RULES_FILE)
-        if block is None or not loaded.get("digest") or loaded["digest"] == text_digest(block):
-            return 0
-        sys.stdout.write(rules_text(block, loaded, False))
+        changes, block = rules_changes()
+        reminder = "" if main_watch_beat(time.time()) else MAIN_WATCH_REMINDER
+        sys.stdout.write("\n".join(filter(None, (changes, reminder))))
         sys.stdout.flush()
-        rules_read(block)
+        if block is not None:
+            rules_read(block)
     except BaseException:  # noqa: BLE001 —— hook 里任何失败都只能静默放过
         pass
     return 0
@@ -14206,7 +14325,9 @@ def build_parser() -> argparse.ArgumentParser:
                            f"（不抢焦点），在里面跑 {BOARD_LIVE_CMD}；记在 {BOARD_TAB_FILE}，那个 tab 还在主会话的 workspace 里就"
                            f"复用（reused: true）。复用时里面的看板是旧的（{BOARD_LIVE_FILE} 的心跳没有、不是这个 pane 的、版本和装着的"
                            f"不一样、超过 {BOARD_LIVE_STALE} 秒没更新）就 herdr pane send-keys <pane> ctrl+c 再 pane run 重启成现在的代码"
-                           f"（restarted: true、restart_reason）。顺带关掉 --pane 开的下方分屏（{BOARD_PANE_FILE} 记的 pane）")
+                           f"（restarted: true、restart_reason）。顺带关掉 --pane 开的下方分屏（{BOARD_PANE_FILE} 记的 pane）。"
+                           f"同一时间只跑一条：另一条没跑完就等它（最多 {BOARD_TAB_LOCK_WAIT:g} 秒），等到了多半是复用它开的那个；"
+                           "Claude Code 主会话的 SessionStart hook 登记成功后会在后台跑一条")
     mode.add_argument("--pane", action="store_true",
                       help=f"（旧的摆法，留着向后兼容；会话开始用 --tab）在主会话的 pane 下面切一个约 {BOARD_PANE_ROWS} 行高的 pane，"
                            f"在里面跑 {BOARD_LIVE_CMD}；记在 {BOARD_PANE_FILE}，那个 pane 还在主会话的 tab 里就复用（reused: true）")
@@ -14374,14 +14495,19 @@ def build_parser() -> argparse.ArgumentParser:
                        description="条件：在 Herdr 的 pane 里；当前 agent 还没有名字（已经叫 drover 就什么都不做）；不在编排者的 orch "
                                    "workspace 里；没有别的 agent 已经叫 drover（有就不动，报出那个 pane）。--hook 给 Claude Code 的 "
                                    "SessionStart hook 用：另外要求工作目录就是主工作台，先等 herdr 换上 stdin 里的 session_id，"
-                                   "不管成败退出码都是 0、stdout 不输出。认出是主会话后（不在 orch workspace 里）：--hook 和 Codex "
+                                   "不管成败退出码都是 0；登记上了在后台开看板 tab（同 board --tab，已有就复用，不等它，输出在 "
+                                   "~/.drover/board-tab.log）；stdout 只在工作目录是主工作台、终端是桌面版 Herdr 的（没有 "
+                                   "HERDR_ENV=1、有 HC_TERMINAL_ID）时写一个 JSON（systemMessage 给用户看、additionalContext 进"
+                                   "模型上下文：这是桌面版 Herdr 的终端，要输入 herdr 进命令行版），别的情况不输出。"
+                                   "认出是主会话后（不在 orch workspace 里）：--hook 和 Codex "
                                    "会话记下主会话载入时的 drover 规则（~/.drover/main-rules.json，drover rules 拿它比），"
                                    "再触发自动更新检查（到时间才在后台查，不等它）；登记上了（改名成功或本来就是 drover）时"
                                    "--hook 和 Codex 会话写 ~/.drover/main-session.json（session_id、pane_id、source、at；"
                                    "Codex 没有 session_id、source，写 null；Claude Code 不带 --hook 时只在记录不是这个 pane "
                                    "时写，session_id、source 写 null。drover rollup 按 pane_id 认主会话）。")
     p.add_argument("--hook", action="store_true",
-                   help="SessionStart hook 模式（install.py 装的）：读 stdin 的 hook JSON，静默、退出码恒为 0")
+                   help="SessionStart hook 模式（install.py 装的）：读 stdin 的 hook JSON，退出码恒为 0；登记上了在后台开看板 "
+                        "tab；只在主工作台里、终端是桌面版 Herdr 的时候输出一个 JSON 说明，别的情况不输出")
 
     p = sub.add_parser("oncall", help="飞书 oncall（drover 内置的 herdr-oncall 插件）：pair / unpair / test / on / off / status",
                        description="pair 扫码配对飞书：输出里的 link 是配对链接（Mac 桌面会弹二维码，没弹就用飞书打开 link），"
@@ -14487,8 +14613,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--full", action="store_true", help="给整个区块，不只改动")
     p.add_argument("--hook", action="store_true",
                    help="Claude Code 的 UserPromptSubmit hook 用（install.py 装的）：stdin 里的 session_id 是 "
-                        "~/.drover/main-session.json 记的主会话、规则又和载入时不同时，才把改动打到 stdout（跟着这条用户消息"
-                        "进上下文）并记成载入时；别的情况什么都不输出。不管成败退出码都是 0")
+                        "~/.drover/main-session.json 记的主会话时，两样打到 stdout（跟着这条用户消息进上下文）：规则和载入时"
+                        "不同，输出改动并记成载入时；主会话的追踪没在跑（~/.drover/main-watch-live.json 的心跳停了 "
+                        f"{MAIN_WATCH_STALE_MINUTES} 分钟、或写它的进程不在了），输出一句提醒，让它先用后台 Bash 挂 "
+                        "watch --main --until-event。别的情况什么都不输出。不管成败退出码都是 0")
     return parser
 
 

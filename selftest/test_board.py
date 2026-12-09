@@ -1897,6 +1897,28 @@ class BoardTabTests(TabTestCase):
         self.assertFalse((self.state / "board-tab.json").exists())
         self.assertEqual(self.calls("pane", "close"), [])
 
+    def test_one_at_a_time(self) -> None:
+        """board --tab 一次只跑一条（locks/board-tab.lock）：主会话开始时 SessionStart hook 在后台起一条，主会话按规则又跑
+        一条，两条都看到"还没有看板 tab"就会开出两个。锁被占着：--dry-run 不拿锁照样列命令；等过了上限
+        （DROVER_BOARD_TAB_LOCK_WAIT）报错、不开 tab；没到上限就等着，锁放开后接着把 tab 开出来"""
+        self.set_panes({"w1:p1": MAIN_PANE})
+        lock = self.state / "locks" / "board-tab.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock, "a+") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            self.assertTrue(self.drover_json("board", "--tab", "--dry-run")["dry_run"])
+            out = self.drover_json("board", "--tab", rc=1, env={"DROVER_BOARD_TAB_LOCK_WAIT": "0.3"})
+            self.assertIn("另一条 board --tab 还没跑完", out["error"])
+            self.assertEqual(self.calls("tab", "create"), [])
+            proc = subprocess.Popen([sys.executable, str(DROVER), "board", "--tab"], env=self.env, cwd=str(self.tmp),
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.addCleanup(proc.kill)
+            time.sleep(1.0)
+            self.assertEqual((proc.poll(), self.calls("tab", "create")), (None, []))  # 还在等锁
+        stdout, stderr = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 0, stderr)
+        self.assertEqual((json.loads(stdout)["reused"], self.calls("tab", "create")), (False, [CREATE]))
+
     def test_live_tab_label(self) -> None:
         """--live 在看板 tab 里：tab 名就是汇总（等你 / 进行中 / 完成各几个任务，按这个顺序，为 0 的不写，都为 0 叫"看板"），
         按计数变，没变不重复 rename；不在 herdr 里（没有 HERDR_PANE_ID）、在别的 tab（--pane 的分屏）里不改名，照常画看板；

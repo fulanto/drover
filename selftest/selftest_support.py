@@ -36,7 +36,8 @@ PKG = Path(__file__).resolve().parent.parent
 DROVER = PKG / "bin" / "drover"
 # 真实状态目录，只用来断言临时目录不在它下面。
 REAL_STATE = (Path.home() / ".drover").resolve()
-DROP_ENV_PREFIXES = ("GIT_", "HERDR_", "DROVER_", "CODEX_")
+# HC_：桌面版 Herdr 给终端设的变量（HC_TERMINAL_ID），在那种终端里跑自测时不能带进用例的环境。
+DROP_ENV_PREFIXES = ("GIT_", "HERDR_", "DROVER_", "CODEX_", "HC_")
 GIT_IDENTITY = {"GIT_AUTHOR_NAME": "drover selftest", "GIT_AUTHOR_EMAIL": "selftest@example.invalid",
                 "GIT_COMMITTER_NAME": "drover selftest", "GIT_COMMITTER_EMAIL": "selftest@example.invalid"}
 MAIN_PANE = "w1:p1"  # main_rollup 没有主会话记录时登记的 pane（drover rollup 按 HERDR_PANE_ID 和 main-session.json 认主会话）

@@ -44,18 +44,18 @@
 
 drover 记着主会话"载入时"的规则（`~/.drover/main-rules.json`：会话开始时的登记记一份），`drover rules` 把现在 `AGENTS.md` 里 drover 区块和它的差别送进主会话的上下文（开头一句"从现在起以下面为准，替换你上下文里 AGENTS.md drover 区块的旧版本"），主会话跑的再把"载入时"更新成现在的。
 
-- **Claude Code**：后台更新装完，`watch --main` 报一行 `EVENT drover updated(<旧>..<新>) rules`（两头是版本号，比如 `updated(v0.1.0..v0.2.0)`、跟 `main` 通道时 `updated(v0.2.0+1..v0.2.0+4)`；算法见上面"更新通道"），主会话跑 `drover rules` 读入新规则，再跑一次 `drover board --tab`（看板 tab 里还是旧代码的看板就重启，见下面"看板换新代码"），再用一句话告诉你更新了什么。万一那条没走到（没挂 watch），**你的下一条消息就带上新规则**：install 装的 UserPromptSubmit hook（`drover rules --hook`）在你提交消息时把改动一起送进上下文，飞书发来的消息也算。两条路用同一份"载入时"记录去重，不会读两遍。之后 `/compact` 时 Claude Code 本来就会从磁盘重读 `AGENTS.md`。
+- **Claude Code**：后台更新装完，`watch --main` 报一行 `EVENT drover updated(<旧>..<新>) rules`（两头是版本号，比如 `updated(v0.1.0..v0.2.0)`、跟 `main` 通道时 `updated(v0.2.0+1..v0.2.0+4)`；算法见上面"更新通道"），主会话跑 `drover rules` 读入新规则，再跑一次 `drover board --tab`（看板 tab 里还是旧代码的看板就重启，见下面"看板换新代码"），再用一句话告诉你更新了什么。万一那条没走到（没挂 watch），**你的下一条消息就带上新规则**：install 装的 UserPromptSubmit hook（`drover rules --hook`）在你提交消息时把改动一起送进上下文，飞书发来的消息也算。两条路用同一份"载入时"记录去重，不会读两遍。同一个 hook 还看追踪在不在跑（`watch --main` 的心跳 `~/.drover/main-watch-live.json` 和写它的进程）：没在跑就在这条消息里提醒主会话先用后台 Bash 挂上 `drover watch --main --until-event`，之后的更新又走回第一条路。之后 `/compact` 时 Claude Code 本来就会从磁盘重读 `AGENTS.md`。
 - **Codex**：后台命令退出时不会叫醒对话，也不装 hook（[install 会改哪些地方](install.md#install-会改哪些地方)）。主会话挂在后台终端里的 `watch --main --wake` 报 `drover updated` 时把这一行经飞书插件送进主会话，主会话被叫醒、跑 `drover rules`；追踪挂着时主会话不再每条消息先查看板，新规则就靠这一句进来。追踪没挂着的时候（会话刚开始、看板送来"接上"、叫醒不了走退路时的每条消息）主会话跑 `board --json`，看到 `drover.rules_changed`（或者 `drover.auto_update.announced` 是 `false`）也跑 `drover rules`，所以叫醒不了（没装飞书插件）时新规则在你下一条消息时用上。
 
 **`/clear`、`/new` 之后接上**
 
-- **Claude Code：`/clear` 之后自动接上**，不用你先发消息。SessionStart hook 登记时把这次的 `session_id` 写进 `~/.drover/main-session.json`；`/clear` 之前挂着的后台 `watch --main` 会活到 `/clear` 之后，它看到 `session_id` 换了（source 是 clear），报一行 `EVENT drover session-restarted` 退出，这个通知叫醒新对话，新对话按"会话刚开始"接上：看板 tab 复用、先处理看板最底下"主会话在处理"那一行的事、重新挂 watch、一两句话告诉你现在的任务（最多 5 秒，watch 一轮的间隔）。`/compact` 不算重开，不报。新开终端（不是 `/clear`）之前没有 watch 在跑，没人能叫醒它，要等你第一条消息。
+- **Claude Code：`/clear` 之后自动接上**，不用你先发消息。SessionStart hook 登记时把这次的 `session_id` 写进 `~/.drover/main-session.json`；`/clear` 之前挂着的后台 `watch --main` 会活到 `/clear` 之后，它看到 `session_id` 换了（source 是 clear），报一行 `EVENT drover session-restarted` 退出，这个通知叫醒新对话，新对话按"会话刚开始"接上：看板 tab 复用、先处理看板最底下"主会话在处理"那一行的事、重新挂 watch、一两句话告诉你现在的任务（最多 5 秒，watch 一轮的间隔）。`/compact` 不算重开，不报。新开终端（不是 `/clear`）之前没有 watch 在跑，没人能叫醒它，要等你第一条消息；看板 tab 不用等，SessionStart hook 登记成功后就在后台开好了（和 `drover board --tab` 同一个结果，已有就复用），你发第一条消息时 UserPromptSubmit hook 看到追踪没在跑，会提醒主会话先挂上 watch 再处理。
 - **Codex：要等你第一条消息**（随便一句，或者"接上"）：`/new` 之后新对话什么都不会自己跑，要等一条消息进来（之前挂的 `watch --main --wake` 要是还在跑，它送来的追踪事件也算一条）。看板在自己的 tab 里，照常每 15 秒刷新，任务状态一直看得到。`/new` 会让 herdr 清掉 `drover` 这个名字，飞书消息就送不进主会话；看板的 `--live` 每一轮发现主会话 pane 里的 agent 还在、名字没了、也没有别的 agent 叫 `drover`，就替它补登记（看板上留一行"已补登记主会话"），所以你在手机上发的消息也能当成第一条消息接上。
 
 **看板换新代码**
 
 - 看板 tab 里的 `board --live` 是常驻进程，代码是启动时加载的。以前自动更新以后它第一行显示新的版本号（每轮现读），画表的还是旧代码，要关掉 tab 重开才是新的。现在它启动时记下自己这份代码的版本，每 15 秒一轮和磁盘上装着的比（link 模式是 clone 的 HEAD，copy 模式是副本 `.drover-copy` 里记的提交——update 先快进 clone 再重装副本，中间不会换到旧副本上），变了就先试跑一下新代码，没问题就恢复终端、原样重新执行自己：进程号不变，tab、tab 名照旧，最多 15 秒就是新的看板。取不到版本时不换；新代码跑不起来（比如有语法错误）时看板上多一行"drover 看板没换成新代码 <新>：<原因>；接着用 <旧>，下一轮再试"（两头是版本号；版本号一样、提交不同时——比如 amend 过——各自带上 7 位 sha），接着用旧代码。
-- 自己没换过来的（看板停了、卡住了）有兜底：看板 tab 里的 `--live` 每轮写心跳 `~/.drover/board-live.json`（pid、pane、版本、时间）；`board --tab` 复用 tab 时看到没有心跳、心跳不是这个 pane 的、版本和装着的不一样、或者 2 分钟没更新，就在那个 pane 里按 ctrl+c 再重跑看板（返回 `restarted: true` 和原因）。主会话在会话开始、每次 `drover updated` 读完新规则之后都跑 `board --tab`，旧看板就在那时换掉。
+- 自己没换过来的（看板停了、卡住了）有兜底：看板 tab 里的 `--live` 每轮写心跳 `~/.drover/board-live.json`（pid、pane、版本、时间）；`board --tab` 复用 tab 时看到没有心跳、心跳不是这个 pane 的、版本和装着的不一样、或者 2 分钟没更新，就在那个 pane 里按 ctrl+c 再重跑看板（返回 `restarted: true` 和原因）。Claude Code 主会话每次会话开始，SessionStart hook 登记成功后在后台跑一次 `board --tab`；主会话在会话开始（Claude Code 是兜底，Codex 靠这一次）、每次 `drover updated` 读完新规则之后也跑，旧看板就在那时换掉。
 - Codex 主会话挂在后台终端里的 `watch --main --wake` 也是常驻进程，同样每轮比版本、变了就试跑新代码再原样重新执行自己（进程号不变，没送进主会话的事件记在 `main-wake-pending.json` 里不丢）；没换成在自己的输出里说一次原因，接着用旧代码跑。
 
 **看得到什么**

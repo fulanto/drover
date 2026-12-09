@@ -3080,6 +3080,23 @@ class RoutingOncallTests(InstallTestBase):
         self.assertIn("`/new` 之后", codex_part)
         self.assertIn("看板会补登记", codex_part)
 
+    def test_rendered_block_has_hook_board_tab_and_watch_reminder(self) -> None:
+        """Claude Code："会话刚开始"的 board --tab 写明 SessionStart hook 登记成功后已经在后台开过、这一步是兜底；
+        UserPromptSubmit hook 送进来的"主会话的追踪没在跑"提醒，写明先用后台 Bash 挂上再处理这条消息；Codex 没有 hook，
+        开看板 tab 还是它自己那一步"""
+        self.install_json("--host", "claude", *self.ws_args())
+        text = self.agents.read_text()
+        block = text[text.index(BEGIN):text.index(END)]
+        claude_part = block[block.index("### Claude Code"):block.index("### Codex")]
+        board = next(line for line in claude_part.splitlines() if "跑 `~/.drover/bin/drover board --tab`" in line)
+        for phrase in ("SessionStart hook 登记成功后已经在后台开过看板 tab", "这一步是兜底", "`reused: true`"):
+            self.assertIn(phrase, board)
+        reminder = next(line for line in claude_part.splitlines() if "\"主会话的追踪没在跑\"" in line)
+        for phrase in ("UserPromptSubmit hook", "不是用户的话", "用后台 Bash 挂上，再处理这条消息", "始终只挂一个"):
+            self.assertIn(phrase, reminder)
+        codex_part = block[block.index("### Codex"):]
+        self.assertIn("Codex 没有 hook 替你开，这一步就是开的时机", codex_part)
+
 
 class RoutingHostKindTests(InstallTestBase):
     def test_rendered_block_follows_main_session_host(self) -> None:

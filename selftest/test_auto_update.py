@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 import unittest
@@ -373,6 +374,12 @@ class RulesHookTests(AutoUpdateCase):
         self.rules()  # 记下载入时
         (self.state / "main-session.json").write_text(json.dumps({"session_id": "s1", "pane_id": "w1:p1",
                                                                   "source": "startup", "at": time.time()}))
+        self.live = self.state / "main-watch-live.json"
+        self.beat()  # 主会话的追踪在跑：规则的用例里 hook 不提醒挂追踪
+
+    def beat(self, pid: int = None, age: float = 0, wake: bool = False) -> None:
+        """watch --main 的心跳：pid 默认是跑用例的这个进程（活着），age 是多少秒以前写的。"""
+        self.live.write_text(json.dumps({"pid": pid or os.getpid(), "at": time.time() - age, "wake": wake}))
 
     def hook(self, session="s1", raw: str = None):
         payload = raw if raw is not None else json.dumps(
@@ -409,7 +416,7 @@ class RulesHookTests(AutoUpdateCase):
 
     def test_common_path_runs_no_git(self) -> None:
         """常见路径（不是主会话、规则没变）不跑 git、不调 herdr：在进程里把 git / herdr 换成只记调用的（hook 吞掉所有异常，
-        所以不能靠抛错来发现）"""
+        所以不能靠抛错来发现）。提醒挂追踪的那条路也一样：只读心跳文件、看进程在不在"""
         d = self.load_drover()
         called = []
         d.git = d.herdr = lambda *args, **kw: called.append(args)
@@ -418,7 +425,49 @@ class RulesHookTests(AutoUpdateCase):
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(d.cmd_rules_hook(argparse.Namespace(hook=True, full=False)), 0)
             self.assertEqual(out.getvalue(), "")
+        self.live.unlink()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(d.cmd_rules_hook(argparse.Namespace(hook=True, full=False)), 0)
+        self.assertIn("追踪没在跑", out.getvalue())
         self.assertEqual(called, [])
+
+    # ---- 主会话的追踪没在跑：提醒先挂上
+
+    def test_reminds_when_watch_not_running(self) -> None:
+        """主会话的追踪没在跑（没有心跳文件、心跳停了 5 分钟、写心跳的进程不在了）：输出一段提醒，让它先用后台 Bash 挂
+        watch --main --until-event、再处理这条消息；没挂上之前每条消息都提醒。在跑（心跳新、进程在，带不带 --wake 都算）
+        不输出。别的会话（worker、编排者、别处开的）什么都不输出。一次 herdr 都不调"""
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait()
+        cases = (("没有心跳文件", None), ("心跳停了 5 分钟", {"age": 5 * 60 + 1}), ("写心跳的进程不在了", {"pid": gone.pid}))
+        for name, beat in cases:
+            with self.subTest(name):
+                if beat is None:
+                    self.live.unlink()
+                else:
+                    self.beat(**beat)
+                out = self.hook()
+                for phrase in ("追踪没在跑", "run_in_background", "~/.drover/bin/drover watch --main --until-event",
+                               "再处理这条消息"):
+                    self.assertIn(phrase, out)
+                self.assertEqual(self.hook(), out)
+                self.assertEqual(self.hook("s-worker"), "")
+        for wake in (False, True):
+            self.beat(wake=wake)
+            self.assertEqual(self.hook(), "", wake)
+        self.assertEqual(self.herdr_calls(), [])
+
+    def test_reminder_comes_after_rules_changes(self) -> None:
+        """规则变了、追踪也没在跑：先是规则的改动（照旧只输出一次、记成载入时），空一行，再是提醒；下一条消息只剩提醒"""
+        self.live.unlink()
+        reminder = self.hook()
+        self.write_block(rules_block("- 追踪第 2 条：新的写法"))
+        out = self.hook()
+        self.assertEqual(out.splitlines()[0], f"drover v0.1.0+2 更新了主会话规则：{REPLACE}")
+        self.assertIn("+ - 追踪第 2 条：新的写法", out)
+        self.assertTrue(out.endswith("\n\n" + reminder), out)
+        self.assertEqual(self.main_rules()["text"], rules_block("- 追踪第 2 条：新的写法"))
+        self.assertEqual(self.hook(), reminder)
 
 
 # ---------------------------------------------------------------- watch --main 的 drover 事件
