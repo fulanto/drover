@@ -12,9 +12,21 @@ brew install herdr                               # 或者 Homebrew
 ```
 
 - 装完 `~/.local/bin` 不在 PATH 里：你同意过的，install 已经往 shell 配置里加了 drover 那一段，开一个新终端就好；没让加的（答了 n、非交互），重跑 `./install.sh --install-deps` 会加，或者自己把 `export PATH="$HOME/.local/bin:$PATH"` 加进 `~/.zshrc`（bash 用 `~/.bashrc`）再开新终端。drover CLI 按名字调用 herdr，不在 PATH 里会报"找不到 herdr 命令"。
-- 安装脚本失败（报 `curl` 退出码、下载超时、校验和不对）：多半是网络，换个网络或用 `brew install herdr`。官方脚本要 `curl`、`awk` 和一个算 sha256 的工具，没有 `curl` 时 install 会直接提示你先装 `curl` 或改用 Homebrew。
+- 安装脚本失败（报 `curl` 退出码、下载超时、校验和不对）：install 里"herdr 命令"那一项的"结果"是脚本的原始报错，"提示"里直接写怎么办。常见原因是网络慢：官方脚本限 120 秒下完约 30 MB 的安装包，超时就失败。用同样的参数重跑一次 install（只补没装上的，装好的会跳过）；或者先 `brew install herdr` 再重跑。官方脚本要 `curl`、`awk` 和一个算 sha256 的工具，没有 `curl` 时 install 会直接提示你先装 `curl` 或改用 Homebrew。
 - 内网有 herdr 的镜像时，可以设环境变量 `DROVER_HERDR_INSTALLER="<你的安装命令>"`，install 会用它代替官方命令（照样要你同意或带 `--install-deps`）。claude、codex、Node 同理（见[最短路径](install.md#最短路径)）。
 - 装好 herdr 之后还要在 Herdr 里开主会话，见下一条和[开主会话](usage.md#开主会话)。
+
+## 装的是桌面版 Herdr
+
+现象：装过 Herdr、平时也在用，但 install 说没装 herdr，或者终端里输入 `herdr` 报找不到命令；或者 drover 装好了，在 Herdr 里开的会话却起不了编排者。
+
+原因：Herdr 有两个程序。drover 用的是**命令行版 Herdr**（官网叫 Herdr TUI，在终端里输入 `herdr` 打开）。**桌面版 Herdr**（Herdr app，一个独立的桌面应用，底下是 `herdr-core`）是另一个程序，两个互不相通：装了桌面版，机器上也没有 `herdr` 命令，drover 在桌面版里用不了，也不打算适配它。
+
+怎么办：
+
+1. 再装一份命令行版，和桌面版互不影响，桌面版不用卸：重跑 `./install.sh`（或 `./install.sh --install-deps`），它照常装命令行版；也可以自己 `brew install herdr`。install 认出机器上有桌面版时，会在计划里"herdr 命令"那一项的"现状"、装完的"下一步"、`--check` 依赖栏 herdr 那一行下面说明这件事（怎么认的见[机器上有桌面版 Herdr 时](install.md#机器上有桌面版-herdr-时)）。
+2. 开主会话时，在终端里输入 `herdr` 回车，不是打开桌面应用。桌面版自带的终端也是终端：在里面输入 `herdr` 进命令行版，再 `cd` 到主工作台启动 claude / codex。后面的步骤见[开主会话](usage.md#开主会话)。
+3. 拿不准现在开的是哪个：`./install.sh --check` 的依赖栏里，`herdr` 那一行有路径就是命令行版装好了。
 
 ## 没装 claude / codex，或者缺 git、python3
 
@@ -68,6 +80,7 @@ herdr integration status                          # claude、codex 要是 curren
 - worker 在新 worktree 里启动时的信任弹窗、Claude Code 对 `--add-dir` 加进来的目录（任务状态目录）弹的 "Adding a new directory" 信任框，`agent-start` 和 `orch-start` 会自动处理：把光标移到 "Yes" 那项再确认，连着弹的（每个 `--add-dir` 一个）逐个批。不能直接回车，光标默认在否定项上：Claude Code 2.1.337 是 "No, start without it"（agent 不带这个目录起来），2.1.327 是 "No, exit"（agent 退出）。有没有弹窗 drover 按屏幕认，不看 herdr 报的状态：2.1.337 的这个框 herdr 0.9.5 认不出，agent 停在框上时它报 `idle`（只按 `blocked` 认的旧版 drover 会把它当成起好了，发给它的话留在输入框里没提交）。返回里的 `startup_dialogs_handled` 记着批了哪些。codex 的升级提示不会弹：drover 起 codex 都带 `-c check_for_update_on_startup=false`；要是还弹了（新版 codex 不认这个键），agent 停在 `blocked`，按 Esc 跳过，升级你自己决定。
 - 其他弹窗（比如 MCP server 的批准）会让 agent 停在 `blocked`：worker 的由编排者看屏幕后处理，编排者的由主会话处理，破坏性的才问你。
 - 编排者的工作目录就是主工作台：**先在主工作台里手动开一次 claude / codex，把信任和 MCP 弹窗点掉**，之后起编排者就不会卡在这里。
+- 你自己第一次在主工作台启动时的"是否信任这个文件夹"也别直接回车：先看选中的是哪一项，不是 Yes 就按 `↓` 移过去再回车。直接回车可能选的是 No；claude 选了 No 会直接退出，看起来像"一启动就没了"，重新启动再选一次就行。
 - 实在卡住了：`herdr agent focus <名字>` 过去手动选。
 
 ## 起 agent 超时，pane 里是 `command not found: laude`
@@ -171,15 +184,16 @@ find ~/.claude ~/.codex ~/.drover <主工作台> -maxdepth 3 -name "*.bak-drover
 飞书里不引用发的消息回"没找到主会话"，或者 `drover oncall status` 里 `drover.main_agent.registered` 是 `false`：
 
 - 先看 `drover oncall status` 的 `hints`：说飞书 oncall 归属另一个 herdr 的，插件是在那个 herdr 里找主会话，这边登记得再对也找不到，照[飞书收不到消息](#飞书收不到消息)第 2 条切过来。
-- 在主会话里跑一次 `~/.drover/bin/drover main-register`，它会说为什么没登记：`conflict`（另一个 pane 已经登记成 `drover`，比如开了第二个主会话：关掉那个再跑）、`named`（这个会话已经有别的名字）、`orch_workspace`（在编排者的 `orch` workspace 里开的会话，不算主会话）、`not_in_herdr`（不是在 Herdr 的 pane 里开的）。
+- 在主会话里跑一次 `~/.drover/bin/drover main-register`，它会说为什么没登记：`conflict`（另一个 pane 已经登记成 `drover`，比如开了第二个主会话：关掉那个再跑）、`named`（这个会话已经有别的名字）、`orch_workspace`（在编排者的 `orch` workspace 里开的会话，不算主会话）、`not_in_herdr`（不是在命令行版 Herdr 的 pane 里开的；开在桌面版 Herdr 的终端里时，报错会直接写明这是桌面版 Herdr 的终端：在这个终端里输入 `herdr` 进命令行版 Herdr，再 cd 到主工作台启动 claude / codex）。
 - Claude Code：SessionStart hook 在不在，`python3 ~/.drover/pkg/install.py --check` 里"主会话登记 hook"一项；主会话要在主工作台目录本身开（子目录不算）。
 - Codex：没有 hook，主会话在你发第一条消息时按路由规则登记；刚开的 Codex 会话还没说过话时，飞书消息找不到它。
 - `/clear` 或退出重开后，herdr 会清掉名字，hook 会在一两秒内重新登记；这期间发的飞书消息会回"没找到主会话"，再发一次就好。
 
 ## 验收工具没装上，或者验收里报"测不了"
 
-- install 的汇总里写"只记警告"、`--check` 里"验收工具 crapper / dryer"或"验收工具用的 Python 3.11+"是 `!`：提示里写了哪一步失败（git clone、uv、`pip install -e`）和原因，多半是访问不了 GitHub 或 PyPI。网络好了以后重跑 install，或者 `~/.drover/bin/drover update`，会按钉的版本补装。
-- 没有 Python 3.11+、也装不上 uv：自己装一个 3.11+（`brew install python@3.12`，或 python.org 的安装包）再重跑 install。
+- install 的汇总里写"只记警告"、`--check` 里"验收工具 crapper / dryer"或"验收工具用的 Python 3.11+"是 `!`：提示里写了哪一步失败（git clone、uv、`pip install -e`）和原因（留报错的最后十来行，说怎么办的那一行在里面），多半是访问不了 GitHub 或 PyPI。网络好了以后重跑 install，或者 `~/.drover/bin/drover update`，会按钉的版本补装。
+- 机器上的 Python 版本够、但建不了 venv（Debian / Ubuntu 的 `python3` 没装 `python3-venv` 包时就是这样，`python3 -m venv` 报 `ensurepip is not available`）：install 挑 Python 时会先试它能不能建 venv，不能就跳过它，用 uv 装一份 Python 进 `~/.drover/tools/python`，计划里"验收工具用的 Python 3.11+"那一项的"现状"写明跳过了哪个、为什么。不用你动手；想用系统的那个，自己装上 `python3-venv` 再重跑 install。
+- 没有能用的 Python 3.11+、也装不上 uv：自己装一个能建 venv 的 3.11+（`brew install python@3.12`，或 python.org 的安装包；Debian / Ubuntu 上已经有 3.11+ 的话装上 `python3-venv` 包）再重跑 install。
 - 验收结果里 `complexity` / `duplicates` 写"测不了：…"：不算验收不通过。"没装"按上一条处理；带 `DownloadError` 的，是第一次分析这种语言时语法包从 GitHub 下不来，下次验收会再试。
 - 不想要这两步：`~/.drover/config.json` 写 `"quality_tools": false`（见[验收工具](quality-tools.md)）。
 

@@ -33,6 +33,7 @@ UV_INSTALLER_ENV = "DROVER_UV_INSTALLER"
 DEP_INSTALLER_ENVS = {"claude": "DROVER_CLAUDE_INSTALLER", "codex": "DROVER_CODEX_INSTALLER", "node": "DROVER_NODE_INSTALLER"}
 QUALITY_SOURCE_ENV = "DROVER_QUALITY_TOOLS_SOURCE"
 QUALITY_SWITCH_ENV = "DROVER_QUALITY_TOOLS"
+APP_DIRS_ENV = "DROVER_HERDR_APP_DIRS"  # install 认桌面版 Herdr 时代替 /Applications 的目录
 HERDR_OFFICIAL = "curl -fsSL https://herdr.dev/install.sh | sh"
 CLAUDE_OFFICIAL = "curl -fsSL https://claude.ai/install.sh | bash"
 CODEX_OFFICIAL = "curl -fsSL https://chatgpt.com/codex/install.sh | sh"
@@ -229,7 +230,7 @@ class InstallTestBase(unittest.TestCase):
         self.set_herdr(claude="not installed", codex="not installed")
         self.env = {k: v for k, v in os.environ.items()
                     if k not in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "HERDR_INSTALL_DIR", INSTALLER_ENV,
-                                 "XDG_STATE_HOME", "XDG_CONFIG_HOME", "DROVER_STATE_DIR", QUALITY_SOURCE_ENV,
+                                 "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "DROVER_STATE_DIR", QUALITY_SOURCE_ENV,
                                  UV_INSTALLER_ENV, "CODEX_INSTALL_DIR", "NVM_DIR", "ZDOTDIR", *DEP_INSTALLER_ENVS.values())}
         # SHELL 定成 zsh：install 按它选往哪个 shell 启动文件加 PATH（临时 HOME 下的 ~/.zshrc），不随跑测试的机器变。
         self.env.update(HOME=str(self.home), PATH=f"{self.fakebin}{os.pathsep}{os.environ.get('PATH', '')}",
@@ -244,6 +245,9 @@ class InstallTestBase(unittest.TestCase):
         # 验收工具（crapper、dryer）默认不装：要从 GitHub clone、建 .venv。测它们的用例（QualityToolsTests）自己打开，
         # 工具源换成本地仓库、python 换成假的。
         self.env[QUALITY_SWITCH_ENV] = "0"
+        # 认桌面版 Herdr 只看临时 HOME 和这个目录（代替 /Applications）：跑测试的机器上装没装桌面版都不影响结果。
+        self.app_dir = self.tmp / "Applications"
+        self.env[APP_DIRS_ENV] = str(self.app_dir)
         self.addCleanup(self.assert_no_forbidden_install)
         d = self.home / ".drover"
         self.state_home = d
@@ -1442,7 +1446,7 @@ echo "installed herdr to $dir/herdr"
 '''
 
 
-class MissingHerdrTests(InstallTestBase):
+class NoHerdrBase(InstallTestBase):
     """PATH 里没有 herdr 的环境：PATH = 只有假 claude / 假 curl 的目录 + 去掉所有含 herdr 的目录后的真实 PATH。"""
 
     def setUp(self) -> None:
@@ -1475,6 +1479,8 @@ class MissingHerdrTests(InstallTestBase):
         env.pop(INSTALLER_ENV)
         return env
 
+
+class MissingHerdrTests(NoHerdrBase):
     def test_dry_run_lists_official_command(self) -> None:
         before = self.snapshot()
         out = self.install_json("--dry-run", "--install-deps", "--host", "claude", *self.ws_args(),
@@ -1543,6 +1549,15 @@ class MissingHerdrTests(InstallTestBase):
         self.assertIn("download failed", self.step(out, "herdr")["result"])
         self.assertTrue(self.step(out, "claude-herdr-skill")["result"].startswith("失败"))
         self.assertTrue(self.pkg_dir.is_symlink())
+        # 怎么办直接写在这一项的提示里（步骤下面、汇总、--json 的 notes 都有）：常见原因、重跑、brew
+        note = self.step(out, "herdr")["note"]
+        for words in ("网络慢", "120 秒", "重跑一次", "只补没装上的", "brew install herdr"):
+            self.assertIn(words, note)
+        self.assertTrue(any(n.startswith("herdr 命令：") and "brew install herdr" in n for n in out["notes"]), out["notes"])
+        text = self.run_install("--install-deps", "--host", "claude", *self.ws_args(), rc=1,
+                                env=self.env_with_installer(fail=True)).stdout
+        self.assertIn("  提示：herdr 命令：", text)
+        self.assertIn("brew install herdr", text.split("汇总：")[1])
 
     def test_herdr_off_path_is_used_and_reported(self) -> None:
         self.local_herdr.parent.mkdir(parents=True)
@@ -1579,12 +1594,110 @@ class MissingHerdrTests(InstallTestBase):
         self.assertIn("  - herdr：sh '", text)  # 列出要跑的命令（这里是换掉的假安装器）
         self.assertIn("现在装吗？[Y/n]", text)
         self.assertIn("你选了不装", text)
+        self.assertNotIn("120 秒", text)  # 是你不让装，不是下载失败：不给"网络慢"那段话
         self.assertFalse(self.installer_log.exists())
         rc, text = self.run_pty(["--host", "claude", *self.ws_args()], "", env)  # 直接回车 = 同意
         self.assertEqual(rc, 0, text[-800:])
         self.assertEqual(self.installer_log.read_text().count("fake-installer"), 1)
         self.assertIn("integration install claude", self.herdr_calls())
         self.assertIn("在 Herdr 里开主会话", text)
+
+
+# ---------------------------------------------------------------- 机器上已经有桌面版 Herdr
+
+
+# 认出桌面版时三处（计划里"herdr 命令"的现状、"下一步"、--check 依赖栏 herdr 那一行）都要有的两句。
+DESKTOP_WORDS = ("命令行版 herdr（官网叫 Herdr TUI）", "在终端里输入 herdr，不是打开桌面应用")
+
+
+class DesktopHerdrTests(NoHerdrBase):
+    """机器上有桌面版 Herdr（Herdr app，或者只有 herdr-core）：它和 drover 用的命令行版是两个互不相通的程序，没有 herdr
+    命令。install 照旧另装命令行版，只是把这件事说清楚；不停下来问。"""
+
+    def put_linux_app(self) -> Path:
+        """桌面版官方安装脚本在 Linux 上落下的：~/.local/share/herdr-app/ 和软链 ~/.local/bin/herdr-app。"""
+        home = self.home / ".local" / "share" / "herdr-app"
+        self.write(home / "herdr-app", "")
+        (self.home / ".local" / "bin").mkdir(parents=True, exist_ok=True)
+        os.symlink(home / "herdr-app", self.home / ".local" / "bin" / "herdr-app")
+        return home
+
+    def plan_state(self, env: dict) -> str:
+        """dry-run 的计划里"herdr 命令"那一项的现状（带 --install-deps：没装 herdr 又不让装时 dry-run 退出码是 1）"""
+        out = self.install_json("--dry-run", "--install-deps", "--host", "claude", *self.ws_args(), env=env)
+        return self.step(out, "herdr")["state"]
+
+    def assert_desktop(self, text: str, path: str) -> None:
+        for words in (*DESKTOP_WORDS, path):
+            self.assertIn(words, text)
+
+    def test_plan_next_steps_and_check_say_which_herdr(self) -> None:
+        """只有桌面版、没有 herdr 命令：dry-run 的计划、--check、装完的"下一步"都写明 drover 用的是命令行版、要另装一份、
+        在终端里输入 herdr；说明写在"现状"里，不进提示。装上以后重跑和 --check 照样说明，不再说"另装"。"""
+        self.put_linux_app()
+        plan = self.install_json("--dry-run", "--install-deps", "--host", "claude", *self.ws_args(), env=self.official_env())
+        herdr = self.step(plan, "herdr")
+        self.assert_desktop(herdr["state"], "~/.local/share/herdr-app")
+        self.assertIn("另装一份命令行版，和桌面版互不影响", herdr["state"])
+        self.assertIn(f"安装 herdr：直接执行（--install-deps） {HERDR_OFFICIAL}", herdr["action"])  # 照旧装，不停下来问
+        self.assertFalse([n for n in plan["notes"] if "桌面" in n], plan["notes"])
+        check = self.install_json("--check", "--host", "claude", rc=1, env=self.official_env())
+        row = [d for d in check["deps"] if d["name"] == "herdr"][0]
+        self.assert_desktop(row["note"], "~/.local/share/herdr-app")
+        self.assertIn(HERDR_OFFICIAL, row["hint"])
+        text = self.run_install("--check", "--host", "claude", rc=1, env=self.official_env()).stdout
+        self.assertIn("      提示：这台机器上有桌面版 Herdr（~/.local/share/herdr-app）", text)
+        out = self.install_json("--install-deps", "--host", "claude", *self.ws_args(), env=self.env_with_installer())
+        self.assertTrue(out["ok"], dump_steps(out))
+        self.assert_desktop("\n".join(out["next_steps"]), "~/.local/share/herdr-app")
+        self.assertTrue(self.local_herdr.is_symlink())
+        # 命令行版装上了（这里用 PATH 上有 herdr 的环境）：重跑的计划和 --check 还是说明，但不再说"另装"
+        again = self.install_json("--host", "claude", *self.ws_args())
+        state = self.step(again, "herdr")["state"]
+        self.assertTrue(state.startswith("已装。"), state)
+        self.assert_desktop(state, "~/.local/share/herdr-app")
+        self.assertNotIn("另装", state)
+        self.assertEqual(self.step(again, "herdr")["note"], "")
+        self.assertFalse([n for n in again["notes"] if "桌面" in n], again["notes"])
+        row = [d for d in self.install_json("--check")["deps"] if d["name"] == "herdr"][0]
+        self.assertTrue(row["path"])
+        self.assert_desktop(row["note"], "~/.local/share/herdr-app")
+        self.assertNotIn("另装", row["note"])
+
+    def test_mac_app_and_core_only(self) -> None:
+        """macOS 的 Herdr.app（~/Applications，或系统的应用程序目录）、只装了 herdr-core 都认得出，写出认到的是哪个"""
+        cases = {"~/Applications/Herdr.app": self.home / "Applications" / "Herdr.app",
+                 str(self.app_dir / "Herdr.app"): self.app_dir / "Herdr.app",
+                 "~/.local/bin/herdr-app": self.home / ".local" / "bin" / "herdr-app"}
+        for shown, path in cases.items():
+            with self.subTest(shown):
+                path.mkdir(parents=True)
+                state = self.plan_state(self.official_env())
+                self.assert_desktop(state, f"桌面版 Herdr（{shown}）")
+                shutil.rmtree(path)
+        self.write(self.home / ".local" / "bin" / "herdr-core", "")
+        state = self.plan_state(self.official_env())
+        self.assert_desktop(state, "herdr-core（桌面版 Herdr 的内核，~/.local/bin/herdr-core）")
+
+    def test_no_desktop_output_unchanged(self) -> None:
+        """没有桌面版：计划里 herdr 那一项、--check 的 herdr 那一行、"下一步"第 1 条和以前一字不差，哪里都不提桌面版。
+        （hc 不算：别的软件也有叫 hc 的命令）"""
+        self.write(self.home / ".local" / "bin" / "hc", "")
+        self.assertEqual(self.plan_state(self.official_env()), "没装（PATH 和官方安装目录里都没有）")
+        out = self.install_json("--host", "claude", *self.ws_args())
+        self.assertEqual(self.step(out, "herdr")["state"], "已装")
+        self.assertEqual(out["next_steps"][1], "  1. 打开 Herdr：终端里运行 herdr")
+        text = self.run_install("--check").stdout
+        self.assertNotIn("桌面", "\n".join(out["next_steps"]) + text)
+        self.assertNotIn("      提示：", text.split("安装状态：")[0])
+        self.assertIsNone([d for d in self.install_json("--check")["deps"] if d["name"] == "herdr"][0]["note"])
+
+    def test_next_steps_cover_first_run_dialogs(self) -> None:
+        """"下一步"对所有人都写：herdr 第一次启动的两个框（欢迎框回车、设置框 Esc），信任框先看选中的是哪一项、
+        不是 Yes 就按 ↓（直接回车可能选的是 No）"""
+        joined = "\n".join(self.install_json("--host", "claude", *self.ws_args())["next_steps"])
+        for words in ("欢迎框（按回车）", "设置框（按 Esc 关掉）", "是否信任这个文件夹", "按 ↓", "直接回车"):
+            self.assertIn(words, joined)
 
 
 # ---------------------------------------------------------------- 缺依赖：claude / codex 没装
@@ -3121,20 +3234,39 @@ class RoutingHostKindTests(InstallTestBase):
 QUALITY_TOOL_NAMES = ("crapper", "dryer")
 PYTHON_NAMES = ("python3.14", "python3.13", "python3.12", "python3.11", "python3")
 # 假 python：版本是同目录 python-version.txt 写的；-m venv <目录> 建一个假 .venv（bin/python 是同目录 venv-python 的副本）。
+# 同目录有 no-venv 这个文件时照没装 python3-venv 的 Ubuntu：import ensurepip 的探针退出码 1，-m venv 打印那段报错、退出码 1。
+NO_VENV_ERROR = """The virtual environment was not created successfully because ensurepip is not
+available.  On Debian/Ubuntu systems, you need to install the python3-venv
+package using the following command.
+
+    apt install python3.12-venv
+
+You may need to use sudo with that command.  After installing the python3-venv
+package, recreate your virtual environment.
+
+Failing command: /tmp/x/.venv/bin/python3.12
+"""
 FAKE_PYTHON = '''#!{python}
 import shutil, sys
 from pathlib import Path
 HERE = Path(__file__).resolve().parent
 args = sys.argv[1:]
-if args[:1] == ["-c"]:
+no_venv = (HERE / "no-venv").exists()
+if args[:1] == ["-c"] and "ensurepip" in args[1]:
+    sys.exit(1 if no_venv else 0)
+elif args[:1] == ["-c"]:
     print((HERE / "python-version.txt").read_text().strip())
+elif args[:2] == ["-m", "venv"] and no_venv:
+    print({no_venv_error!r})
+    sys.exit(1)
 elif args[:2] == ["-m", "venv"]:
     (Path(args[2]) / "bin").mkdir(parents=True)
     shutil.copy2(HERE / "venv-python", Path(args[2]) / "bin" / "python")
 else:
     sys.exit(2)
-'''
-# 假 .venv 里的 python：pip install 在设了 FAKE_PIP_FAIL 时失败；-m <工具> --help 打印用法。调用记进工具目录的 venv-calls.log。
+'''.replace("{no_venv_error!r}", repr(NO_VENV_ERROR))
+# 假 .venv 里的 python：pip install 在设了 FAKE_PIP_FAIL 时失败（值是 1 打印一行报错，别的值原样打印）；-m <工具> --help 打印
+# 用法。调用记进工具目录的 venv-calls.log。
 FAKE_VENV_PYTHON = '''#!{python}
 import os, sys
 from pathlib import Path
@@ -3142,8 +3274,9 @@ args = sys.argv[1:]
 with (Path(__file__).parent.parent.parent / "venv-calls.log").open("a") as f:
     f.write(" ".join(args) + "\\n")
 if args[:3] == ["-m", "pip", "install"]:
-    if os.environ.get("FAKE_PIP_FAIL"):
-        print("ERROR: No matching distribution found for setuptools>=68")
+    fail = os.environ.get("FAKE_PIP_FAIL")
+    if fail:
+        print("ERROR: No matching distribution found for setuptools>=68" if fail == "1" else fail)
         sys.exit(1)
 elif args[:1] == ["-m"] and args[2:] == ["--help"]:
     print("Usage: " + args[1])
@@ -3220,14 +3353,34 @@ class QualityToolsTests(InstallTestBase):
     def install(self, *args: str, rc: int = 0, env: dict = None) -> dict:
         return self.install_json("--host", "claude", *self.ws_args(), *args, rc=rc, env=env)
 
-    def no_python_env(self) -> dict:
-        """机器上没有 3.11+（假 python 都报 3.9）也没有 uv；假 uv 的源和日志。"""
-        self.set_python("3.9")
+    def no_python_env(self, version: str = "3.9") -> dict:
+        """机器上没有能用的 3.11+（假 python 都报 version，默认 3.9）也没有 uv；假 uv 的源和日志。"""
+        self.set_python(version)
         dirs = [d for d in self.env["PATH"].split(os.pathsep) if d and not os.path.exists(os.path.join(d, "uv"))]
         env = {**self.env, "PATH": os.pathsep.join(dirs), "FAKE_UV_LOG": str(self.tmp / "uv.log"),
                "FAKE_PY_SRC": str(self.pybin)}
         self.assertIsNone(shutil.which("uv", path=env["PATH"]))
         return env
+
+    def with_fake_uv_installer(self, env: dict) -> Path:
+        """把 uv 的安装命令换成假的（往 $UV_INSTALL_DIR 放一份假 uv），返回它记 UV_INSTALL_DIR、UV_NO_MODIFY_PATH 的日志。"""
+        installer_log = self.tmp / "uv-installer.log"
+        uv_src = self.tmp / "uv-src" / "uv"
+        uv_src.parent.mkdir()
+        uv_src.write_text(FAKE_UV.replace("{python}", sys.executable))
+        uv_src.chmod(0o755)
+        env[UV_INSTALLER_ENV] = (f'mkdir -p "$UV_INSTALL_DIR" && cp \'{uv_src}\' "$UV_INSTALL_DIR/uv" && '
+                                 f'echo "$UV_INSTALL_DIR $UV_NO_MODIFY_PATH" >> \'{installer_log}\'')
+        return installer_log
+
+    def assert_private_python_used(self, out: dict) -> None:
+        """验收工具用的是 uv 装进 ~/.drover/tools/python 的那份 3.12，两个工具都装上了。"""
+        self.assertTrue(out["ok"], out)
+        self.assertIn(f"python install 3.12 --install-dir {self.tools / 'python'} --no-bin",
+                      (self.tmp / "uv.log").read_text())
+        self.assertTrue(self.step(out, "tools-python")["result"].startswith("完成：Python 3.12"), out)
+        for name in QUALITY_TOOL_NAMES:
+            self.assertTrue(self.step(out, f"tool-{name}")["result"].startswith("完成"), out)
 
     def test_install_check_rerun_uninstall(self) -> None:
         """装成功：clone、切到钉的提交、建 .venv、pip install -e、--help；重跑什么都不动；--check 是 ✓；卸载删掉 ~/.drover/tools"""
@@ -3280,22 +3433,41 @@ class QualityToolsTests(InstallTestBase):
         """本机没有 3.11+、也没有 uv：用 uv 官方脚本（这里换成假的）装一份到 ~/.drover/tools/bin（UV_NO_MODIFY_PATH=1），
         再 uv python install 3.12 进 ~/.drover/tools/python（--no-bin），用它给两个工具建 .venv；~/.local/bin 不碰"""
         env = self.no_python_env()
-        installer_log = self.tmp / "uv-installer.log"
-        uv_src = self.tmp / "uv-src" / "uv"
-        uv_src.parent.mkdir()
-        uv_src.write_text(FAKE_UV.replace("{python}", sys.executable))
-        uv_src.chmod(0o755)
-        env[UV_INSTALLER_ENV] = (f'mkdir -p "$UV_INSTALL_DIR" && cp \'{uv_src}\' "$UV_INSTALL_DIR/uv" && '
-                                 f'echo "$UV_INSTALL_DIR $UV_NO_MODIFY_PATH" >> \'{installer_log}\'')
+        installer_log = self.with_fake_uv_installer(env)
         out = self.install(env=env)
-        self.assertTrue(out["ok"], out)
+        self.assert_private_python_used(out)
         self.assertEqual(installer_log.read_text().split(), [str(self.tools / "bin"), "1"])
-        self.assertIn(f"python install 3.12 --install-dir {self.tools / 'python'} --no-bin",
-                      (self.tmp / "uv.log").read_text())
-        self.assertTrue(self.step(out, "tools-python")["result"].startswith("完成：Python 3.12"), out)
-        for name in QUALITY_TOOL_NAMES:
-            self.assertTrue(self.step(out, f"tool-{name}")["result"].startswith("完成"), out)
         self.assertFalse((self.home / ".local" / "bin").exists())
+
+    def test_python_that_cannot_make_venv_goes_uv(self) -> None:
+        """PATH 上的 python 版本够（3.12）但建不了 venv（没装 python3-venv 的 Ubuntu：没有 ensurepip）：不选它，走 uv 那条路
+        装一份 Python 进 ~/.drover/tools/python，两个工具装得上；计划里写明跳过了哪个、为什么"""
+        env = self.no_python_env("3.12")
+        (self.pybin / "no-venv").write_text("")
+        self.with_fake_uv_installer(env)
+        plan = self.step(self.install("--dry-run", env=env), "tools-python")
+        self.assertTrue(plan["changes"])
+        for words in (str(self.pybin / "python3.14"), "建不了 venv", "python3-venv", "uv python install 3.12"):
+            self.assertIn(words, plan["state"] + plan["action"])
+        out = self.install(env=env)
+        self.assert_private_python_used(out)
+        for name in QUALITY_TOOL_NAMES:  # .venv 是用 uv 装的那份建的，不是 PATH 上那个
+            self.assertTrue((self.tools / name / ".venv" / "bin" / "python").is_file())
+
+    def test_error_keeps_the_line_that_says_what_to_do(self) -> None:
+        """失败的报错不把关键那一行截掉：十来行以内的整段留（关键行在中间也在）、去掉终端颜色码；很长的只留末尾，
+        写明前面还有几行"""
+        env = {**self.env, "FAKE_PIP_FAIL": "\x1b[31m" + NO_VENV_ERROR + "\x1b[0m"}
+        note = self.step(self.install(env=env), "tool-crapper")["note"]
+        for words in ("ensurepip is not", "apt install python3.12-venv", "Failing command: /tmp/x/.venv/bin/python3.12"):
+            self.assertIn(words, note)
+        self.assertNotIn("\x1b", note)
+        self.assertNotIn("没列出", note)
+        env["FAKE_PIP_FAIL"] = "\n".join(f"build line {i}" for i in range(1, 41))
+        note = self.step(self.install(env=env), "tool-crapper")["note"]
+        self.assertIn("pip install -e 退出码 1：（前面还有 28 行没列出）build line 29；", note)
+        self.assertIn("build line 40", note)
+        self.assertNotIn("build line 28；", note)
 
     def test_no_python311_and_uv_fails(self) -> None:
         """没有 3.11+、装 uv 也失败：Python 那一项和两个工具都只记警告，退出码 0，不 clone、不建 .venv"""

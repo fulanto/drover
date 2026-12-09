@@ -32,7 +32,7 @@
 | 系统 | `uname -s` | `Darwin`（macOS，完整支持）或 `Linux`（能装，但没有实测，要告诉用户） |
 | git | `git --version` | 有版本号 |
 | python3 | `python3 --version` | 3.9 及以上 |
-| herdr | `command -v herdr`，没有再看 `ls ~/.local/bin/herdr` | 任一处有；没有也行，install 会一起装（见下） |
+| herdr | `command -v herdr`，没有再看 `ls ~/.local/bin/herdr` | 任一处有；没有也行，install 会一起装（见下）。要的是命令行版 Herdr，桌面版 Herdr 不算（见下） |
 | claude / codex | `command -v claude`、`command -v codex` | 有没有都行：用户选了哪个，没装的 install 会一起装 |
 | Node（只有飞书 oncall 要） | `node --version` | 22 及以上最好；18～21 能推送但收不到飞书回复；一个都没有时，用户要飞书 install 会一起装 |
 | 能访问仓库 | `git ls-remote https://github.com/fulanto/drover.git HEAD` | 打印出一个提交号 |
@@ -46,8 +46,9 @@
   - Linux：把装法给用户（比如 `sudo apt-get install git python3`，其他发行版见 [install.md 的"依赖"](install.md#依赖)），**请用户自己在终端里跑**：要 sudo 的命令你不跑。
 - **herdr、claude / codex（用户选的那个）、飞书要的 Node 缺了**：不用让用户先装。正式安装时加 `--install-deps`，install 会用官方安装脚本把它们装到用户的家目录（都不用 sudo），dry-run 里写清每一样要跑的命令、装到哪、改不改 shell 配置（第 5 步）；用户看过 dry-run 说"装"，就算同意了。
 - herdr 在 `~/.local/bin` 但不在 PATH：算已装，记下来，最后交代时提醒用户（见第 7 步）。
+- **用户说"我装过 Herdr"，但上面两处都没有 `herdr`**：多半装的是桌面版 Herdr（Herdr app，一个独立的桌面应用）。drover 用的是命令行版 Herdr（官网叫 Herdr TUI，在终端里输入 `herdr` 打开），两个互不相通，装了桌面版机器上也没有 `herdr` 命令。不用让用户卸桌面版，也不用停下来问：照常往下装，install 会另装一份命令行版（和桌面版互不影响）。install 认得出桌面版（看 `~/.local/share/herdr-app`、`~/Applications/Herdr.app`、`/Applications/Herdr.app`、`~/.local/bin/herdr-app`、`~/.local/bin/herdr-core` 在不在），认出来时 dry-run 里"herdr 命令"那一项的"现状"、装完的"下一步"、`--check` 的依赖栏都会写明。你要做的是把这件事用大白话告诉用户（附 A、附 B 里有现成的话），尤其是最后那句：以后开主会话是在终端里输入 `herdr`，不是打开桌面应用。
 - 有 Node 但低于 18（或 18～21）：install 不替换用户已有的 Node（飞书插件先用 PATH 上的那个，另装一个也用不上）。告诉用户升级的办法（`brew install node`，或 nodejs.org），装不装由用户定。只影响飞书 oncall（第 3 步第 7 项），drover 本身不需要 Node。
-- Python 只要 3.9+。验收工具（crapper、dryer）要的 3.11+ 不用用户装：本机没有时，install 会用 uv 装一份进 `~/.drover/tools`（连 uv 也没有就先装一份 drover 私有的），dry-run 里能看到这几步。
+- Python 只要 3.9+。验收工具（crapper、dryer）要的 3.11+ 不用用户装：本机没有（或者版本够但建不了 venv，比如 Ubuntu 没装 `python3-venv` 的 `python3`）时，install 会用 uv 装一份进 `~/.drover/tools`（连 uv 也没有就先装一份 drover 私有的），dry-run 里能看到这几步。不要为了这个让用户 `sudo apt install`。
 
 访问仓库失败时，按报错告诉用户：
 
@@ -118,6 +119,7 @@
   ```
   上面是演练，什么都还没改。正式装会改这几处：
   - 你电脑上缺的 herdr、Claude Code（要飞书时还有 Node）会用它们官方的安装脚本装上：herdr、claude 放在 ~/.local/bin，Node 放在 ~/.nvm，都在你自己的家目录，不用管理员密码；
+  - （dry-run 里"herdr 命令"的现状提到桌面版时加这一条）你电脑上装的是桌面版 Herdr，drover 用的是另一个：命令行版 Herdr，在终端里输入 herdr 打开。两个互不相通，所以要再装一份命令行版；桌面版不动，两个可以一起用；
   - ~/.local/bin 现在不在你的 PATH 里，所以会在 ~/.zshrc 末尾加一段带 drover 标记的 PATH（改之前先备份），这样新开的终端里能直接输 herdr、claude；卸载时会把这一段删掉；
   - ~/.drover/ 下放 drover 的入口和配置，这是 drover 自己的文件夹；
   - 给 Claude Code 加几条权限和一个小检查（hook），让它派任务时少弹确认：那个 hook 会挡住"cd 和 git 写在同一条命令里"这种每次都要你点确认的写法，让 agent 自己换成不用确认的写法（都在 ~/.claude/settings.json，只加不删，改之前先备份）；
@@ -150,7 +152,11 @@
 - 执行顺序：缺的外部依赖（herdr、Claude Code / Codex 命令、Node）和 PATH 在最前面，再 drover 自己的各项（最后一项是安装记录），验收工具（Python 3.11+、crapper、dryer）在最后：最慢、装不上也只是警告，放最后，被打断时 drover 自己的各项已经装好。
 - 你的 shell 不是交互终端，install 不会提问。万一停在等输入：中断它，把输出给用户看，不要替用户回答。
 - 输出原样贴给用户（贴法同第 5 步），指出汇总里的"备份："、"提示："和失败项。退出码不是 0 时，**不要自己去改用户的配置来"修"**。
-- herdr 没装上（网络、下载失败）：其余项已经装好，用到 herdr 的几项（herdr 技能、状态 hook）报失败。把失败原因给用户看；网络好了用同一组参数再跑一次。重跑是幂等的，装对的项会跳过，已经装上的依赖不会重装。
+- herdr 没装上（网络、下载失败）：其余项已经装好，用到 herdr 的几项（herdr 技能、状态 hook）报失败。"herdr 命令"那一项的"结果"是安装脚本的原始报错，"提示"（步骤下面和汇总里都有）直接写了怎么办。这样告诉用户，不要只贴报错：
+  - 哪一样没装上、别的都装好了没有："herdr 没装上，其余的都装好了。"
+  - 原因，照"结果"里的报错说；是下载超时的，说明白是网络慢：官方安装脚本限 120 秒下完约 30 MB 的安装包，没下完就算失败，不是你的电脑有问题。
+  - 两个办法，让用户选：① 我用同样的参数再跑一次（只补没装上的，装好的会跳过，可以多试几次）；② 你有 Homebrew 的话，在终端里跑 `brew install herdr`，装完告诉我，我再跑一次把剩下的装好。
+  - 不要自己改安装脚本、换下载地址、调超时，也不要替用户跑 `brew`（用户让你跑你才跑）。重跑是幂等的，装对的项会跳过，已经装上的依赖不会重装。
 - Claude Code / Codex 命令没装上：只记警告，退出码照样是 0，drover 这边已经装好。把原因和官方命令（提示里有）给用户看，装好之后不用重跑 install。
 - 飞书 oncall 那一项失败（访问不了 GitHub、Node 没装上、herdr 没在运行）：其余项已经装好。把失败原因给用户看，问用户是处理好后重跑，还是加 `--no-oncall` 重跑（会记住）。
 - 汇总里"只记警告"的（验收工具 crapper、dryer 或它们要的 Python 3.11+ 没装上）：不算失败，退出码照样是 0，drover 能正常用，只是验收时少了复杂度和重复代码的检查（报"测不了"）。把提示里的原因告诉用户，网络好了重跑 install 或 `~/.drover/bin/drover update` 会补装；用户不想要，就在 `~/.drover/config.json` 写 `"quality_tools": false`（用户让你改你才改，[验收工具](quality-tools.md)）。
@@ -178,10 +184,10 @@
 最后照附 B 用大白话交代：以后去哪个文件夹开 agent、怎么提需求、怎么看进度、出问题怎么卸载、备份在哪。给你的要点：
 
 - 开主会话（新手照着做得下来，附 B 第 1 条就是这几步；[开主会话](usage.md#开主会话)）：
-  1. 打开 Herdr：开一个新终端，运行 `herdr`（install 把 `~/.local/bin` 加进了 shell 配置，新开的终端里才生效）。那一项没做成的，用完整路径 `~/.local/bin/herdr`，并请用户把 `export PATH="$HOME/.local/bin:$PATH"` 加进 shell 的启动文件、再开一个新终端（drover 在 Herdr 里按名字调用 herdr、claude，不加会报找不到；用户让你改，你才改）。
-  2. 第一次启动会自动开一个 workspace：点一下 pane 就能输入，然后 `cd <主工作台>`。
+  1. 打开 Herdr：开一个新终端，输入 `herdr` 回车（install 把 `~/.local/bin` 加进了 shell 配置，新开的终端里才生效）。要说清是"在终端里输入 herdr"，不是打开桌面版 Herdr 那个应用：install 的"下一步"或 `--check` 的依赖栏提到桌面版时，这句一定要说。那一项没做成的，用完整路径 `~/.local/bin/herdr`，并请用户把 `export PATH="$HOME/.local/bin:$PATH"` 加进 shell 的启动文件、再开一个新终端（drover 在 Herdr 里按名字调用 herdr、claude，不加会报找不到；用户让你改，你才改）。
+  2. herdr 第一次启动会先弹两个框：一个欢迎框，按回车；一个设置框，按 `Esc` 关掉。界面上的字随版本变，告诉用户"先回车、再 Esc"就行。之后是它自动开的一个 workspace：点一下 pane 就能输入，然后 `cd <主工作台>`。
   3. 启动 `claude`，第一次按浏览器提示登录；Codex 先跑 `codex login`，再 `codex -s danger-full-access`（[Codex 注意事项](usage.md#codex-注意事项)）。
-  4. 把信任框、MCP 弹窗点掉（[启动卡在信任 / MCP 弹窗](troubleshooting.md#启动卡在信任--mcp-弹窗)），以后起编排者（orchestrator，drover 给每个任务起的会话）才不会卡住。
+  4. 第一次在主工作台启动会问"是否信任这个文件夹"：告诉用户先看选中的是哪一项，不是 Yes 就按 `↓` 移过去再回车。直接回车可能选的是 No（claude 选了 No 会直接退出，重新启动再选一次）。MCP 之类的其他弹窗也点掉（[启动卡在信任 / MCP 弹窗](troubleshooting.md#启动卡在信任--mcp-弹窗)），以后起编排者（orchestrator，drover 给每个任务起的会话）才不会卡住。
   5. 离开时按 `ctrl+b` 再按 `q`，agent 会接着跑；下次再运行 `herdr` 就回来了；`herdr server stop` 才是全部停掉。
 - 备份和卸载：备份是 install 输出里"备份："列出的 `*.bak-drover-*`（Codex 技能的在 `~/.drover/backups/codex-skills/`），卸载不会自动还原；卸载先 `./install.sh --uninstall --dry-run`，再 `./install.sh --uninstall`（[检查、更新、卸载](install.md#检查更新卸载)）。install 替用户装的 herdr、Claude Code / Codex、Node 卸载时不删，输出里会列出手动删法。
 - link 模式：clone 不能挪、不能删。
@@ -245,10 +251,14 @@
    ① 开一个新终端（刚才装的时候把 ~/.local/bin 加进了 ~/.zshrc，新开的终端里才认得 herdr、claude），
       输入 herdr 回车。（没加上的话说：输入 ~/.local/bin/herdr；再把 export PATH="$HOME/.local/bin:$PATH"
       加进 ~/.zshrc、开一个新终端，以后直接输 herdr 就行）
-   ② 第一次会自动开好一个窗口，点一下它就能打字，输入 cd ~/code 回车。
+      （用户电脑上有桌面版 Herdr 时加一句：是在终端里输入 herdr 这个命令，不是打开桌面上的 Herdr 应用，
+      那是另一个程序，drover 在它里面用不了）
+   ② herdr 第一次打开会先弹两个框：先按回车关掉欢迎框，再按 Esc 关掉设置框。然后它会自动开好一个窗口，
+      点一下它就能打字，输入 cd ~/code 回车。
    ③ 输入 claude 回车，第一次会打开浏览器让你登录（用 Codex 的话：先输入 codex login 登录，
       再输入 codex -s danger-full-access）。
-   ④ 第一次会弹"是否信任这个文件夹"之类的提示，选 Yes；还有别的弹窗也点掉。
+   ④ 第一次会问"是否信任这个文件夹"：先别急着回车，看一下选中的是哪一项，不是 Yes 就按 ↓ 移到 Yes 再回车
+      （直接回车可能选的是 No，claude 会直接退出；退出了就再输入一次 claude 重选）。还有别的弹窗也点掉。
    ⑤ 要离开时按 ctrl+b 再按 q：后台的 agent 照样在干活；下次输入 herdr 就回来了。
       herdr server stop 才是全部停掉。
 2. 直接说要做什么，比如"@order-service 分页接口报 500，修一下"。它会派后台的 agent 去做，

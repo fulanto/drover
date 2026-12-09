@@ -122,8 +122,10 @@ SESSION_HOOK_TIMEOUT = 15  # 秒
 # 主会话读新规则 hook：hooks.UserPromptSubmit 里加一项（不设 matcher），执行 drover rules --hook。
 # 自动更新改了 AGENTS.md 里的 drover 区块之后，主会话不用 /clear：用户的下一条消息（飞书经 herdr agent prompt 打进来的也算）
 # 提交时，hook 把规则的改动打到 stdout，Claude Code 把它和这条消息一起放进上下文（官方文档 hooks 的 UserPromptSubmit：
-# "Plain stdout on exit 0 is also added to Claude's context"）。不是主会话（session_id 不是 ~/.drover/main-session.json 记的）、
-# 规则没变时什么都不输出；本机每个会话的每条消息都跑它，常见路径不调 herdr、不跑 git。Codex 不装，理由同上。
+# "Plain stdout on exit 0 is also added to Claude's context"）。同一个 hook 还看主会话的追踪（watch --main）在不在跑（心跳
+# main-watch-live.json 和写它的进程）：没在跑就在同一条通道里送一句提醒，让主会话先用后台 Bash 挂上 watch --main
+# --until-event。不是主会话（session_id 不是 ~/.drover/main-session.json 记的）时什么都不输出；是主会话、规则没变、追踪也
+# 挂着时同样不输出。本机每个会话的每条消息都跑它，常见路径不调 herdr、不跑 git。Codex 不装，理由同上。
 PROMPT_HOOK_EVENT = "UserPromptSubmit"
 PROMPT_HOOK_ARGS = "rules --hook"
 PROMPT_HOOK_TIMEOUT = 10  # 秒
@@ -192,6 +194,15 @@ HERDR_INSTALL_CMD = "curl -fsSL https://herdr.dev/install.sh | sh"
 HERDR_INSTALL_DOCS = "https://herdr.dev/tui/docs/install/"
 HERDR_BREW_CMD = "brew install herdr"
 HERDR_INSTALLER_ENV = "DROVER_HERDR_INSTALLER"
+# herdr 装失败时固定给的一段话（原因由上面"结果"里的真实报错说）。时限和大小按官方脚本原文、实测的安装包写（2026-12）：
+# 第 98 行 curl --max-time 120，安装包放在 GitHub Releases，28–30 MB。
+HERDR_FAILED_HINT = ("herdr 没装上，常见原因是网络慢：官方安装脚本限 120 秒下完约 30 MB 的安装包，超时就失败（这次的原因看这一项"
+                     "\"结果\"里的报错）。办法：用同样的参数重跑一次 install（只补没装上的，装好的会跳过）；或者先 "
+                     f"{HERDR_BREW_CMD}（有 Homebrew 的话），再重跑")
+# 桌面版 Herdr（Herdr app，底下是 herdr-core）和 drover 用的命令行版（官网叫 Herdr TUI，命令 herdr）是两个互不相通的程序，
+# 装了它机器上也没有 herdr 命令。install 不适配它，只在认出它时说清楚（herdr_desktop）。/Applications 可以用这个环境变量
+# 换成别的目录（os.pathsep 分隔），自测用。
+HERDR_APP_DIRS_ENV = "DROVER_HERDR_APP_DIRS"
 DEPS_NO_SUDO = "不用 sudo"
 AGENT_INSTALL = {
     "claude": {"name": "Claude Code", "cmd": "curl -fsSL https://claude.ai/install.sh | bash",
@@ -236,12 +247,15 @@ QUALITY_TOOLS_ENV = "DROVER_QUALITY_TOOLS_SOURCE"  # 自测用：JSON {"工具":
 QUALITY_SWITCH_ENV = "DROVER_QUALITY_TOOLS"         # 0 / false / off：和 config 的 quality_tools: false 一样（和 bin/drover 一致）
 QUALITY_OFF = "关了（config.json 的 quality_tools 是 false，或 DROVER_QUALITY_TOOLS=0）：不装、不查，验收也不跑"
 # 两个工具要 Python 3.11+（它们的 pyproject 都是 requires-python >= 3.11）；macOS 自带的 /usr/bin/python3 是 3.9。
+# 版本够还不行，得建得了 venv：Debian / Ubuntu 的 python3 不带 venv、ensurepip（在 python3-venv 包里），见 venv_ok。
 # 先找本机已有的，再问 uv（也找得到 drover 自己装进 TOOLS_PYTHON_DIR 的那份），都没有才用 uv 装一份进 drover 的目录：
 # --install-dir 放在 ~/.drover/tools/python，--no-bin 不往 ~/.local/bin 放 python 可执行文件（uv python install --help）。
 TOOLS_PYTHON_MIN = (3, 11)
 TOOLS_PYTHON_NAMES = ["python3.14", "python3.13", "python3.12", "python3.11", "python3"]
 TOOLS_PYTHON_VERSION = "3.12"
 TOOLS_PYTHON_DIR = TOOLS_DIR / "python"
+TOOLS_PYTHON_MANUAL = ("自己装一个能建 venv 的 Python 3.11+（brew install python@3.12，或 python.org；Debian / Ubuntu 上"
+                       "已经有 3.11+ 的话，装上 python3-venv 这个包就行）")
 # 没有 uv 时装一份 drover 私有的：官方安装脚本（https://docs.astral.sh/uv/getting-started/installation/），UV_INSTALL_DIR
 # 指到 ~/.drover/tools/bin（脚本把 uv 直接放进这个目录），UV_NO_MODIFY_PATH=1 不改 shell 配置
 # （https://docs.astral.sh/uv/reference/installer/）。卸载时随 ~/.drover/tools 一起删。
@@ -267,6 +281,14 @@ class InstallError(Exception):
 
 class StepWarning(Exception):
     """计划项没做成，但只记警告：不算失败，install 退出码不变（验收工具这类装不上也不影响 drover 本身的东西）。"""
+
+
+class StepFailed(RuntimeError):
+    """计划项失败，并带一段"怎么办"（hint）：run_step 把它放进这一项的提示，步骤下面、汇总、--json 的 notes 里都有。"""
+
+    def __init__(self, message: str, hint: str) -> None:
+        super().__init__(message)
+        self.hint = hint
 
 
 # ---------------------------------------------------------------- 路径与内容工具
@@ -507,6 +529,41 @@ def herdr_install_cmd() -> str:
     return os.environ.get(HERDR_INSTALLER_ENV) or HERDR_INSTALL_CMD
 
 
+def herdr_desktop() -> Optional[str]:
+    """机器上有桌面版 Herdr 时返回它的叫法和位置（没有返回 None）。只看官方安装脚本 / 安装包落文件的位置在不在：
+    - Herdr app：Linux 是 ${XDG_DATA_HOME:-~/.local/share}/herdr-app，macOS 是 ~/Applications/Herdr.app（安装脚本）或
+      /Applications/Herdr.app（dmg、brew cask）——安装脚本自己也是按这三处判断装过没有（app/install.sh 第 66 行）；
+      两个系统都有软链 ~/.local/bin/herdr-app（第 89、135 行）。
+    - 只有 herdr-core：~/.local/bin/herdr-core（core/install.sh 第 14、114–117 行）。
+    不看 hc：别的软件也带叫 hc 的命令（core/install.sh 第 6–7 行）。不看 PATH：上面几处已经覆盖各种装法。"""
+    data = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local" / "share")
+    system = (os.environ.get(HERDR_APP_DIRS_ENV) or "/Applications").split(os.pathsep)
+    local_bin = HOME / ".local" / "bin"
+    apps = [data / "herdr-app", HOME / "Applications" / "Herdr.app", *[Path(d) / "Herdr.app" for d in system if d],
+            local_bin / "herdr-app"]
+    app = next((p for p in apps if os.path.lexists(p)), None)
+    if app:
+        return f"桌面版 Herdr（{disp(app)}）"
+    core = local_bin / "herdr-core"
+    return f"herdr-core（桌面版 Herdr 的内核，{disp(core)}）" if os.path.lexists(core) else None
+
+
+def desktop_note(installed: bool) -> str:
+    """机器上有桌面版 Herdr 时的一句说明（没有是空串）；installed：命令行版 herdr 装了没有。计划里"herdr 命令"的现状、
+    "下一步"第 1 条、--check 依赖栏 herdr 那一行都用它。"""
+    found = herdr_desktop()
+    if not found:
+        return ""
+    head = f"这台机器上有{found}，它和 drover 用的命令行版 herdr（官网叫 Herdr TUI）是两个互不相通的程序"
+    tail = "开主会话是在终端里输入 herdr，不是打开桌面应用"
+    return f"{head}；{tail}" if installed else f"{head}：要另装一份命令行版，和桌面版互不影响；装完{tail}"
+
+
+def with_desktop_note(state: str, installed: bool) -> str:
+    note = desktop_note(installed)
+    return f"{state}。{note}" if note else state
+
+
 def confirm(question: str) -> bool:
     """交互终端里问一句 [Y/n]：直接回车算同意。"""
     try:
@@ -593,9 +650,17 @@ def run_dep(ctx: "Ctx", cmd: str, env: Optional[dict] = None) -> str:
     return "；".join(line.strip() for line in out.strip().splitlines()[-4:] if line.strip())
 
 
+def run_herdr_installer(ctx: "Ctx") -> str:
+    """跑 herdr 的安装命令，返回输出的最后几行。跑失败时带上怎么办（HERDR_FAILED_HINT）；是用户不让装的不带。"""
+    try:
+        return run_dep(ctx, herdr_install_cmd())
+    except RuntimeError as exc:
+        raise StepFailed(str(exc), HERDR_FAILED_HINT if deps_allowed(ctx) else "")
+
+
 def install_herdr(ctx: "Ctx") -> str:
     """执行 herdr 的安装命令（默认是官方安装脚本），装完在 PATH 和官方安装目录里找到它。必需项：失败算这一项失败。"""
-    tail = run_dep(ctx, herdr_install_cmd())
+    tail = run_herdr_installer(ctx)
     exe = herdr_bin()
     if not exe:
         raise RuntimeError(f"安装命令跑完了，但找不到 herdr（看过 PATH 和 {'、'.join(disp(d) for d in herdr_fallback_dirs())}）：{tail[:300]}")
@@ -1062,18 +1127,21 @@ def off_path_step(key: str, label: str, exe: Path) -> Step:
 
 
 def plan_herdr(ctx: Ctx) -> Step:
-    """herdr 是必需依赖。没装时按 ctx.deps_mode 决定：直接装、先问一句、还是只给命令；装失败算这一项失败（退出码 1，其余照装）。"""
+    """herdr 是必需依赖。没装时按 ctx.deps_mode 决定：直接装、先问一句、还是只给命令；装失败算这一项失败（退出码 1，其余照装）。
+    机器上有桌面版 Herdr 时在"现状"里接一句说明（不进提示：提示每次重跑、每次 drover update 都会带出来）。"""
     key, label = "herdr", "herdr 命令"
     found = shutil.which("herdr")
     if found:
-        return Step(key, label, disp(found), "已装")
+        return Step(key, label, disp(found), with_desktop_note("已装", True))
     off = herdr_off_path()
     if off:
-        return off_path_step(key, label, off)
+        step = off_path_step(key, label, off)
+        step.state = with_desktop_note(step.state, True)
+        return step
     cmd = herdr_install_cmd()
     alt = f"或者 {HERDR_BREW_CMD}，见 {HERDR_INSTALL_DOCS}"
     target = herdr_fallback_dirs()[0] / "herdr"
-    step = Step(key, label, disp(target), "没装（PATH 和官方安装目录里都没有）", level="fail",
+    step = Step(key, label, disp(target), with_desktop_note("没装（PATH 和官方安装目录里都没有）", False), level="fail",
                 note=f"缺 herdr：官方安装命令 {cmd}（{alt}）；装好后重跑 install")
     blocker = script_blocker(HERDR_INSTALLER_ENV)
     if blocker:
@@ -2040,9 +2108,25 @@ def quality_tools_spec() -> dict:
     return {name: tuple(v) for name, v in json.loads(raw).items()} if raw else QUALITY_TOOLS
 
 
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")  # 终端的颜色、光标控制码
+ERROR_TAIL_LINES, ERROR_TAIL_CHARS = 12, 1200
+
+
+def error_tail(text: str) -> str:
+    """失败的命令输出里给人看的那一段：去掉终端控制码和空行，留最后 12 行、总共不超过 1200 字（多了从前面丢），丢了的在开头
+    写明还有几行。以前只留最后 3 行、300 字：Debian 那条"没有 ensurepip"的报错有 7 行，说"apt install python3-venv"的那行
+    在中间，被截掉了；herdr 官方脚本的报错末尾带颜色码，占掉一行。不整段输出：pip、编译的报错可以有几百行。"""
+    lines = [line.strip() for line in ANSI_RE.sub("", text).splitlines() if line.strip()]
+    kept = lines[-ERROR_TAIL_LINES:]
+    while len(kept) > 1 and len("；".join(kept)) > ERROR_TAIL_CHARS:
+        kept = kept[1:]
+    dropped = len(lines) - len(kept)
+    return (f"（前面还有 {dropped} 行没列出）" if dropped else "") + "；".join(kept)[-ERROR_TAIL_CHARS:]
+
+
 def tool_cmd(cmd: list, what: str, env: Optional[dict] = None, timeout: float = TOOLS_TIMEOUT) -> str:
-    """装工具、装外部依赖的一步：成功返回输出；失败、超时、跑不起来都抛 RuntimeError（带最后几行输出）。env 里值是 None 的
-    键从环境里去掉。"""
+    """装工具、装外部依赖的一步：成功返回输出；失败、超时、跑不起来都抛 RuntimeError（带输出的末尾，见 error_tail）。env 里
+    值是 None 的键从环境里去掉。"""
     full = {k: v for k, v in {**os.environ, "GIT_TERMINAL_PROMPT": "0", **(env or {})}.items() if v is not None}
     try:
         res = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -2052,19 +2136,29 @@ def tool_cmd(cmd: list, what: str, env: Optional[dict] = None, timeout: float = 
     except OSError as exc:
         raise RuntimeError(f"{what} 跑不起来：{exc}")
     if res.returncode != 0:
-        last = "；".join(line.strip() for line in res.stdout.strip().splitlines()[-3:] if line.strip())
-        raise RuntimeError(f"{what} 退出码 {res.returncode}：{last[:300]}")
+        raise RuntimeError(f"{what} 退出码 {res.returncode}：{error_tail(res.stdout)}")
     return res.stdout
 
 
-def python_version(exe: str) -> Optional[tuple]:
+def python_probe(exe: str, code: str) -> Optional[str]:
+    """用这个 python 跑一小段代码：退出码 0 返回它的输出；跑不起来、超时、退出码不是 0 返回 None。"""
     try:
-        res = subprocess.run([exe, "-c", "import sys; print('%d.%d' % sys.version_info[:2])"], stdin=subprocess.DEVNULL,
-                             capture_output=True, text=True, timeout=15)
+        res = subprocess.run([exe, "-c", code], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.SubprocessError):
         return None
-    m = re.fullmatch(r"(\d+)\.(\d+)", res.stdout.strip()) if res.returncode == 0 else None
+    return res.stdout if res.returncode == 0 else None
+
+
+def python_version(exe: str) -> Optional[tuple]:
+    out = python_probe(exe, "import sys; print('%d.%d' % sys.version_info[:2])") or ""
+    m = re.fullmatch(r"(\d+)\.(\d+)", out.strip())
     return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def venv_ok(exe: str) -> bool:
+    """这个 python 建不建得了带 pip 的 venv：标准库里 venv、ensurepip 两个模块都在才行。Debian / Ubuntu 把它们拆进
+    python3-venv 包，没装时 python3 -m venv 建到一半报 "ensurepip is not available" 退出码 1。只 import、不真建。"""
+    return python_probe(exe, "import ensurepip, venv") is not None
 
 
 def uv_bin() -> Optional[str]:
@@ -2076,20 +2170,33 @@ def uv_python_env() -> dict:
     return {"UV_PYTHON_INSTALL_DIR": str(TOOLS_PYTHON_DIR)}
 
 
-def find_tools_python() -> Optional[tuple]:
-    """(路径, (主, 次)) of 第一个 3.11+ 的 python：先 PATH 上的 python3.14…python3.11、python3，再问 uv（uv python find，
-    它也找 drover 装进 ~/.drover/tools/python 的那份）。都没有返回 None。"""
-    candidates = [shutil.which(name) for name in TOOLS_PYTHON_NAMES]
+def tools_python_candidates() -> list:
+    """候选的 python，按优先顺序：PATH 上的 python3.14…python3.11、python3，再问 uv（uv python find，它也找 drover 装进
+    ~/.drover/tools/python 的那份）。同一个文件（软链指过去的）只留第一个名字。"""
+    found = [shutil.which(name) for name in TOOLS_PYTHON_NAMES]
     uv = uv_bin()
     if uv:
         with contextlib.suppress(RuntimeError):
-            candidates.append(tool_cmd([uv, "python", "find", ">=3.11"], "uv python find", env=uv_python_env(),
-                                       timeout=30).strip())
-    for exe in filter(None, candidates):
+            found.append(tool_cmd([uv, "python", "find", ">=3.11"], "uv python find", env=uv_python_env(),
+                                  timeout=30).strip())
+    by_file: dict = {}
+    for exe in filter(None, found):
+        by_file.setdefault(os.path.realpath(exe), exe)
+    return list(by_file.values())
+
+
+def find_tools_python() -> tuple:
+    """(选中的, 跳过的)。选中的：第一个 3.11+ 而且建得了 venv 的候选，(路径, (主, 次))，没有是 None。跳过的：版本够但建不了
+    venv 的那些路径（venv_ok），计划里要写出是哪个、为什么不用。"""
+    skipped: list = []
+    for exe in tools_python_candidates():
         ver = python_version(exe)
-        if ver and ver >= TOOLS_PYTHON_MIN:
-            return exe, ver
-    return None
+        if not ver or ver < TOOLS_PYTHON_MIN:
+            continue
+        if venv_ok(exe):
+            return (exe, ver), skipped
+        skipped.append(exe)
+    return None, skipped
 
 
 def uv_install_cmd() -> str:
@@ -2097,7 +2204,7 @@ def uv_install_cmd() -> str:
 
 
 def install_tools_python(ctx: Ctx) -> str:
-    """本机没有 3.11+：没有 uv 先装 drover 私有的一份，再 uv python install 进 drover 的目录。失败只记警告。"""
+    """本机没有能用的 3.11+：没有 uv 先装 drover 私有的一份，再 uv python install 进 drover 的目录。失败只记警告。"""
     try:
         uv = uv_bin()
         if not uv:
@@ -2108,11 +2215,11 @@ def install_tools_python(ctx: Ctx) -> str:
                 raise RuntimeError(f"uv 的安装脚本跑完了，但 {disp(TOOLS_UV)} 不在")
         tool_cmd([uv, "python", "install", TOOLS_PYTHON_VERSION, "--install-dir", str(TOOLS_PYTHON_DIR), "--no-bin"],
                  f"uv python install {TOOLS_PYTHON_VERSION}", env=uv_python_env())
-        found = find_tools_python()
+        found, _ = find_tools_python()
         if not found:
-            raise RuntimeError(f"uv python install 跑完了，但还是找不到 3.11+ 的 python（{disp(TOOLS_PYTHON_DIR)}）")
+            raise RuntimeError(f"uv python install 跑完了，但还是找不到能建 venv 的 3.11+ python（{disp(TOOLS_PYTHON_DIR)}）")
     except RuntimeError as exc:
-        raise StepWarning(f"{exc}。也可以自己装一个 Python 3.11+（brew install python@3.12，或 python.org）；{TOOLS_MANUAL}")
+        raise StepWarning(f"{exc}。也可以{TOOLS_PYTHON_MANUAL}；{TOOLS_MANUAL}")
     ctx.tools_python = found[0]
     return f"Python {found[1][0]}.{found[1][1]}：{disp(found[0])}"
 
@@ -2167,6 +2274,16 @@ def ensure_tool(ctx: Ctx, name: str, url: str, pin: str) -> str:
     return f"装好了 {pin[:12]}"
 
 
+def tools_python_missing(skipped: list) -> tuple:
+    """没有能用的 python 时计划里的现状：(连 uv、curl 也没有时, 可以走 uv 时)。skipped：版本够但建不了 venv 的那些路径，
+    有的话写出是哪个、为什么不用它。"""
+    if not skipped:
+        return "没找到 3.11+，也没有 uv、curl", "没找到 3.11+（PATH 上的版本不够，uv 也没找到）"
+    more = f" 等 {len(skipped)} 个" if len(skipped) > 1 else " "
+    why = f"{disp(skipped[0])}{more}的版本够，但没有 ensurepip、建不了 venv（Debian / Ubuntu 上是没装 python3-venv 这个包）"
+    return f"没找到能建 venv 的 3.11+（{why}），也没有 uv、curl", f"没找到能建 venv 的 3.11+（{why}；uv 也没找到）"
+
+
 def plan_tools_python(ctx: Ctx, needed: bool) -> Step:
     """验收工具用的 Python 3.11+。needed：有工具要（重）装。"""
     key, label = "tools-python", "验收工具用的 Python 3.11+"
@@ -2174,17 +2291,18 @@ def plan_tools_python(ctx: Ctx, needed: bool) -> Step:
         return Step(key, label, "python3.11+", QUALITY_OFF)
     if not needed:
         return Step(key, label, "python3.11+", "用不着（两个工具都装好了）")
-    found = find_tools_python()
+    found, skipped = find_tools_python()
     if found:
         ctx.tools_python = found[0]
         return Step(key, label, disp(found[0]), f"Python {found[1][0]}.{found[1][1]}")
+    stuck, via_uv = tools_python_missing(skipped)
     uv = uv_bin()
     if not uv and not os.environ.get(UV_INSTALLER_ENV) and not shutil.which("curl"):
-        return Step(key, label, disp(TOOLS_PYTHON_DIR), "没找到 3.11+，也没有 uv、curl", level="warn",
-                    action="只提示", note=f"验收工具要 Python 3.11+：装一个（brew install python@3.12，或 python.org）；{TOOLS_MANUAL}")
+        return Step(key, label, disp(TOOLS_PYTHON_DIR), stuck, level="warn",
+                    action="只提示", note=f"验收工具要 Python 3.11+：{TOOLS_PYTHON_MANUAL}；{TOOLS_MANUAL}")
     first = "" if uv else (f"先装 uv：{uv_install_cmd()}（UV_INSTALL_DIR={disp(TOOLS_UV.parent)}、UV_NO_MODIFY_PATH=1："
                            "drover 私有的一份，不改 shell 配置，不用 sudo），再 ")
-    return Step(key, label, disp(TOOLS_PYTHON_DIR), "没找到 3.11+（PATH 上的版本不够，uv 也没找到）",
+    return Step(key, label, disp(TOOLS_PYTHON_DIR), via_uv,
                 action=f"{first}uv python install {TOOLS_PYTHON_VERSION} --install-dir {disp(TOOLS_PYTHON_DIR)} --no-bin"
                        "（只装进 drover 的目录，不改 PATH）；装不上只记警告",
                 run=lambda: install_tools_python(ctx), level="warn")
@@ -2546,6 +2664,7 @@ def run_step(ctx: Ctx, st: Step) -> bool:
         st.note = "；".join(filter(None, [st.note, str(exc)]))
     except Exception as exc:
         st.result = f"失败：{exc}"
+        st.note = "；".join(filter(None, [st.note, getattr(exc, "hint", "")]))  # StepFailed 带的"怎么办"
         return False
     return True
 
@@ -2631,6 +2750,12 @@ def open_herdr_line(ctx: Ctx) -> str:
     return f"  1. 打开 Herdr：终端里运行 {disp(off) if off else 'herdr'}" + ("（herdr 不在 PATH 里，先用完整路径）" if off else "")
 
 
+def desktop_lines() -> list:
+    """"下一步"第 1 条下面：机器上有桌面版 Herdr 时提醒开的是哪一个（没有就没有这一行）。"""
+    note = desktop_note(True)
+    return [f"     注意：{note}"] if note else []
+
+
 def manual_path_lines(ctx: Ctx) -> list:
     """herdr / 宿主命令行装了、目录不在 PATH 上、drover 也没加进 shell 配置的：给手动加 PATH 的写法（去重，按出现顺序）。"""
     exes = [herdr_off_path(), *[host_cli_off_path(h) for h in ctx.hosts]]
@@ -2643,13 +2768,16 @@ def manual_path_lines(ctx: Ctx) -> list:
 
 
 def next_steps(ctx: Ctx) -> list:
-    """装好之后怎么开始用（新手照着做得下来）：drover 只能在 Herdr 的 pane 里用，主会话要在 Herdr 里开。"""
-    lines = ["下一步（开始用 drover）：", open_herdr_line(ctx), *manual_path_lines(ctx)]
-    lines.append(f"  2. 在 Herdr 里开主会话：第一次启动会自动开一个 workspace，点一下 pane 就能输入，然后 cd {ctx.workspace}")
+    """装好之后怎么开始用（新手照着做得下来）：drover 只能在 Herdr 的 pane 里用，主会话要在 Herdr 里开。第一次会碰到的几个框
+    也写上（herdr 的欢迎框、设置框，claude 的信任框）：只写现象和怎么按，不照抄界面上的字——它们随版本变。"""
+    lines = ["下一步（开始用 drover）：", open_herdr_line(ctx), *desktop_lines(), *manual_path_lines(ctx)]
+    lines.append("  2. 在 Herdr 里开主会话：herdr 第一次启动会先弹一个欢迎框（按回车）、再弹一个设置框（按 Esc 关掉），之后是它自动开的"
+                 f"一个 workspace，点一下 pane 就能输入，然后 cd {ctx.workspace}")
     start = {"claude": "启动 claude，第一次按浏览器提示登录",
              "codex": "用 Codex 的话先 codex login（浏览器登录），再 codex -s danger-full-access"}
     lines.append(f"  3. {'；'.join(start[h] for h in ctx.hosts)}")
-    lines.append("  4. 第一次启动时把\"是否信任这个文件夹\"、MCP 之类的弹窗点掉（以后起编排者才不会卡在这里）")
+    lines.append("  4. 第一次启动时会问\"是否信任这个文件夹\"：先看选中的是哪一项，不是 Yes 就按 ↓ 移过去再回车——直接回车可能选的是 No"
+                 "（claude 选了 No 会直接退出，重新启动再选一次）；MCP 之类的其他弹窗也点掉（以后起编排者才不会卡在这里）")
     lines.append("  5. 离开时按 ctrl+b 再按 q：agent 接着跑，下次再运行 herdr 就回来了；herdr server stop 才是全部停掉")
     lines.append("  6. python3 install.py --check（或 ./install.sh --check）检查安装状态和依赖")
     if ctx.oncall and ctx.feishu == "paired":
@@ -2753,16 +2881,32 @@ def check_deps(hosts: list) -> list:
              "python3": "xcode-select --install、brew install python，或 https://www.python.org/downloads/"}
     rows = []
     for t in REQUIRED_TOOLS:
-        row = {"name": t, "required": True, "path": shutil.which(t), "hint": None}
+        row = {"name": t, "required": True, "path": shutil.which(t), "hint": None, "note": None}
         if not row["path"]:
             off = herdr_off_path() if t == "herdr" else None
             row["hint"] = path_note(off.parent) if off else hints[t]
         rows.append(row)
+    # 机器上有桌面版 Herdr 时在 herdr 那一行下面说明（note：每行都有这个键，没有要说的是 None）
+    rows[REQUIRED_TOOLS.index("herdr")]["note"] = desktop_note(bool(herdr_bin())) or None
     agents = [f"{t}（{shutil.which(t)}）" for t in HOSTS if shutil.which(t)]
     rows.append({"name": "claude / codex（至少一个）", "required": True, "path": "，".join(agents) or None,
-                 "hint": host_cli_hint(hosts, agents)})
-    rows += [{"name": t, "required": False, "path": shutil.which(t), "hint": None} for t in OPTIONAL_TOOLS]
+                 "hint": host_cli_hint(hosts, agents), "note": None})
+    rows += [{"name": t, "required": False, "path": shutil.which(t), "hint": None, "note": None} for t in OPTIONAL_TOOLS]
     return rows
+
+
+def print_deps(deps: list) -> None:
+    """--check 的"依赖"一栏：每样一行，缺的下面给装法，有要说明的再给一行提示。"""
+    print("依赖：")
+    for d in deps:
+        mark = "✓" if d["path"] else ("✗" if d["required"] else "-")
+        kind = "必需" if d["required"] else "可选"
+        print(f"  [{mark}] {d['name']}（{kind}）：{d['path'] or '没找到'}")
+        if d["hint"]:
+            print(f"      装法：{d['hint']}")
+        if d["note"]:
+            print(f"      提示：{d['note']}")
+    print()
 
 
 def host_cli_hint(hosts: list, agents: list) -> Optional[str]:
@@ -2804,14 +2948,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         emit_json("check", ctx, steps, ok, verdicts=verdicts, deps=deps)
         return 0 if ok else 1
     print_header("drover install --check", ctx, why)
-    print("依赖：")
-    for d in deps:
-        mark = "✓" if d["path"] else ("✗" if d["required"] else "-")
-        kind = "必需" if d["required"] else "可选"
-        print(f"  [{mark}] {d['name']}（{kind}）：{d['path'] or '没找到'}")
-        if d["hint"]:
-            print(f"      装法：{d['hint']}")
-    print()
+    print_deps(deps)
     print("安装状态：")
     for st, v in zip(steps, verdicts):
         print_step(0, 0, st, show_result=False, verdict=marks[v])
@@ -3290,9 +3427,14 @@ EPILOG = """\
                        shell），Linux 上是 ~/.bashrc（两边都是非 login 的交互 shell）；别的 shell 只提示。同一次运行里后面的安装
                        命令 PATH 里也带上这些目录，Codex 的安装脚本就不再往 profile 加它自己那段。--uninstall 只删这一段。
                        没同意、非交互（含 drover update）不加，只提示
-  herdr                官方脚本 curl -fsSL https://herdr.dev/install.sh | sh：装到 ~/.local/bin（或 $HERDR_INSTALL_DIR），
+  herdr                drover 用的是命令行版 herdr（官网叫 Herdr TUI，命令 herdr），不是桌面版（Herdr app）：两个互不相通，
+                       装了桌面版机器上也没有 herdr 命令。认出机器上有桌面版（或只有它的内核 herdr-core）时，计划里这一项的
+                       现状、"下一步"、--check 的依赖栏会说明，照旧另装命令行版，不动桌面版。
+                       官方脚本 curl -fsSL https://herdr.dev/install.sh | sh：装到 ~/.local/bin（或 $HERDR_INSTALL_DIR），
                        脚本本身不改 shell 配置（PATH 见上一条）。装完在同一次运行里接着生成 herdr 技能、装状态 hook。
-                       必需项：没装上（或没让装）算这一项失败，其余照装，退出码 1。也可以自己装：brew install herdr
+                       必需项：没装上（或没让装）算这一项失败，其余照装，退出码 1。安装命令失败时这一项的提示里写怎么办
+                       （常见是网络慢：脚本限 120 秒下完约 30 MB）：同样的参数重跑一次，只补没装上的；或者先自己
+                       brew install herdr 再重跑
   claude / codex       只装 --host 选的、又没装的那个。Claude Code：curl -fsSL https://claude.ai/install.sh | bash（启动器
                        ~/.local/bin/claude，脚本本身不改 shell 配置）；Codex：curl -fsSL https://chatgpt.com/codex/install.sh | sh
                        （~/.local/bin/codex；脚本进程的 PATH 里没有 ~/.local/bin 时它会往 shell 配置末尾追加一段带标记的 PATH，
@@ -3304,8 +3446,9 @@ EPILOG = """\
                        ~/.nvm，再 nvm install 22。本机有 node 但低于 18 时只提示升级（插件先用 PATH 上的 node，nvm 装的用不上）。
                        没装上照现在的规则：Node 这一项和插件那一项失败，其余照装，退出码 1
   git / python3        install.sh 检查并给出装法后停下（要管理员权限或弹系统框，不替你装）；--check 也会列出来。
-  装完之后：在 Herdr 里开主会话，"下一步"里有编号步骤（开一个新终端运行 herdr → cd 到主工作台 → 启动 claude / codex
-  并登录 → 点掉信任框 → ctrl+b q 离开）。
+  装完之后：在 Herdr 里开主会话，"下一步"里有编号步骤（开一个新终端运行 herdr——是在终端里输入 herdr，不是打开桌面应用；
+  第一次启动先过它的欢迎框（回车）和设置框（Esc）→ cd 到主工作台 → 启动 claude / codex 并登录 → 信任框先看选中的是哪一项，
+  不是 Yes 就按 ↓ 再回车 → ctrl+b q 离开）。
 
 安装布局（link / copy 只有第一项不同）：
   ~/.drover/pkg                          包根目录。link：软链到这份 clone；copy：复制一份（排除 .git、__pycache__ 等）
@@ -3333,7 +3476,8 @@ EPILOG = """\
                                          hooks.UserPromptSubmit 加一项主会话读新规则 hook（不设 matcher，跑
                                          ~/.drover/pkg/bin/drover rules --hook，timeout 10 秒）：自动更新改了 AGENTS.md
                                          里的 drover 规则时，把改动跟着用户的下一条消息送进主会话（不用 /clear）；
-                                         不是主会话、规则没变时什么都不输出
+                                         主会话的追踪（watch --main）没在跑时送一句提醒让它先挂上；不是主会话时什么都
+                                         不输出，是主会话、规则没变、追踪挂着时也不输出
     <workspace>/.claude/settings.local.json  追加整个 drover CLI（主会话、编排者在主工作台里起）、Skill(drover)、Skill(herdr)、
                                              Bash(herdr workspace *)、Bash(herdr tab *)
     <workspace>/CLAUDE.md                含一行 @AGENTS.md（没有就新建 / 追加）
@@ -3373,7 +3517,8 @@ EPILOG = """\
                                          钉的提交，用 Python 3.11+ 建 .venv、pip install -e，跑一次 --help。条目验收跑 crapper，
                                          集成检查（accept --integration）跑 dryer。每个约 18MB；第一次分析某种语言时再下载它的
                                          tree-sitter 语法包到 ~/.drover/tools/grammars
-    Python 3.11+                         先找 PATH 上的 python3.14…python3.11、python3，再 uv python find；都没有就
+    Python 3.11+                         先找 PATH 上的 python3.14…python3.11、python3，再 uv python find；要版本够、还要建得了
+                                         venv（Debian / Ubuntu 没装 python3-venv 的 python3 建不了，跳过它）。都没有就
                                          uv python install 3.12 --install-dir ~/.drover/tools/python --no-bin（不改 PATH）；
                                          连 uv 也没有就用官方脚本装一份到 ~/.drover/tools/bin（UV_NO_MODIFY_PATH=1，不改 shell 配置）
     多大、多久                           本机有 3.11+：两个工具各约 18MB、十几秒。本机没有 3.11+：再加 drover 自己的 Python 和 uv，

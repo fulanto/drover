@@ -16,7 +16,7 @@
 
 **怎么装的**：装进 `~/.drover/tools/<工具>`，钉提交（crapper `c757ec7`、dryer `66ff6d2`）：git clone、切到钉的提交、建 `.venv`、`pip install -e`（照工具自带入口脚本的装法，用你自己的 pip 配置），再跑一次 `--help` 确认能用。本机已有 Python 3.11+ 时，每个约 18MB、十几秒。本机没有 3.11+ 时，drover 还会再下一份自己的 Python（还有 uv）：全新环境实测 `~/.drover/tools` 一共 137MB、安装 114 秒，这里面有 pip、uv 的下载，各人网速不同，实际用时会有出入。
 
-- **要 Python 3.11+**：install 先找 PATH 上的 python3.14…python3.11、python3（macOS 自带的是 3.9，不够），再问 uv。都没有时，用 uv 装一份 3.12 到 `~/.drover/tools/python`（`--no-bin`，不往 `~/.local/bin` 放东西）。连 uv 也没有，就先用 uv 官方安装脚本装一份 drover 私有的到 `~/.drover/tools/bin`（`UV_NO_MODIFY_PATH=1`，不改 shell 配置）。都在 drover 自己的目录里，卸载时一起删。
+- **要 Python 3.11+，还要它建得了 venv**：install 先找 PATH 上的 python3.14…python3.11、python3（macOS 自带的是 3.9，不够），再问 uv；每个版本够的再试一下 `import ensurepip, venv`，不行的跳过（Debian / Ubuntu 的 `python3` 没装 `python3-venv` 包时就建不了 venv），计划里写明跳过了哪个。都没有时，用 uv 装一份 3.12 到 `~/.drover/tools/python`（`--no-bin`，不往 `~/.local/bin` 放东西）。连 uv 也没有，就先用 uv 官方安装脚本装一份 drover 私有的到 `~/.drover/tools/bin`（`UV_NO_MODIFY_PATH=1`，不改 shell 配置）。都在 drover 自己的目录里，卸载时一起删。
 - **语法包**：第一次分析某种语言时，从 GitHub 下载这种语言的 tree-sitter 语法包，放 `~/.drover/tools/grammars`（python、typescript、tsx 三种实测约 29MB、17 秒）。下载失败那次报"测不了"，下次验收自动重试。
 - **装不上**（没网、访问不了 GitHub / PyPI、pip 失败）：删掉半截的 `.venv`，这一项只记警告，drover 其余照装，install 退出码不变；`drover update` 的输出里写"只记警告"。之后重跑 install 或 `drover update` 会按钉的版本补装；`--check` 里只算提示（`!`）。
 - **不想要**：`~/.drover/config.json` 写 `"quality_tools": false`（环境变量 `DROVER_QUALITY_TOOLS=0` 也行）。之后不装、不查，验收时两步都不跑；已经装的不会被卸掉，要删就 `rm -rf ~/.drover/tools`。

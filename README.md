@@ -1,6 +1,8 @@
 # drover
 
-多 agent 派发体系，跑在 [Herdr](https://herdr.dev) 上，Claude Code 和 Codex 都能用：你在一个会话里提需求，drover 给每个任务起一个编排者，编排者再派一群 agent 在各自的 git worktree 里干活；你只看一页汇报、只拍板。
+多 agent 派发体系，跑在 [Herdr](https://herdr.dev/tui) 上，Claude Code 和 Codex 都能用：你在一个会话里提需求，drover 给每个任务起一个编排者，编排者再派一群 agent 在各自的 git worktree 里干活；你只看一页汇报、只拍板。
+
+drover 要的是**命令行版 Herdr**（官网叫 Herdr TUI，在终端里输入 `herdr` 打开）。**桌面版 Herdr**（Herdr app，一个独立的桌面应用）是另一个程序，两个互不相通，装了桌面版也没有 `herdr` 命令，drover 在它里面用不了；两个可以同时装，互不影响。
 
 ## 让你的 agent 来安装
 
@@ -48,7 +50,7 @@ drover 的名字取"赶牧群的人"：Herdr 管牧场，drover 负责把一群 
 
 **支持的系统**：macOS 完整支持；Linux 能装，但没有实测；Windows 暂不支持，可以在 WSL2 的 Ubuntu 里按 Linux 的方式试（未实测）。
 
-**依赖**：必需 `herdr`、`git`、`python3`（3.9+），以及你选的宿主 `claude` 或 `codex`；飞书 oncall 另要 Node（18+，收飞书回复要 22+）。缺的 herdr、claude / codex、Node，install 问过你之后用官方安装脚本一次装齐（都在家目录、不用 sudo）；缺 git、python3 时它只给装法，要你自己装。完整的依赖表见 [docs/install.md](docs/install.md#依赖)。
+**依赖**：必需 `herdr`（命令行版 Herdr，不是桌面版 Herdr：装了桌面版也要另装这一份，install 认出桌面版时会说明）、`git`、`python3`（3.9+），以及你选的宿主 `claude` 或 `codex`；飞书 oncall 另要 Node（18+，收飞书回复要 22+）。缺的 herdr、claude / codex、Node，install 问过你之后用官方安装脚本一次装齐（都在家目录、不用 sudo）；缺 git、python3 时它只给装法，要你自己装。完整的依赖表见 [docs/install.md](docs/install.md#依赖)。
 
 默认 clone 到 `~/.drover/src`。默认的 link 模式会把 `~/.drover/pkg` 软链到这份 clone，装完别挪、别删：
 
@@ -79,12 +81,12 @@ cd ~/.drover/src
 
 ## 开始使用
 
-主会话要开在 Herdr 的 pane 里（install 汇总的"下一步"也是这几步）：
+主会话要开在命令行版 Herdr 的 pane 里（install 汇总的"下一步"也是这几步）：
 
-1. 开一个新终端，运行 `herdr`（不在 PATH 里就用 `~/.local/bin/herdr`）。
-2. 第一次启动会自动开一个 workspace，点一下 pane，`cd <主工作台>`。
+1. 开一个新终端，输入 `herdr` 回车（不在 PATH 里就用 `~/.local/bin/herdr`）。是在终端里输入这个命令，不是打开桌面版 Herdr 那个应用。
+2. herdr 第一次启动会先弹两个框：一个欢迎框，按回车；一个设置框，按 `Esc` 关掉。之后是它自动开的一个 workspace，点一下 pane，`cd <主工作台>`。
 3. 启动 `claude`，第一次按浏览器提示登录；用 Codex 的话先 `codex login`，再 `codex -s danger-full-access`（原因见 [Codex 注意事项](docs/usage.md#codex-注意事项)）。
-4. 把"是否信任这个文件夹"、MCP server 批准之类的弹窗点掉，以后起编排者才不会卡在这里。
+4. 第一次在主工作台启动会问"是否信任这个文件夹"：先看选中的是哪一项，不是 Yes 就按 `↓` 移过去再回车。直接回车可能选的是 No（claude 选了 No 会直接退出，重新启动再选一次）。MCP server 批准之类的其他弹窗也点掉，以后起编排者才不会卡在这里。
 5. 离开时按 `ctrl+b` 再按 `q`，agent 照样在跑；下次运行 `herdr` 就回来了。
 
 然后直接说需求，不用写 `/drover`：
@@ -141,6 +143,6 @@ cd ~/.drover/src
 
 ## 致谢与许可
 
-致谢：[Herdr](https://herdr.dev)（牧场是它的，我们只是赶羊的），code-review-graph（验收时的那张图），以及 Claude Code 和 Codex 两位宿主。默认编码规范的通用原则改编自 Robert C. Martin 的 [ub-mode](https://github.com/unclebob/ub-mode)（MIT，原文和许可证见 [`third_party/ub-mode/`](third_party/ub-mode/)）；验收用的 crapper、dryer 和可以手动跑的 mutator 也出自他（0BSD），drover 不带它们的代码。
+致谢：[Herdr](https://herdr.dev/tui)（牧场是它的，我们只是赶羊的），code-review-graph（验收时的那张图），以及 Claude Code 和 Codex 两位宿主。默认编码规范的通用原则改编自 Robert C. Martin 的 [ub-mode](https://github.com/unclebob/ub-mode)（MIT，原文和许可证见 [`third_party/ub-mode/`](third_party/ub-mode/)）；验收用的 crapper、dryer 和可以手动跑的 mutator 也出自他（0BSD），drover 不带它们的代码。
 
 drover 本身用 MIT 许可，见 [LICENSE](LICENSE)。

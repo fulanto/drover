@@ -16,14 +16,14 @@
 
 | | 工具 | 用途 | 没装时 |
 |---|---|---|---|
-| 必需 | `herdr` | 编排者和 worker 都起在 Herdr 的 pane 里，worktree 也由它建。**主会话必须在 Herdr 里打开**，否则 `drover preflight` 直接报错 | install 一起装（官方安装脚本，装到 `~/.local/bin`；先问你，见[最短路径](#最短路径)） |
+| 必需 | `herdr` | 编排者和 worker 都起在 Herdr 的 pane 里，worktree 也由它建。要的是**命令行版 Herdr**（官网叫 Herdr TUI，在终端里输入 `herdr` 打开），不是桌面版 Herdr（Herdr app）：两个互不相通，见[机器上有桌面版 Herdr 时](#机器上有桌面版-herdr-时)。**主会话必须在命令行版 Herdr 里打开**，否则 `drover preflight` 直接报错 | install 一起装（官方安装脚本，装到 `~/.local/bin`；先问你，见[最短路径](#最短路径)） |
 | 必需 | `git` | 每个条目一个 git worktree | `./install.sh` 给出装法后停下（macOS 点命令行工具的系统框；Linux 要 sudo，你自己装） |
 | 必需 | `python3`（3.9+） | `bin/drover` 和 `install.py` 都只用标准库，不用装包 | `./install.sh` 给出装法后停下（同上） |
 | 必需（你选的那个） | `claude` / `codex` | 主会话、编排者、worker 的宿主，两个都装可以混用 | install 只装 `--host` 选的、又没装的那个（官方安装脚本，先问你，见[最短路径](#最短路径)）；装不上只提示。登录要你自己来 |
 | 飞书 oncall 要（选装，`--oncall`） | `node`（22+） | 内置的飞书 oncall（herdr-oncall 插件）跑在 Node 上：18～21 能推送，但收不到你在飞书里的回复；没有或低于 18 插件跑不起来 | 一个 node 都没有时 install 用 nvm 装一份 Node 22 到 `~/.nvm`（先问你，不改 shell 配置）；已有但版本低只提示升级（插件先用 PATH 上的 node，另装一份也用不上）。插件这一项按 Node 判断，不满足时报失败、其余照装 |
 | 可选 | Xcode 命令行工具（macOS） | 飞书 oncall 的桌面面板（弹框提醒、扫码配对的二维码）装插件时现场编译，要用到它 | 没有时只是没有桌面面板，飞书照常 |
 | 可选 | `code-review-graph` | 验收时建图：看改动的风险、找出没有测试覆盖的函数。没装时验收照常，只是少了图谱这一项 | 不管 |
-| 默认装（不用你装） | 验收工具 crapper、dryer | 条目验收查改动函数的复杂度、集成检查查碰到改动的重复（[验收工具](quality-tools.md)）。要 Python 3.11+：本机没有时 install 用 uv 装一份进 `~/.drover/tools`，连 uv 也没有就先装一份 drover 私有的 uv | install 装；装不上只记警告、不影响安装，验收时报"测不了" |
+| 默认装（不用你装） | 验收工具 crapper、dryer | 条目验收查改动函数的复杂度、集成检查查碰到改动的重复（[验收工具](quality-tools.md)）。要 Python 3.11+，还要它建得了 venv：本机没有（或者版本够但建不了 venv，比如 Ubuntu 没装 `python3-venv` 包的 `python3`）时 install 用 uv 装一份进 `~/.drover/tools`，连 uv 也没有就先装一份 drover 私有的 uv | install 装；装不上只记警告、不影响安装，验收时报"测不了" |
 | 可选 | `uv` | Python 仓库在 worktree 里装依赖（有 `uv.lock` 用 `uv sync --frozen`，否则复刻源仓库的 `.venv`） | 不管 |
 | 可选 | `bun` / `pnpm` | JS 仓库按 lockfile 在 worktree 里装依赖（`yarn`、`npm` 的 lockfile 也认） | 不管 |
 
@@ -78,7 +78,7 @@ cd ~/.drover/src
 
 | 依赖 | 装到哪 | 改不改 shell 配置 | 没装上（或你没让装）时 |
 |---|---|---|---|
-| herdr | `~/.local/bin/herdr`（设了 `HERDR_INSTALL_DIR` 就装到那里） | 安装脚本本身不改；目录不在 PATH 里时，install 会在你同意后往 shell 启动文件加一段带标记的 PATH（见表下，`--uninstall` 会删掉） | 必需项：这一项失败（退出码 1），用到 herdr 的几项（herdr 技能、状态 hook）跟着失败，其余照装 |
+| herdr | `~/.local/bin/herdr`（设了 `HERDR_INSTALL_DIR` 就装到那里） | 安装脚本本身不改；目录不在 PATH 里时，install 会在你同意后往 shell 启动文件加一段带标记的 PATH（见表下，`--uninstall` 会删掉） | 必需项：这一项失败（退出码 1），用到 herdr 的几项（herdr 技能、状态 hook）跟着失败，其余照装。安装命令失败时，这一项的"提示"里直接写怎么办：常见原因是网络慢（官方脚本限 120 秒下完约 30 MB 的安装包，超时就失败），用同样的参数重跑一次 install（只补没装上的），或者先 `brew install herdr` 再重跑 |
 | Claude Code | `~/.local/bin/claude`（程序在 `~/.local/share/claude`） | 同上 | 只提示，drover 的入口照样装，退出码不变；装好它之后不用重跑 install |
 | Codex CLI | `~/.local/bin/codex`（程序在 `~/.codex/packages/standalone`） | 同上。它的安装脚本看自己进程的 PATH 里有没有 `~/.local/bin`，没有就往 profile 末尾加它自己那段（关不掉）；install 先加了 PATH、跑它时目录已在 PATH 里，它就不加了 | 同上，只提示 |
 | Node 22（nvm） | `~/.nvm` | 不改（`PROFILE=/dev/null`）；飞书插件自己会去 `~/.nvm` 找 Node，终端里要用 node 时自己 `. ~/.nvm/nvm.sh` | Node 这一项和插件那一项失败（和以前没有 Node 时一样），其余照装 |
@@ -95,6 +95,16 @@ cd ~/.drover/src
 
 - 装完在同一次运行里接着生成 herdr 技能、装 agent 状态 hook、装飞书插件，不用重跑。PATH 没刷新也找得到刚装的 herdr。
 - 已经装了的跳过（PATH 上有，或者在官方安装目录里，只是不在 PATH 上）；不想用脚本装，也可以先自己 `brew install herdr` 之类，再跑 `./install.sh`。
+
+### 机器上有桌面版 Herdr 时
+
+桌面版 Herdr（Herdr app，底下是 `herdr-core`）和 drover 用的命令行版 Herdr（官网叫 Herdr TUI，命令是 `herdr`）是两个互不相通的程序：装了桌面版，机器上也没有 `herdr` 命令，drover 在桌面版里用不了。install 不适配桌面版，也不动它，只是认出来时把话说清楚，不停下来问：
+
+- 怎么认：看桌面版的安装位置在不在。`~/.local/share/herdr-app`（Linux，设了 `XDG_DATA_HOME` 就是它下面的 `herdr-app`）、`~/Applications/Herdr.app`、`/Applications/Herdr.app`（macOS）、`~/.local/bin/herdr-app`；只装了内核的看 `~/.local/bin/herdr-core`。
+- 认出来之后：计划里"herdr 命令"那一项的"现状"、装完的"下一步"、`--check` 依赖栏 herdr 那一行下面的"提示"都会写明：drover 用的是命令行版，要另装一份（和桌面版互不影响）；开主会话是在终端里输入 `herdr`，不是打开桌面应用。
+- 命令行版照旧装：问不问、怎么装、装到哪都和没有桌面版时一样。
+
+已经把主会话开在桌面版里了，见[排障：装的是桌面版 Herdr](troubleshooting.md#装的是桌面版-herdr)。
 - 登录要你自己来：claude 第一次运行时按浏览器提示登录；codex 先 `codex login`。
 - 本机有 Node 但低于 18：不替你换，只提示升级（`brew install node` 或 nodejs.org）。
 - `drover update` 重跑 install 时不装这些（非交互、不带 `--install-deps`），缺了只在结果里提示。
@@ -103,9 +113,9 @@ cd ~/.drover/src
 
 **两个宿主都没检测到、又没传 `--host` 时**：退出码 2，提示你用 `--host claude|codex|both` 说要哪个（install 会把它一起装上），也列出两个的官方安装命令。
 
-**验收工具**：install 默认还会装两个工具 crapper、dryer 到 `~/.drover/tools`（本机有 Python 3.11+ 时每个约 18MB、十几秒；没有时还会下一份 drover 自己的 Python 和 uv，全新环境实测共 137MB、114 秒，随网速变），要从 GitHub clone、从 PyPI 装依赖，要 Python 3.11+（本机没有时自动用 uv 装一份进同一个目录）。装不上（没网、pip 失败）只记警告，不影响 drover 本身，也不改 install 的退出码；不想要就在 `~/.drover/config.json` 写 `"quality_tools": false`。详见[验收工具](quality-tools.md)。
+**验收工具**：install 默认还会装两个工具 crapper、dryer 到 `~/.drover/tools`（本机有 Python 3.11+ 时每个约 18MB、十几秒；没有时还会下一份 drover 自己的 Python 和 uv，全新环境实测共 137MB、114 秒，随网速变），要从 GitHub clone、从 PyPI 装依赖，要 Python 3.11+ 而且建得了 venv（本机没有、或者有但建不了 venv 时自动用 uv 装一份进同一个目录）。装不上（没网、pip 失败）只记警告，不影响 drover 本身，也不改 install 的退出码；不想要就在 `~/.drover/config.json` 写 `"quality_tools": false`。详见[验收工具](quality-tools.md)。
 
-**装完之后**，汇总的"下一步"按编号写好了怎么开始用（和[开主会话](usage.md#开主会话)一样）：开一个新终端运行 herdr（install 刚把 `~/.local/bin` 加进 shell 配置时，新终端里才生效；没让加的，给出 `~/.local/bin/herdr` 的完整路径和手动加 PATH 的写法）→ 在自动开好的 workspace 里点一下 pane、`cd` 到主工作台 → 启动 `claude`（第一次按浏览器提示登录；Codex 先 `codex login`，再 `codex -s danger-full-access`）→ 把信任框、MCP 弹窗点掉 → 离开时 `ctrl+b` 再 `q`。drover 只能在 Herdr 的 pane 里用。
+**装完之后**，汇总的"下一步"按编号写好了怎么开始用（和[开主会话](usage.md#开主会话)一样）：开一个新终端，输入 `herdr` 回车——是在终端里输入这个命令，不是打开桌面版 Herdr 那个应用（install 刚把 `~/.local/bin` 加进 shell 配置时，新终端里才生效；没让加的，给出 `~/.local/bin/herdr` 的完整路径和手动加 PATH 的写法）→ herdr 第一次启动先弹一个欢迎框（按回车）、再弹一个设置框（按 `Esc` 关掉）→ 在自动开好的 workspace 里点一下 pane、`cd` 到主工作台 → 启动 `claude`（第一次按浏览器提示登录；Codex 先 `codex login`，再 `codex -s danger-full-access`）→ 问"是否信任这个文件夹"时先看选中的是哪一项，不是 Yes 就按 `↓` 移过去再回车（直接回车可能选的是 No，claude 选了 No 会直接退出，重新启动再选一次）；MCP 之类的其他弹窗也点掉 → 离开时 `ctrl+b` 再 `q`。drover 只能在命令行版 Herdr 的 pane 里用。
 
 **配飞书**（选装）：飞书 oncall 默认不装。要的话安装时加 `--oncall`（要 Node 18+，见[飞书 oncall](oncall.md)；记进 `config.json`，以后重跑、`drover update` 都照旧）；以前已经装上的（安装记录里有、或者 herdr 里装着插件）不用加，重跑 install、`drover update` 照旧保留、照旧更新。没装又没选过的，汇总的"下一步"里会提一句可以加 `--oncall`。带 `--oncall` 在终端里直接跑 `./install.sh` 的，汇总之后会问一句"现在用飞书扫码配对吗？[Y/n]"，回车就是配：终端里打印配对链接（装了 `qrencode` 还会画二维码），Mac 桌面也会弹二维码，用手机飞书扫码、点确认，配上后自动发一条测试消息（见[飞书 oncall](oncall.md)）。已经配对过的只提一句"飞书已配对"。不在交互终端里跑（agent 帮装、管道、`--json`）时不问，"下一步"里提示 `~/.drover/bin/drover oncall pair`。
 
@@ -178,7 +188,7 @@ python3 install.py --workspace ~/work --repo-dir ~/work/company --repo-dir ~/wor
 **两边共用**
 
 - 缺的外部依赖，你同意（或带了 `--install-deps`）时用官方安装脚本装：herdr 到 `~/.local/bin/herdr`，你选的宿主缺的那个命令行到 `~/.local/bin/claude` 或 `~/.local/bin/codex`，接飞书又一个 node 都没有时 nvm 和 Node 22 到 `~/.nvm`（见[最短路径](#最短路径)）。这几样是 install 往 `~/.drover` 以外装的全部东西；都在家目录、都不用 sudo。目录不在 PATH 里时，同一次同意里还会往 shell 启动文件（zsh：`~/.zshrc`；bash：macOS 是 `~/.bash_profile`，Linux 是 `~/.bashrc`）末尾加一段带 `# >>> drover PATH >>>` 标记的 PATH（改之前备份，见[最短路径](#最短路径)）。装过哪几样、PATH 加在哪个文件都记在安装记录里；`--uninstall` 不删这几样、只列出来，PATH 那一段会删掉
-- `~/.drover/tools/`：验收工具 crapper、dryer（钉提交，各自一个 `.venv`），本机没有 Python 3.11+ 时还有 uv 装的 `python/`（没有 uv 时还有 drover 私有的 `bin/uv`），第一次分析某种语言时下载的 tree-sitter 语法包 `grammars/`。装不上只记警告（见[验收工具](quality-tools.md)）；`"quality_tools": false` 时不装
+- `~/.drover/tools/`：验收工具 crapper、dryer（钉提交，各自一个 `.venv`），本机没有能建 venv 的 Python 3.11+ 时还有 uv 装的 `python/`（没有 uv 时还有 drover 私有的 `bin/uv`），第一次分析某种语言时下载的 tree-sitter 语法包 `grammars/`。装不上只记警告（见[验收工具](quality-tools.md)）；`"quality_tools": false` 时不装
 - `~/.drover/pkg` → 包根目录（link：软链；copy：副本）
 - `~/.drover/bin/drover` → `~/.drover/pkg/bin/drover`（所有文档和权限规则里写的都是这个路径）
 - `~/.drover/config.json`：`workspace`、`repo_dirs`，传了 `--profile` 时还有 `profile`，传了 `--oncall` / `--no-oncall` 时还有 `oncall: true` / `false`（见[配置](configuration.md)）
@@ -217,8 +227,8 @@ python3 install.py --workspace ~/work --repo-dir ~/work/company --repo-dir ~/wor
 - `~/.claude/skills/herdr/SKILL.md`：没有时用 `herdr --skill` 生成
 - 权限规则追加进 `~/.claude/settings.json` 的 `permissions.allow`（这里的规则对本机所有 Claude Code 会话生效，包括 worker）：drover CLI 只放行 `heavy`（`Bash(~/.drover/bin/drover heavy:*)`：worker 只用它，它只执行构建 / 测试工具），`~/.drover` 和 `~/.herdr/worktrees` 的读写（`Read(~/.drover/**)`、`Edit(~/.drover/**)` 等），`herdr agent` / `pane` / `worktree` / `workspace list` / `tab list` / `status`。以前的版本在这里放行整个 drover CLI（`Bash(~/.drover/bin/drover:*)`），worker 跑 `accept --verify "<任意命令>"`、`push`、`cleanup` 也不弹框；重跑 install（自动更新也会跑）时把它从这里删掉、挪到主工作台
 - `~/.claude/settings.json` 的 `hooks.PreToolUse` 加一项 cd+git 拦截 hook（matcher `Bash`，跑装好的包里的 `~/.drover/pkg/hooks/cd_git_guard.py`，timeout 5 秒）：拒绝同一条命令里既有 cd 又有 git 的命令（不分先后：`cd <目录> && git …`、`git … && cd <目录>` 都算，和 Claude Code 内置检查的范围一样），把 `git -C <目录> …` 的改法（`cd <目录> && git …` 这种形状直接给出整条命令）回给 agent，让它自己改写重试。为什么要它：这种写法会触发 Claude Code 内置的安全确认，这个确认不走白名单、也没有 "don't ask again"，每条都要人批；编排者和 worker 派出去的子代理（Explore 等）看不到 CLAUDE.md 和任务书里"用 `git -C`"的规则，最爱这么写。hook 对子代理也生效，而且在内置确认之前执行。你已有的其他 hook（比如 herdr 的 `SessionStart`）、其他 `PreToolUse` 项原样保留；hook 自己出任何问题都放行，不会挡住正常命令
-- `~/.claude/settings.json` 的 `hooks.SessionStart` 加一项主会话登记 hook（不设 matcher，跑 `~/.drover/pkg/bin/drover main-register --hook`，timeout 15 秒）：每次会话开始（新开、`/clear`、resume），把主会话在 herdr 里改名为 `drover`，飞书 oncall 靠这个名字认主会话。为什么每次都跑：herdr 的名字跟着 pane 里当前的 agent 走，`/clear`、退出重开都会被清掉。不是主会话的（工作目录不是主工作台、在编排者的 `orch` workspace 里、没在 herdr 里）直接跳过；它不往会话里输出任何东西，出错也一律放过
-- `~/.claude/settings.json` 的 `hooks.UserPromptSubmit` 加一项主会话读新规则 hook（不设 matcher，跑 `~/.drover/pkg/bin/drover rules --hook`，timeout 10 秒）：[自动更新](auto-update.md)改了 `AGENTS.md` 里的 drover 规则后，你的下一条消息提交时把规则的改动一起送进主会话，不用 `/clear`。本机每个 Claude Code 会话的每条消息都会跑它：不是主会话（`session_id` 不是 `~/.drover/main-session.json` 记的）、规则没变时什么都不输出，常见路径不调 herdr、不跑 git；出错也一律放过，退出码恒为 0，不会拦你的消息
+- `~/.claude/settings.json` 的 `hooks.SessionStart` 加一项主会话登记 hook（不设 matcher，跑 `~/.drover/pkg/bin/drover main-register --hook`，timeout 15 秒）：每次会话开始（新开、`/clear`、resume），把主会话在 herdr 里改名为 `drover`，飞书 oncall 靠这个名字认主会话。为什么每次都跑：herdr 的名字跟着 pane 里当前的 agent 走，`/clear`、退出重开都会被清掉。登记上了顺带在后台开看板 tab（和 `drover board --tab` 同一个结果，已经开了就复用；不等它，开失败只写进 `~/.drover/board-tab.log`，不影响登记）。不是主会话的（工作目录不是主工作台、在编排者的 `orch` workspace 里、没在 herdr 里）直接跳过。它只在一种情况下往会话里输出：工作目录是主工作台、终端却是桌面版 Herdr 的（没有 `HERDR_ENV=1`、有 `HC_TERMINAL_ID`），这时会话开头显示一句话，说明这是桌面版 Herdr 的终端、drover 要在命令行版 Herdr 里用、在这个终端里输入 `herdr` 进去再开主会话（同一句也进模型的上下文）；别的情况什么都不输出，出错也一律放过
+- `~/.claude/settings.json` 的 `hooks.UserPromptSubmit` 加一项主会话读新规则 hook（不设 matcher，跑 `~/.drover/pkg/bin/drover rules --hook`，timeout 10 秒）：[自动更新](auto-update.md)改了 `AGENTS.md` 里的 drover 规则后，你的下一条消息提交时把规则的改动一起送进主会话，不用 `/clear`。同一个 hook 还看主会话的追踪（`drover watch --main`）在不在跑（按它的心跳 `~/.drover/main-watch-live.json` 和写心跳的进程判断）：没在跑就往上下文里送一句提醒，让主会话先用后台 Bash 挂上 `drover watch --main --until-event` 再处理这条消息。本机每个 Claude Code 会话的每条消息都会跑它：不是主会话（`session_id` 不是 `~/.drover/main-session.json` 记的）时什么都不输出；是主会话、规则没变、追踪也挂着时同样不输出。常见路径不调 herdr、不跑 git；出错也一律放过，退出码恒为 0，不会拦你的消息
 - 权限规则追加进 `<workspace>/.claude/settings.local.json`：整个 drover CLI（`Bash(~/.drover/bin/drover:*)`：主会话和编排者都在主工作台里起，拿得到这条；worker 在 worktree 里，拿不到）、`Skill(drover)`、`Skill(herdr)`、`Bash(herdr workspace *)`、`Bash(herdr tab *)`
 - `<workspace>/CLAUDE.md` 里要有 `@AGENTS.md` 这一行（文件没有就新建，有但缺这一行就追加）
 - `herdr integration install claude`：装 agent 状态 hook，Herdr 靠它判断 agent 是 working、idle 还是 blocked。已经是 current 时不执行
