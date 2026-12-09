@@ -2923,7 +2923,11 @@ class RoutingOncallTests(InstallTestBase):
         codex_ask = next(line for line in codex_part.splitlines() if line.startswith("- **提问**"))
         self.assertIn("request_user_input_async", codex_ask)
         self.assertIn("`title`", codex_ask)
-        self.assertIn("不结束这一轮", codex_ask)
+        # 提完问就结束这一轮（卡片这一轮结束了也能点），收尾只写一行、不加【转达】：同一件事不推两次
+        self.assertNotIn("不结束这一轮", codex_part)
+        asks = codex_part[codex_part.index("- **提问**"):]
+        self.assertIn("提完问就结束这一轮，不用为了让提问挂着在前台等", asks)
+        self.assertIn("`已提问：<任务> <要定什么>。点卡片，或者直接回文字。`不加 `【转达】`", asks)
         feishu = block[block.index("## 飞书消息"):block.index("## 宿主差异")]
         ask = next(line for line in feishu.splitlines() if "有明确选项的用提问工具" in line)
         self.assertIn("不显示 `preview`", ask)
@@ -2957,7 +2961,7 @@ class RoutingOncallTests(InstallTestBase):
 
     def test_rendered_block_has_board_rules(self) -> None:
         """主会话用 watch --main 追踪（Claude Code 放后台 Bash，Monitor 是退路），rollup 用 drover rollup 读，
-        转达末尾附 board --pending，会话开始开看板分屏，问进度 / 飞书"看板"回 drover board，Codex 每条消息跑 board --json；
+        转达末尾附 board --pending，会话开始开看板分屏，问进度 / 飞书"看板"回 drover board，Codex 只在会话刚开始和接上时跑 board --json（之后的消息不先查）；
         不再让主会话自己比 rollup_mtime"""
         self.install_json("--host", "claude", *self.ws_args())
         text = self.agents.read_text()
@@ -2984,6 +2988,20 @@ class RoutingOncallTests(InstallTestBase):
         self.assertIn("Monitor 跑 `~/.drover/bin/drover watch --main`", claude_part)
         self.assertIn("~/.drover/bin/drover board --json", codex_part)
         self.assertIn("watch --main --until-event --timeout 600", codex_part)
+        # Codex 的追踪挂在后台（watch --main --wake）：只在这个会话还没接上过（第一条消息、拿不准）、看板送来"接上"时
+        # 跑 board --json，接上过之后的消息和追踪送来的事件都不先查；每条消息先查只留在退路里
+        track = codex_part[codex_part.index("- **追踪**"):codex_part.index("- **提问**")]
+        normal, retreat = track[:track.index("  - 退路")], track[track.index("  - 退路"):]
+        for phrase in ("先分清这个会话里\"接上\"过没有", "  - 接上（这个会话里还没做过这一步时，处理任何消息之前先做）",
+                       "会话刚开始的第一条消息（新开，或者 `/new`、`/clear` 之后）一定没做过",
+                       "`drover.wake`：是 `running` 就是追踪挂着", "跑 `~/.drover/bin/drover watch --main --wake`",
+                       "  - 接上过之后的消息（用户在终端里说的、`[飞书]` 开头的）：直接处理这条消息，不先跑 `board --json`",
+                       "直接把里面每个 `EVENT …` 按上面\"追踪与转达\"逐行处理，不先跑 `board --json`",
+                       "  - `[看板] 接上`：追踪断了的信号", "  - 拿不准接上过没有"):
+            self.assertIn(phrase, normal)
+        self.assertNotIn("每次收到消息", normal)
+        self.assertIn("每次收到消息（用户在终端里说的、`[飞书]` 或 `[看板]` 开头的都算），都先把\"接上\"那一步做一遍", retreat)
+        self.assertIn("`drover.wake` 还是 `missing` 就再试一次挂追踪", retreat)
 
     def test_rendered_block_has_one_click_wrapup_rules(self) -> None:
         """一键收尾的口令（全部收尾 / 收尾 <slug>；看板发来的 [看板] 全部收尾：… / [看板] 收尾：…）从
@@ -3000,7 +3018,11 @@ class RoutingOncallTests(InstallTestBase):
                        "`wrapup_reason`", "drover prompt --name <编排者名>", "用户原话", "几个都收尾", "`【转达】`"):
             self.assertIn(phrase, wrap)
         feishu = block[block.index("## 飞书消息"):block.index("## 宿主差异")]
-        self.assertIn("以 `[看板] ` 开头的消息是用户本人", feishu)
+        # [看板] 开头的有三种来源：只有收尾那种是用户本人点的，接上、追踪事件不是用户的话
+        self.assertIn("以 `[看板] ` 开头的消息都是 herdr-oncall 代为送进主会话的", feishu)
+        self.assertIn("`[看板] 收尾：<slug>` / `[看板] 全部收尾：…`：用户本人在看板 tab 里点", feishu)
+        self.assertIn("`[看板] 接上`：看板自己送的，不是用户的话", feishu)
+        self.assertIn("`[看板] 追踪事件（…）：EVENT …`：Codex 主会话挂在后台的追踪送的，不是用户的话", feishu)
         self.assertIn("~/.drover/bin/drover board --plain", feishu)
         progress = next(line for line in relay.splitlines() if line.startswith("- 用户问进度时"))
         self.assertIn("`~/.drover/bin/drover board`", progress)
@@ -3022,7 +3044,7 @@ class RoutingOncallTests(InstallTestBase):
 
     def test_rendered_block_has_auto_update_rules(self) -> None:
         """全自动更新：watch --main 报 drover updated 时主会话跑 drover rules 读入新规则、不用 /clear；
-        被挡住、连不上各给用户一行；Codex 看 board --json 的 drover 字段；"更新 drover"不再提醒 /clear"""
+        被挡住、连不上各给用户一行；Codex 追踪挂着时靠它送来的 drover updated，跑 board --json 时看 drover 字段；"更新 drover"不再提醒 /clear"""
         self.install_json("--host", "claude", *self.ws_args())
         text = self.agents.read_text()
         block = text[text.index(BEGIN):text.index(END)]
@@ -3038,6 +3060,8 @@ class RoutingOncallTests(InstallTestBase):
         codex_part = block[block.index("### Codex"):]
         self.assertIn("`drover.rules_changed`", codex_part)
         self.assertIn("`drover.auto_update.announced`", codex_part)
+        # 追踪挂着时不再每条消息看这两个字段：新规则靠追踪送来的 drover updated 事件
+        self.assertIn("自动更新后的新规则也是这样进来的：它送来 `EVENT drover updated(…) rules`", codex_part)
 
     def test_rendered_block_has_session_restart_rules(self) -> None:
         """Claude Code /clear 之后旧的后台 watch 报 drover session-restarted 叫醒新对话，照"会话刚开始"接上、不等用户；

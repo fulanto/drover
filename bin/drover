@@ -29,7 +29,8 @@ JSON 对象，字段 ok 表示是否成功；失败时 error 字段说明原因�
   watch         轮询 agent 状态，状态变化时输出一行带时间的 EVENT（给 Monitor 用）；同一状态 herdr 序号变了或弹框换了也重报，
                 done 但屏幕上是确认弹框、working 但屏幕底部是后台子 agent 的确认框时报 blocked；编排者另外输出 rollup:<状态>；
                 --until-event 在第一个变化时退出（给 Codex 阻塞等待用）；--main 是主会话专用的：自动找顶层编排者，
-                只报要主会话处理的事，报过的记在磁盘上，重挂不重报
+                只报要主会话处理的事，报过的记在磁盘上，重挂不重报；--main --wake 一直跑着，有事经飞书插件叫醒主会话
+                （Codex 主会话放在后台终端里用）
   rollup        读编排者的 rollup（--slug 或 --name 编排者名）：原样输出，开头一行说明和主会话上次读的比改了什么；
                 主会话读完记为已读（main-seen.json），别人读不记，开头多一行说明
   board         任务看板：等你 / 现在可以看结果的 / 还在处理的 / 提醒，每样交付走到哪一步，每次现场生成；默认 Markdown，
@@ -3749,6 +3750,19 @@ MAIN_WATCH_FILE = "main-watch.json"  # watch --main 报过什么、什么时候�
 # MAIN_WATCH_STALE_MINUTES，就给主会话送一句"接上"（board_nudge）。
 MAIN_WATCH_LIVE_FILE = STATE_HOME / "main-watch-live.json"
 MAIN_WATCH_STALE_MINUTES = 5
+# watch --main --wake：给"后台命令退出时不会叫醒对话"的宿主（Codex）用。以前 Codex 主会话只能在一轮里前台等 watch，这一轮
+# 几个小时不结束，飞书插件把它当成在忙：消息暂存到这一轮结束才送，回答也要等这一轮结束才取得到。--wake 一直跑在后台终端里，
+# 有事件时自己经插件的 send-main.mjs 往主会话送一句话叫醒它，主会话等的时候就是空闲的，和 Claude Code 挂后台 watch 一样。
+# 报了却没送进去的事件行记在 MAIN_WAKE_PENDING_FILE（lines、at），下一次 watch --main（带不带 --wake）接着报：去重记录
+# （main-watch.json）在算事件时就写了，不另记的话送不成的那件事就成了"报过了"。
+MAIN_WAKE_PENDING_FILE = STATE_HOME / "main-wake-pending.json"
+MAIN_WAKE_LOCK = STATE_HOME / "locks" / "main-wake.lock"  # 进程活着就拿着：同一时间只有一个 --wake 在跑，重复起的立刻退出
+MAIN_WAKE_RETRY_SECONDS = 60  # 送不进去时每轮接着试，连着这么久都不行就退出（事件留在 MAIN_WAKE_PENDING_FILE，心跳停了由看板兜底）
+MAIN_WAKE_TEXT_MAX = 1500  # 一次送进主会话的字数上限（插件超过 2000 字会截断），放不下的行下一轮再送
+MAIN_WAKE_PREFIX = '追踪事件（不是用户的话，按"追踪与转达"逐行处理）：'  # 插件在它前面加"[看板] "
+MAIN_WAKE_EXIT = 3  # --wake 叫醒不了主会话时的退出码（插件没装、送不进去）
+MAIN_WAKE_FALLBACK = ('改用前台等法：用户说"等着"时跑 drover watch --main --until-event --timeout 600 阻塞等待；'
+                      "没送进去的事件下一次 watch --main 会再报")
 # 编排者现在的状态（按屏幕修正后）从什么时候开始：herdr 不给状态开始的时间（agent get
 # 只有 state_change_seq、revision），只能 drover 自己记。watch --main、board 每一轮都记，看板的"卡在确认框 N 分钟"按它算。
 AGENT_STATE_FILE = "agent-state.json"
@@ -5391,7 +5405,19 @@ rollup 的已读看 {MAIN_SEEN_FILE}：重挂之后只报没报过的（和到�
 每一轮还把编排者现在的状态（按屏幕修正后）和它从什么时候开始记进 ~/.drover/<slug>/{AGENT_STATE_FILE}（看板也记，
 "卡在确认框 N 分钟"按它算），把显示状态的变化、编排者每换一段状态、停了没更新补进时间线 ~/.drover/<slug>/{TIMELINE_FILE}
 （看板也补，两边同时跑只记一次），离上一轮观察超过 {OBSERVE_GAP_SECONDS} 秒时在 {OBSERVE_GAPS_FILE} 记一条观察中断。
---main --until-event 时启动那一轮的输出也算事件：输出了就退出（退出码 0）。"""
+--main --until-event 时启动那一轮的输出也算事件：输出了就退出（退出码 0）。
+--main --wake：给后台命令退出时不会叫醒对话的宿主（Codex 主会话）用，放在后台终端里一直跑着，不用等它。有事件时除了输出，
+还把事件行经飞书插件 herdr-oncall 的 send-main.mjs 送进主会话（一句 "[看板] {MAIN_WAKE_PREFIX}EVENT … @…；EVENT … @…"，
+主会话卡在确认框、输入框有草稿、Codex 在一轮中间时由插件排队），主会话等的时候就是空闲的。起来后输出的第一行：
+  WATCHING pid=<pid>      挂上了（第一轮已经过了：有以前没送进去的事件也送了）
+  WATCHING already pid=…  已经有一个 --wake 在跑（拿着 {MAIN_WAKE_LOCK.name}），这一条立刻退出，退出码 0
+  WAKE-UNAVAILABLE <原因> 叫醒不了主会话（插件没装或太旧、第一轮就送不进去），退出码 {MAIN_WAKE_EXIT}：改用前台的 --until-event
+之后每送一次输出一行 WAKE sent <几行>：<插件的回执>。送不进去（WAKE failed：<原因>）每轮接着试，连着 {MAIN_WAKE_RETRY_SECONDS} 秒都不行就输出
+WAKE-UNAVAILABLE 退出（退出码 {MAIN_WAKE_EXIT}，心跳随之停了，由看板的"接上"兜底）。报了却没送进去的事件行记在
+{MAIN_WAKE_PENDING_FILE.name}，下一次 watch --main（带不带 --wake）先报它们，不会因为去重记录里"报过了"丢掉。
+它在不在跑，drover board --json 的 drover.wake 会说（running / missing，按心跳里的 wake 和 pid 判断）：主会话在会话
+刚开始、收到看板的"接上"、拿不准的时候跑 board --json 看一眼，missing 才起；追踪挂着时它不用每条消息先查看板。
+起这条命令的进程不在了（主会话退出时没带走它）就自己退出。和 --until-event 一起用时送完一批就退出（送不进去退出码 {MAIN_WAKE_EXIT}）。"""
 
 
 def orch_meta_files() -> list:
@@ -5549,7 +5575,7 @@ def cmd_watch(a: argparse.Namespace) -> int:
     for name in a.agents:
         check_agent_name(name)
     if a.main:
-        return watch_main(a)
+        return watch_main_wake(a) if a.wake else watch_main(a)
     previous: dict = {}  # name -> (herdr 报的状态, 输出的状态)
     absent: dict = {}  # herdr 里没有的名字 -> 它释放时的 pane（不是被释放的是 None），见 absent_shown
     # herdr 的 state_change_seq：server 全局递增，记在该 agent 最近一次状态变化上；读屏幕、标题变化都不会改它（实测）。
@@ -5836,6 +5862,20 @@ def main_watch_task(task: dict, agent: Optional[dict], cache: dict, idle_seconds
     return events
 
 
+def watch_main_wake(a: argparse.Namespace) -> int:
+    """watch --main --wake（见 MAIN_WAKE_PENDING_FILE 上面的说明）：先看送不送得进主会话（插件装着、有 send-main.mjs），再拿
+    MAIN_WAKE_LOCK（已经有一个在跑就说一声退出，退出码 0），然后进 watch_main 的循环：一直跑着，事件除了输出还送进主会话。"""
+    if not oncall_send_root():
+        print(f"WAKE-UNAVAILABLE {BOARD_NO_PLUGIN}。{MAIN_WAKE_FALLBACK}", flush=True)
+        return MAIN_WAKE_EXIT
+    with flock_file(MAIN_WAKE_LOCK, 0) as got:
+        if got is False:
+            pid = read_json_dict(MAIN_WATCH_LIVE_FILE).get("pid")
+            print(f"WATCHING already pid={pid}：追踪已经挂着，这一条不用再起", flush=True)
+            return 0
+        return watch_main(a)
+
+
 def watch_main(a: argparse.Namespace) -> int:
     """watch --main（见 WATCH_DESCRIPTION 的 --main 一节）。和普通 watch 不同：不输出当前状态，只输出要处理、还没报过的事；
     --until-event 时启动那一轮的输出也算事件（这里输出的都是新的）。
@@ -5843,17 +5883,38 @@ def watch_main(a: argparse.Namespace) -> int:
     报自动更新的结果（drover_main_events）；认出主会话重开（main-session.json 的 session_id 变了、source 是 clear / startup：
     /clear 之前挂着的后台 watch 会活到 /clear 之后，实测它退出时会叫醒新对话）。
     同时跑着两个 watch --main 时（/clear 之后新对话自己挂了一个、旧的还没退）："算事件 + 写去重记录"整轮拿 MAIN_WATCH_LOCK，
-    同一件事只有一个进程报。"""
+    同一件事只有一个进程报。
+    不带 --wake 时输出就是报：上一次 --wake 没送进主会话的行（MAIN_WAKE_PENDING_FILE）先输出、清掉。
+    带 --wake 时（从 watch_main_wake 进来，拿着 MAIN_WAKE_LOCK）：这一轮新报的行在锁里先记进 MAIN_WAKE_PENDING_FILE，出了锁再送，送进去了才去掉，
+    所以进程在中间被杀、送不进去，这件事都还在；送不进去每轮接着试，第一轮就不行（起的时候就叫醒不了，要让起它的那一轮当场
+    知道）、带 --until-event、或者连着 MAIN_WAKE_RETRY_SECONDS 都不行，就输出 WAKE-UNAVAILABLE 退出（MAIN_WAKE_EXIT）。
+    起它的进程不在了（主会话退出时没带走它）也退出：不留一个没人管、还在往主会话送话的进程。
+    带 --wake 的一挂就是几天，自动更新以后它还是启动时加载的旧代码：同看板的 --live，每轮拿启动时的版本和磁盘上的比，
+    不一样就 board_reexec 换成新代码（进程号不变；exec 时 MAIN_WAKE_LOCK 放开，新代码起来重新拿）；没换成说一次原因，接着跑。"""
     idle_seconds = a.idle_minutes * 60
     cache: dict = {}
     started = time.time()
     session = read_json_dict(MAIN_SESSION_FILE).get("session_id")  # 启动时的主会话
+    parent = os.getppid()
+    failing: Optional[float] = None  # --wake：从什么时候起送不进去
+    announced = False  # --wake：第一轮过了、WATCHING 那一行输出过
+    loaded = drover_version() if a.wake else None  # --wake：这个进程跑的代码的版本
+    stuck = ""  # --wake：磁盘上有新代码、没换成的原因（同一个原因只说一次）
     while True:
         if a.timeout and time.time() - started >= a.timeout:
             print(f"EVENT timeout @{time.strftime('%H:%M:%S')}", flush=True)
             return 0
+        if a.wake and os.getppid() != parent:
+            print("WAKE stopped：起这条命令的进程不在了", flush=True)
+            return 0
+        current = drover_version() if loaded else None
+        if current and current != loaded:
+            reason = board_reexec(None, "watch")  # 换成了就不回来了
+            if reason != stuck:
+                print(f"WAKE 没换成新代码：{reason}；接着用旧代码，下一轮再试", flush=True)
+                stuck = reason
         with contextlib.suppress(OSError):  # 写不了不管：看板只是少了个兜底
-            write_json_atomic(MAIN_WATCH_LIVE_FILE, {"pid": os.getpid(), "at": time.time()})
+            write_json_atomic(MAIN_WATCH_LIVE_FILE, {"pid": os.getpid(), "at": time.time(), "wake": bool(a.wake)})
         auto_update_tick()
         upkeep_tick()
         agents = list_agents()
@@ -5866,6 +5927,7 @@ def watch_main(a: argparse.Namespace) -> int:
         by_name = {x.get("name"): x for x in agents if x.get("name")}
         now = time.time()
         note_observed(now)
+        queue: list = []  # --wake：还没送进主会话的行（以前没送成的 + 这一轮新报的）
         with flock_file(MAIN_WATCH_LOCK, None):
             session, restarted = session_restart_events(session)
             # 名字位置写 drover：是 drover 自己的事，不是哪个编排者的
@@ -5874,11 +5936,100 @@ def watch_main(a: argparse.Namespace) -> int:
             for task in top_orch_tasks(a.agents):
                 lines += [f"{task['name']} {event}"
                           for event in main_watch_task(task, by_name.get(task["name"]), cache, idle_seconds, now)]
+            lines = [f"EVENT {line} @{time.strftime('%H:%M:%S')}" for line in lines]
+            held = main_wake_pending()
+            if a.wake:
+                queue = main_wake_merge(held, lines)
+                if lines:
+                    main_wake_store(queue)
+            elif held:
+                main_wake_store([])
+                lines = held + lines
         for line in lines:
-            print(f"EVENT {line} @{time.strftime('%H:%M:%S')}", flush=True)
-        if a.until_event and lines:
+            print(line, flush=True)
+        if a.wake:
+            error = main_wake_send(queue) if queue else None
+            if error is None:
+                failing = None
+            else:
+                if failing is None:
+                    print(f"WAKE failed：{error}", flush=True)
+                    failing = time.time()
+                if not announced or a.until_event or time.time() - failing >= MAIN_WAKE_RETRY_SECONDS:
+                    print(f"WAKE-UNAVAILABLE {error}。{MAIN_WAKE_FALLBACK}", flush=True)
+                    return MAIN_WAKE_EXIT
+            if not announced:
+                print(f'WATCHING pid={os.getpid()}：追踪挂上了，有要处理的事会往主会话送一句"[看板] {MAIN_WAKE_PREFIX}…"，'
+                      "不用等这条命令", flush=True)
+                announced = True
+        if a.until_event and (queue if a.wake else lines):
             return 0
         time.sleep(a.interval)
+
+
+def main_wake_running(now: float) -> bool:
+    """有没有 watch --main --wake 在跑（board --json 的 drover.wake：Codex 主会话在会话刚开始、收到看板的"接上"、拿不准、
+    退路里的每条消息跑 board --json 时靠它决定要不要挂追踪）：心跳是带 --wake 的进程写的、没停满 MAIN_WATCH_STALE_MINUTES、
+    写它的进程还在。说错了都有兜底：说在其实不在，
+    看板的"接上"会送来；说不在其实在，再起的那个拿不到 MAIN_WAKE_LOCK 自己退出。"""
+    beat = read_json_dict(MAIN_WATCH_LIVE_FILE)
+    at, pid = as_float(beat.get("at")), beat.get("pid")
+    if not beat.get("wake") or at is None or now - at >= MAIN_WATCH_STALE_MINUTES * 60 or not isinstance(pid, int):
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        pass  # 没权限发信号：进程在
+    return True
+
+
+def main_wake_pending() -> list:
+    """报了、还没送进主会话的事件行（MAIN_WAKE_PENDING_FILE；调用方持有 MAIN_WATCH_LOCK）。"""
+    lines = read_json_dict(MAIN_WAKE_PENDING_FILE).get("lines")
+    return [line for line in lines if isinstance(line, str)] if isinstance(lines, list) else []
+
+
+def main_wake_store(lines: list) -> None:
+    """写回 MAIN_WAKE_PENDING_FILE，空了就删（调用方持有 MAIN_WATCH_LOCK）。写不了不管：和心跳一样只是少了个兜底。"""
+    with contextlib.suppress(OSError):
+        if lines:
+            write_json_atomic(MAIN_WAKE_PENDING_FILE, {"lines": lines, "at": time.time()})
+        else:
+            MAIN_WAKE_PENDING_FILE.unlink(missing_ok=True)
+
+
+def main_wake_merge(held: list, lines: list) -> list:
+    """以前没送进去的行接上这一轮新报的；同一件事（"@时间"之前相同：没送进去期间到时间又报了一次）只留新的那一行。"""
+    fresh = {line.rsplit(" @", 1)[0] for line in lines}
+    return [line for line in held if line.rsplit(" @", 1)[0] not in fresh] + lines
+
+
+def main_wake_text(queue: list) -> tuple[str, list]:
+    """送进主会话的那句话（插件在前面加"[看板] "）和它带上的行：一行一件事，"；"隔开，最多 MAIN_WAKE_TEXT_MAX 字，
+    放不下的留给下一轮（第一行再长也带上）。"""
+    taken: list = []
+    size = len(MAIN_WAKE_PREFIX)
+    for line in queue:
+        if taken and size + len(line) + 1 > MAIN_WAKE_TEXT_MAX:
+            break
+        taken.append(line)
+        size += len(line) + 1
+    return MAIN_WAKE_PREFIX + "；".join(taken), taken
+
+
+def main_wake_send(queue: list) -> Optional[str]:
+    """把 queue 里的行经插件送进主会话（oncall_send_main：送了、插件排了队都算送进去）。送进去了返回 None，并把这几行从
+    MAIN_WAKE_PENDING_FILE 去掉；没送成返回原因，行留着。"""
+    text, taken = main_wake_text(queue)
+    ok, said = oncall_send_main(text)
+    if not ok:
+        return said
+    with flock_file(MAIN_WATCH_LOCK, None):
+        main_wake_store([line for line in main_wake_pending() if line not in taken])
+    print(f"WAKE sent {len(taken)}：{said}", flush=True)
+    return None
 
 
 def session_restart_events(known: Optional[str]) -> tuple[Optional[str], list]:
@@ -6774,15 +6925,16 @@ def board_live(a: argparse.Namespace) -> int:
             mouse_off(saved)
 
 
-def board_reexec(saved: Optional[list]) -> str:
+def board_reexec(saved: Optional[list], probe: str = "board") -> str:
     """--live 换成磁盘上的新代码：先试跑新代码（board --help：能加载、参数建得起来；语法错误之类在这一步发现，看板不会没了），
     过了再恢复终端（同退出时：关鼠标上报、终端属性改回去），os.execv 带原来的参数重新执行自己——进程号不变，herdr 的 pane 不觉得
     它退出了，看板 tab 的记录、tab 名照旧，新进程第一轮照常认出看板 tab、重新开鼠标。命令是同一个解释器加 sys.argv：sys.argv[0]
     是启动时的入口（BOARD_LIVE_CMD 的 ~/.drover/bin/drover），exec 时现解析软链，link、copy 两种安装拿到的都是现在装着的那份。
-    换成了不返回；没换成返回原因（os.execv 报错时鼠标重新打开），接着用旧代码跑。saved 是开鼠标之前的终端属性，没开是 None。"""
+    换成了不返回；没换成返回原因（os.execv 报错时鼠标重新打开），接着用旧代码跑。saved 是开鼠标之前的终端属性，没开是 None。
+    probe 是试跑哪个子命令的 --help：watch --main --wake 也这样换代码（saved 传 None，试跑 watch）。"""
     argv = [sys.executable, *sys.argv]
     try:
-        p = run([*argv[:2], "board", "--help"], timeout=BOARD_REEXEC_PROBE_TIMEOUT)
+        p = run([*argv[:2], probe, "--help"], timeout=BOARD_REEXEC_PROBE_TIMEOUT)
     except (DroverError, OSError) as exc:
         return f"试跑新代码失败（{exc}）"
     if p.returncode != 0:
@@ -7179,22 +7331,29 @@ def board_wait(until: Optional[float], mouse: bool) -> list:
 # 它回的 notice、error 都是中文，看板直接显示。常量在 BOARD_DESCRIPTION 前面定义。
 
 
-def board_send_main(text: str) -> tuple[bool, str]:
-    """把 text（"收尾：<slug>" / "全部收尾：<slug>、<slug>"）交给 send-main.mjs（--source board），返回 (送成没有, 要在看板上
-    显示几秒的一句话)：送了或排队了是 True 和插件给的 notice；插件没装、没有这个脚本（旧版本）是 BOARD_NO_SEND；出错写原因和口令。
-    没送成的不算点过（按钮留着，能再点）。"""
+def oncall_send_root() -> str:
+    """herdr-oncall 装着、而且有 send-main.mjs 时是插件目录，否则是空串（没装、旧版本、herdr plugin list 失败）。"""
     try:
         plugin = oncall_plugin()
     except DroverError:
         plugin = None
     root = (plugin or {}).get("plugin_root") or ""
-    if not root or not (Path(root) / ONCALL_SEND_SCRIPT).is_file():
-        return False, BOARD_NO_SEND
+    return root if root and (Path(root) / ONCALL_SEND_SCRIPT).is_file() else ""
+
+
+def oncall_send_main(text: str) -> tuple[Optional[bool], str]:
+    """把 text 交给 herdr-oncall 的 send-main.mjs（--source board：插件加"[看板] "前缀送进主会话，主会话卡在确认框、输入框有
+    草稿、Codex 在一轮中间时由插件排队）。返回 (结果, 一句话)：True 是送了或排队了，一句话是插件给的 notice；None 是插件没装、
+    没有这个脚本（旧版本），一句话是 BOARD_NO_PLUGIN；False 是出错，一句话是原因。看板（board_send_main）和
+    watch --main --wake（main_wake_send）共用。"""
+    root = oncall_send_root()
+    if not root:
+        return None, BOARD_NO_PLUGIN
     try:
         p = run(["/bin/bash", str(Path(root) / "bin" / "run-node.sh"), ONCALL_SEND_SCRIPT, "--source", "board",
                  "--text", text], cwd=root, timeout=30)
     except DroverError as exc:
-        return False, f"没送进主会话（{exc.message}），在主对话里说'{text}'"
+        return False, exc.message
     lines = [line for line in (p.stdout or "").splitlines() if line.strip()]
     res = None
     with contextlib.suppress(ValueError):
@@ -7202,15 +7361,28 @@ def board_send_main(text: str) -> tuple[bool, str]:
     if isinstance(res, dict) and res.get("ok"):
         return True, str(res.get("notice") or "已送进主会话")
     error = res.get("error") if isinstance(res, dict) else tail(p.stderr or p.stdout or "", 200)
-    return False, f"没送进主会话（{error or f'退出码 {p.returncode}'}），在主对话里说'{text}'"
+    return False, str(error or f"退出码 {p.returncode}")
+
+
+def board_send_main(text: str) -> tuple[bool, str]:
+    """把 text（"收尾：<slug>" / "全部收尾：<slug>、<slug>"）交给 send-main.mjs（oncall_send_main），返回 (送成没有, 要在看板上
+    显示几秒的一句话)：送了或排队了是 True 和插件给的 notice；插件没装、没有这个脚本（旧版本）是 BOARD_NO_SEND；出错写原因和口令。
+    没送成的不算点过（按钮留着，能再点）。"""
+    ok, said = oncall_send_main(text)
+    if ok:
+        return True, said
+    if ok is None:
+        return False, BOARD_NO_SEND
+    return False, f"没送进主会话（{said}），在主对话里说'{text}'"
 
 
 def board_nudge(view: dict, now: float) -> tuple:
     """--live 每一轮：主会话的追踪断了没有（见 MAIN_WATCH_LIVE_FILE）。"主会话在处理"那一行不空、watch --main 的心跳停了
     MAIN_WATCH_STALE_MINUTES 以上，就给主会话送一句"接上"（board_send_main：插件加"[看板] "前缀，主会话卡在确认框、输入框有
     草稿时排队），主会话照 routing.md 接上（处理"主会话在处理"那一行、重挂 watch）。同一段断档（心跳的 at 没变）只送一次，送没送过
-    记在 BOARD_NUDGE_FILE（看板换代码、重开都不重送），没送成也不重试（看板上留着原因）。没有心跳文件的（没跑过 watch --main：
-    Codex 主会话只在用户说"等着"时才挂）不送。返回看板上要多显示的行（没断是空的）。"""
+    记在 BOARD_NUDGE_FILE（看板换代码、重开都不重送），没送成也不重试（看板上留着原因）。没有心跳文件的（没跑过 watch --main）
+    不送。Codex 主会话的 watch --main --wake 一直跑着、每轮写心跳；它被 /stop、退出带走，或者送不进去自己退出以后心跳就停了，
+    同样由这里送"接上"。返回看板上要多显示的行（没断是空的）。"""
     beat = as_float(read_json_dict(MAIN_WATCH_LIVE_FILE).get("at"))
     if beat is None or now - beat < MAIN_WATCH_STALE_MINUTES * 60 or not view["main"]:
         return ()
@@ -7267,7 +7439,7 @@ def cmd_board(a: argparse.Namespace) -> int:
         return board_live(a)
     now = time.time()
     if a.json or not (a.line or a.pending):
-        auto_update_tick()  # 文本 / --plain / --json：Codex 主会话每条消息都跑 --json；--line（状态栏）、--pending（脚注）不触发
+        auto_update_tick()  # 文本 / --plain / --json：Codex 主会话接上时跑 --json（退路里每条消息都跑）；--line（状态栏）、--pending（脚注）不触发
         upkeep_tick()
     if a.json:
         emit(board_json(board_rows(True, now), now))
@@ -13253,14 +13425,16 @@ def cmd_update(a: argparse.Namespace) -> int:
 # 更新后的新规则（AGENTS.md 里的 drover 区块）不重开会话就用上。
 # 新版本是什么按更新通道（update_sync）：默认只装发布的版本 tag，config.json 写 update_channel: main 的跟上游最新。
 # - 谁触发：auto_update_tick()，只在主会话那边的命令里调——main-register（Claude Code 的 SessionStart hook、Codex 第一条消息）、
-#   watch --main 的每一轮（Claude Code 主会话一直挂着）、board 文本 / --json / --live（Codex 每条消息跑 --json，看板分屏
+#   watch --main 的每一轮（Claude Code 主会话一直挂着，Codex 主会话挂的 --wake 也是）、board 文本 / --json / --live
+#   （Codex 主会话接上时跑 --json，看板分屏
 #   每 15 秒一轮）。编排者和 worker 的命令不调。到时间了就在后台起 update --auto，自己立刻返回：SessionStart hook 只有
 #   15 秒，连不上远端时 fetch 一次最多要等 300 秒、重试 3 次，不能卡住会话。
 # - 怎么装：update --auto 走 update_run，保护全部沿用（本地改动、分叉、没上游、还没有发布的版本、连不上都什么都不改）；
 #   无人值守：只试 1 次、fetch 最多 AUTO_UPDATE_NET_TIMEOUT 秒、不弹密码和主机确认；没有新提交、这一版也装好了（安装记录的
 #   installed_commit 就是 clone 的 HEAD）时不重跑 install，没装好的每次检查都重跑。
 # - 主会话怎么用上新规则：main-rules.json 记"载入时"的区块，drover rules 给差别。Claude Code：watch --main 报
-#   EVENT drover updated(…)，UserPromptSubmit hook（rules --hook）在用户下一条消息时也带上；Codex：board --json 的 drover 字段。
+#   EVENT drover updated(…)，UserPromptSubmit hook（rules --hook）在用户下一条消息时也带上；Codex：挂着的 watch --main --wake
+#   把 EVENT drover updated(…) 送进主会话，没挂着（退路、刚接上）时看 board --json 的 drover 字段。
 # - 正在跑的编排者和 worker：link 模式下它们下一条 drover 命令就是新代码，CLI 要保持向后兼容（docs/development.md 的开发约定）。
 #
 # AUTO_UPDATE_FILE（原子写；读-改-写拿 AUTO_UPDATE_STATE_LOCK，后台更新、tick、watch --main、drover rules 都会写）：
@@ -13671,7 +13845,7 @@ def drover_board(now: float) -> tuple[dict, list]:
             "source": (upd.get("source") or "auto") if upd else None}
     repo, version = drover_repo(), drover_version()
     info = {"version": version_label(repo, version), "commit": short_sha(version), "auto_update": auto,
-            "rules_changed": rules_changed()}
+            "rules_changed": rules_changed(), "wake": "running" if main_wake_running(time.time()) else "missing"}
     notes = []
     if result == "install_failed":  # error 和它一起写（record_install_run）
         notes.append(f"drover 自动更新装失败（下次自动检查重试）：{error}")
@@ -13974,6 +14148,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "输出也算事件（输出的都是新的），有输出就退出")
     p.add_argument("--timeout", type=float, default=0,
                    help="最多等这么多秒，到了输出 EVENT timeout 后退出（退出码 0）；0 不限。配合 --until-event 用")
+    p.add_argument("--wake", action="store_true",
+                   help="只给 --main 用：一直跑着，有事件时除了输出，还经飞书插件（herdr-oncall 的 send-main.mjs）把事件行送进"
+                        f'主会话（"[看板] {MAIN_WAKE_PREFIX}EVENT …"）叫醒它。给后台命令退出时不会叫醒对话的宿主（Codex）'
+                        "放在后台终端里用：起来后第一行是 WATCHING（挂上了，或者已经有一个在跑、这一条退出）或者 "
+                        f"WAKE-UNAVAILABLE <原因>（叫醒不了，退出码 {MAIN_WAKE_EXIT}）；送不进去的事件下一次 watch --main 再报")
 
     p = sub.add_parser("rollup", help="读编排者的 rollup：原样输出，开头一行说明和主会话上次读的比改了什么；主会话读完记为已读",
                        description="输出纯文本：第一行是说明——\"# 第一次读\"、\"# 和上次读（MM-DD HH:MM）相比：内容没变\"，或者"
@@ -14002,7 +14181,8 @@ def build_parser() -> argparse.ArgumentParser:
                            "drover（version：版本号，同第一行；commit：7 位 sha；auto_update：enabled、result、last_attempt、"
                            "error、from、to（7 位 sha）、from_tag、to_tag、count、"
                            "titles、routing_changed、flow_changed、updated_at、announced；rules_changed：AGENTS.md 里的 "
-                           "drover 区块和主会话载入时的不同，跑 drover rules 读入）")
+                           "drover 区块和主会话载入时的不同，跑 drover rules 读入；wake：watch --main --wake 在不在跑，"
+                           "running / missing，Codex 主会话看到 missing 才挂追踪）")
     mode.add_argument("--line", action="store_true",
                       help="一行汇总（给状态栏）：如 \"drover 等你 2 · 进行中 1 · 完成 1\"（各几个任务），为 0 的不写，"
                            "没有任务时 \"drover 无任务\"。不读屏幕、不写文件")
@@ -14345,6 +14525,8 @@ def usage_problem(a: argparse.Namespace) -> Optional[str]:
     if a.command == "watch":
         if a.main and a.once:
             return "watch --main 不支持 --once：看一眼现状用 drover board"
+        if a.wake and not a.main:
+            return "--wake 只给 watch --main 用"
         if not a.main and not a.agents:
             return "watch 要写 agent 名（只有 --main 时可以不写）"
     if a.command == "board":

@@ -23,7 +23,7 @@
 
 **什么时候查**
 
-- 主会话那边的命令顺带查：会话开始时的登记（Claude Code 的 SessionStart hook，Codex 第一条消息时的 `main-register`）、`watch --main` 的每一轮（Claude Code 主会话一直在后台挂着它）、看板（`board`、`board --json`，看板 tab 里的 `board --live` 每 15 秒一轮；Codex 主会话每条消息都跑 `board --json`）。编排者、worker 用的命令不触发。
+- 主会话那边的命令顺带查：会话开始时的登记（Claude Code 的 SessionStart hook，Codex 第一条消息时的 `main-register`）、`watch --main` 的每一轮（Claude Code 主会话一直在后台挂着它，Codex 主会话挂在后台的 `watch --main --wake` 也是）、看板（`board`、`board --json`，看板 tab 里的 `board --live` 每 15 秒一轮；Codex 主会话在会话刚开始、接上追踪时跑 `board --json`）。编排者、worker 用的命令不触发。
 - 离上次尝试满 30 分钟才查（`config.json` 的 `auto_update_minutes` 可改），同一时间只跑一个（机器级的锁，手动 `update` 也拿它）。
 - 查和装都在一个后台进程里跑（`drover update --auto`），触发它的命令立刻返回，不卡会话、不卡会话启动（SessionStart hook 只有 15 秒）。结果写 `~/.drover/auto-update.json`，日志在 `~/.drover/auto-update.log`。
 
@@ -45,22 +45,23 @@
 drover 记着主会话"载入时"的规则（`~/.drover/main-rules.json`：会话开始时的登记记一份），`drover rules` 把现在 `AGENTS.md` 里 drover 区块和它的差别送进主会话的上下文（开头一句"从现在起以下面为准，替换你上下文里 AGENTS.md drover 区块的旧版本"），主会话跑的再把"载入时"更新成现在的。
 
 - **Claude Code**：后台更新装完，`watch --main` 报一行 `EVENT drover updated(<旧>..<新>) rules`（两头是版本号，比如 `updated(v0.1.0..v0.2.0)`、跟 `main` 通道时 `updated(v0.2.0+1..v0.2.0+4)`；算法见上面"更新通道"），主会话跑 `drover rules` 读入新规则，再跑一次 `drover board --tab`（看板 tab 里还是旧代码的看板就重启，见下面"看板换新代码"），再用一句话告诉你更新了什么。万一那条没走到（没挂 watch），**你的下一条消息就带上新规则**：install 装的 UserPromptSubmit hook（`drover rules --hook`）在你提交消息时把改动一起送进上下文，飞书发来的消息也算。两条路用同一份"载入时"记录去重，不会读两遍。之后 `/compact` 时 Claude Code 本来就会从磁盘重读 `AGENTS.md`。
-- **Codex**：没有后台任务，也不装 hook（[install 会改哪些地方](install.md#install-会改哪些地方)）。主会话每条消息先跑 `board --json`，看到 `drover.rules_changed`（或者 `drover.auto_update.announced` 是 `false`）就跑 `drover rules`，所以新规则在你下一条消息时用上；你说"盯着"时挂着的 `watch --main` 同样会报 `drover updated`。
+- **Codex**：后台命令退出时不会叫醒对话，也不装 hook（[install 会改哪些地方](install.md#install-会改哪些地方)）。主会话挂在后台终端里的 `watch --main --wake` 报 `drover updated` 时把这一行经飞书插件送进主会话，主会话被叫醒、跑 `drover rules`；追踪挂着时主会话不再每条消息先查看板，新规则就靠这一句进来。追踪没挂着的时候（会话刚开始、看板送来"接上"、叫醒不了走退路时的每条消息）主会话跑 `board --json`，看到 `drover.rules_changed`（或者 `drover.auto_update.announced` 是 `false`）也跑 `drover rules`，所以叫醒不了（没装飞书插件）时新规则在你下一条消息时用上。
 
 **`/clear`、`/new` 之后接上**
 
 - **Claude Code：`/clear` 之后自动接上**，不用你先发消息。SessionStart hook 登记时把这次的 `session_id` 写进 `~/.drover/main-session.json`；`/clear` 之前挂着的后台 `watch --main` 会活到 `/clear` 之后，它看到 `session_id` 换了（source 是 clear），报一行 `EVENT drover session-restarted` 退出，这个通知叫醒新对话，新对话按"会话刚开始"接上：看板 tab 复用、先处理看板最底下"主会话在处理"那一行的事、重新挂 watch、一两句话告诉你现在的任务（最多 5 秒，watch 一轮的间隔）。`/compact` 不算重开，不报。新开终端（不是 `/clear`）之前没有 watch 在跑，没人能叫醒它，要等你第一条消息。
-- **Codex：要等你第一条消息**（随便一句，或者"接上"）：Codex 没有后台任务，`/new` 之后什么都不会自己跑。看板在自己的 tab 里，照常每 15 秒刷新，任务状态一直看得到。`/new` 会让 herdr 清掉 `drover` 这个名字，飞书消息就送不进主会话；看板的 `--live` 每一轮发现主会话 pane 里的 agent 还在、名字没了、也没有别的 agent 叫 `drover`，就替它补登记（看板上留一行"已补登记主会话"），所以你在手机上发的消息也能当成第一条消息接上。
+- **Codex：要等你第一条消息**（随便一句，或者"接上"）：`/new` 之后新对话什么都不会自己跑，要等一条消息进来（之前挂的 `watch --main --wake` 要是还在跑，它送来的追踪事件也算一条）。看板在自己的 tab 里，照常每 15 秒刷新，任务状态一直看得到。`/new` 会让 herdr 清掉 `drover` 这个名字，飞书消息就送不进主会话；看板的 `--live` 每一轮发现主会话 pane 里的 agent 还在、名字没了、也没有别的 agent 叫 `drover`，就替它补登记（看板上留一行"已补登记主会话"），所以你在手机上发的消息也能当成第一条消息接上。
 
 **看板换新代码**
 
 - 看板 tab 里的 `board --live` 是常驻进程，代码是启动时加载的。以前自动更新以后它第一行显示新的版本号（每轮现读），画表的还是旧代码，要关掉 tab 重开才是新的。现在它启动时记下自己这份代码的版本，每 15 秒一轮和磁盘上装着的比（link 模式是 clone 的 HEAD，copy 模式是副本 `.drover-copy` 里记的提交——update 先快进 clone 再重装副本，中间不会换到旧副本上），变了就先试跑一下新代码，没问题就恢复终端、原样重新执行自己：进程号不变，tab、tab 名照旧，最多 15 秒就是新的看板。取不到版本时不换；新代码跑不起来（比如有语法错误）时看板上多一行"drover 看板没换成新代码 <新>：<原因>；接着用 <旧>，下一轮再试"（两头是版本号；版本号一样、提交不同时——比如 amend 过——各自带上 7 位 sha），接着用旧代码。
 - 自己没换过来的（看板停了、卡住了）有兜底：看板 tab 里的 `--live` 每轮写心跳 `~/.drover/board-live.json`（pid、pane、版本、时间）；`board --tab` 复用 tab 时看到没有心跳、心跳不是这个 pane 的、版本和装着的不一样、或者 2 分钟没更新，就在那个 pane 里按 ctrl+c 再重跑看板（返回 `restarted: true` 和原因）。主会话在会话开始、每次 `drover updated` 读完新规则之后都跑 `board --tab`，旧看板就在那时换掉。
+- Codex 主会话挂在后台终端里的 `watch --main --wake` 也是常驻进程，同样每轮比版本、变了就试跑新代码再原样重新执行自己（进程号不变，没送进主会话的事件记在 `main-wake-pending.json` 里不丢）；没换成在自己的输出里说一次原因，接着用旧代码跑。
 
 **看得到什么**
 
 - 看板第一行末尾是 drover 的版本号（`· drover v0.3.0`，跟 `main` 通道时如 `· drover v0.3.0+2`，算法见上面"更新通道"）。最近 24 小时更新过的，下面一行"drover 已自动更新 <旧>→<新>（时间）"，手动 `drover update` 换了版本的写"drover 已更新 <旧>→<新>（时间，手动）"，两头也是版本号，比如"drover 已自动更新 v0.2.0→v0.3.0（11-20 10:30）"（手动更新也记进 `auto-update.json`，source 记成 manual；按跑着的这份 drover 的版本算，和第一行对得上：copy 模式 install 没复制成、副本还是旧的就不记，之后重跑成功记旧副本→新版本；跑的人看到输出了，记成已告知，`watch --main` 不再为它叫醒主会话；之前有一次自动更新还没报给主会话的，并成一次照样报）；install 没装好的（`install_failed`），不写"已自动更新"，写一行"drover 自动更新装失败（下次自动检查重试）：<失败项>"，装好以后回到"已自动更新"那一行；被挡住或失败的，一行"drover 自动更新暂停：<原因>"，原因里写了怎么处理（比如先提交或 stash clone 里的改动），处理完等下一次检查或手动 `update`。
-- `watch --main` 只报一次：`drover updated(…)`、`drover update-blocked`（同一个原因一次；install 没装好也报它）、`drover update-unreachable(24h)`，重挂不重报。install 没装好时不报 `drover updated`，装好那次才报（这时带不带 `rules` 按装上的算）。`board --json` 的 `drover` 字段：`version`（版本号，同看板第一行）、`commit`（7 位 sha，给机器、排查用）、`auto_update`（`result`、`from`、`to`（7 位 sha）、`from_tag`、`to_tag`、`titles`、`routing_changed`、`announced` 等）、`rules_changed`。
+- `watch --main` 只报一次：`drover updated(…)`、`drover update-blocked`（同一个原因一次；install 没装好也报它）、`drover update-unreachable(24h)`，重挂不重报。install 没装好时不报 `drover updated`，装好那次才报（这时带不带 `rules` 按装上的算）。`board --json` 的 `drover` 字段：`version`（版本号，同看板第一行）、`commit`（7 位 sha，给机器、排查用）、`auto_update`（`result`、`from`、`to`（7 位 sha）、`from_tag`、`to_tag`、`titles`、`routing_changed`、`announced` 等）、`rules_changed`、`wake`（和更新无关：Codex 主会话挂在后台的追踪在不在）。
 - 主会话的"载入时"只认主会话自己读的：`drover rules` 不是主会话跑的（你在终端里跑、编排者跑）照样输出差别，开头多一行"不是主会话……没记成主会话已读"，不改"载入时"、不把更新标成已报（认主会话的办法同 `drover rollup`：`HERDR_PANE_ID` 是 `main-session.json` 记的 pane）。
 
 **正在跑的编排者和 worker**

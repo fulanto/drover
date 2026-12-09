@@ -229,7 +229,7 @@ python3 install.py --workspace ~/work --repo-dir ~/work/company --repo-dir ~/wor
 - `~/.codex/skills/herdr`（`$herdr` 技能）：已有就不动；没有时，有 `~/.claude/skills/herdr` 就软链过去，否则用 `herdr --skill` 写一份
 - `herdr integration install codex`：已经是 current 时不执行
 - `~/.codex/config.toml` 的 `sandbox_mode` 不是 `danger-full-access` 时**只打印提示，不改**（原因见[Codex 注意事项](usage.md#codex-注意事项)）
-- 不装主会话登记 hook 和读新规则 hook：codex 的 `SessionStart` hook 在第一条消息时才跑，新加的 hook 还要你手动信任，信任之前所有 codex 会话（包括 drover 起的 codex 编排者、worker）启动都会卡在 "Hooks need review" 上。Codex 主会话按路由规则在第一条消息时跑 `drover main-register` 登记，每条消息先看一眼 `board --json` 的 `drover` 字段（新规则怎么用上见[自动更新](auto-update.md)）
+- 不装主会话登记 hook 和读新规则 hook：codex 的 `SessionStart` hook 在第一条消息时才跑，新加的 hook 还要你手动信任，信任之前所有 codex 会话（包括 drover 起的 codex 编排者、worker）启动都会卡在 "Hooks need review" 上。Codex 主会话按路由规则在第一条消息时跑 `drover main-register` 登记，新规则由挂在后台的 `watch --main --wake` 送进来，追踪没挂着时看 `board --json` 的 `drover` 字段（新规则怎么用上见[自动更新](auto-update.md)）
 
 **备份和幂等**
 

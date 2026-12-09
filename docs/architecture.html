@@ -1925,7 +1925,7 @@ footer.end { margin-top: 64px; font-size: 13px; color: var(--muted); display: fl
       </svg>
     </div>
     <p class="swipe">← 图比屏幕宽，可以左右滑动 →</p>
-    <figcaption><b>一次派发的时序。</b>实线是命令或消息，虚线是写文件、对方去读。赤陶色箭头是编排者发出的 CLI 命令。主会话的追踪是 <code>watch --main</code>：在 Claude Code 里用后台 Bash 挂着，只在有要处理的事时退出、叫醒主会话；Codex 没有后台任务，主会话每收到一条消息先跑一次 <code>board --json</code>。虚线框里那一段对每个条目各走一遍，同时进行。</figcaption>
+    <figcaption><b>一次派发的时序。</b>实线是命令或消息，虚线是写文件、对方去读。赤陶色箭头是编排者发出的 CLI 命令。主会话的追踪是 <code>watch --main</code>：在 Claude Code 里用后台 Bash 挂着，只在有要处理的事时退出、叫醒主会话；Codex 的后台命令退出时不会叫醒对话，主会话在会话刚开始时跑一次 <code>board --json</code>、把 <code>watch --main --wake</code> 挂在后台终端里，有事由它经飞书插件送一句话叫醒主会话。虚线框里那一段对每个条目各走一遍，同时进行。</figcaption>
   </figure>
 
   <ol class="steps">
@@ -2129,7 +2129,7 @@ footer.end { margin-top: 64px; font-size: 13px; color: var(--muted); display: fl
   <div class="cols">
     <div class="prose">
       <h3>主会话怎么挂、怎么看全部</h3>
-      <p>Claude Code 的主会话用后台 Bash 挂 <code>watch --main --until-event</code>：有事才输出、输出完就退出，退出的通知叫醒主会话，处理完再挂同一条，始终只挂一个（被宿主结束、输出里没有 EVENT 行时，退回 Monitor）。Codex 没有后台任务，主会话每收到一条消息先跑一次 <code>board --json</code>，里面要主会话处理的先处理；你说“盯着”时才挂 <code>watch --main --until-event --timeout 600</code> 阻塞等待。</p>
+      <p>Claude Code 的主会话用后台 Bash 挂 <code>watch --main --until-event</code>：有事才输出、输出完就退出，退出的通知叫醒主会话，处理完再挂同一条，始终只挂一个（被宿主结束、输出里没有 EVENT 行时，退回 Monitor）。Codex 的后台命令退出时不会叫醒对话，主会话在会话刚开始的第一条消息先跑一次 <code>board --json</code>，里面要主会话处理的先处理，追踪不在（输出里 <code>drover.wake</code> 是 <code>missing</code>）就把 <code>watch --main --wake</code> 挂在后台终端里，这一轮照常结束：它一直跑着，有事就经飞书插件往主会话送一句“[看板] 追踪事件…”叫醒它，所以等的时候主会话是空闲的，之后的消息也不用先查看板、直接回答。追踪断了由看板送一句“[看板] 接上”，主会话再查一遍、重新挂上。叫醒不了（没装飞书插件）时退回每条消息先跑 <code>board --json</code>、你说“盯着”才挂 <code>watch --main --until-event --timeout 600</code> 阻塞等待。</p>
       <p>要一眼看全部，看主会话旁边的看板 tab，或者问一句“进度怎么样”，主会话把 <code>drover board</code> 的表原样给你。<code>orch-status</code> 还在：列出活着的编排者、herdr 报的原值和按屏幕修正的 <code>screen_status</code>、rollup 状态行，卡在确认框上的列进顶层的 <code>blocked</code>，排障时用。</p>
     </div>
     <div class="prose">
@@ -2203,10 +2203,10 @@ footer.end { margin-top: 64px; font-size: 13px; color: var(--muted); display: fl
       <tbody>
         <tr><td>技能入口</td><td>Skill 工具加载 <code>drover</code>（也就是 <code>/drover</code> 命令）和 <code>herdr</code></td><td><code>$drover</code> 只是一层壳，让它去读流程正文；herdr 技能是 <code>$herdr</code></td></tr>
         <tr><td>规则和记忆</td><td>全局规则、主工作台的 <code>CLAUDE.md</code>（引用 <code>@AGENTS.md</code>）自动加载</td><td><code>AGENTS.md</code> 自动加载；全局规则和记忆索引要开始前先读</td></tr>
-        <tr><td>主会话追踪编排者</td><td>后台 Bash 挂 <code>watch --main --until-event</code>，有事才退出、叫醒主会话，处理完再挂；被宿主结束时退回 Monitor</td><td>没有后台任务：每收到一条消息先跑 <code>board --json</code>，要主会话处理的先处理；你说“盯着”时 <code>watch --main --until-event --timeout 600</code> 阻塞等待（exec_command 启动、write_stdin 轮询到退出）</td></tr>
+        <tr><td>主会话追踪编排者</td><td>后台 Bash 挂 <code>watch --main --until-event</code>，有事才退出、叫醒主会话，处理完再挂；被宿主结束时退回 Monitor</td><td>后台命令退出时不会叫醒对话：会话刚开始的第一条消息先跑 <code>board --json</code>，要主会话处理的先处理，追踪不在（<code>drover.wake</code> 是 <code>missing</code>）就把 <code>watch --main --wake</code> 挂在后台终端里（一直跑着，有事经飞书插件往主会话送一句话叫醒它；多起一次也不会多一个），之后的消息不先查看板；追踪断了靠看板的“接上”，收到后再查一遍、重新挂；叫醒不了时退回每条消息先跑 <code>board --json</code>、你说“盯着”才 <code>watch --main --until-event --timeout 600</code> 阻塞等待（exec_command 启动、write_stdin 轮询到退出）</td></tr>
         <tr><td>编排者追踪 worker</td><td>Monitor 跑 <code>watch</code>，每来一行 EVENT 被唤醒，到期重新挂</td><td><code>watch --until-event --timeout 1500</code> 阻塞等待，exec_command 启动、write_stdin 轮询到退出</td></tr>
         <tr><td>看板</td><td>会话开始登记完跑 <code>board --tab</code>，在主对话旁边开同级的“看板”tab</td><td>同左：登记完也跑 <code>board --tab</code></td></tr>
-        <tr><td>自动更新后读新规则</td><td><code>watch --main</code> 报 <code>drover updated</code> 就跑 <code>drover rules</code>；没挂 watch 时，install 装的 UserPromptSubmit hook 在你下一条消息时把改动一起送进来</td><td>不装 hook：每条消息先跑的 <code>board --json</code> 里 <code>rules_changed</code> 为真就跑 <code>drover rules</code>，新规则在你下一条消息时用上</td></tr>
+        <tr><td>自动更新后读新规则</td><td><code>watch --main</code> 报 <code>drover updated</code> 就跑 <code>drover rules</code>；没挂 watch 时，install 装的 UserPromptSubmit hook 在你下一条消息时把改动一起送进来</td><td>不装 hook：挂在后台的 <code>watch --main --wake</code> 把 <code>drover updated</code> 送进主会话，主会话跑 <code>drover rules</code>；追踪没挂着时（刚接上、退路里的每条消息）看 <code>board --json</code> 里的 <code>rules_changed</code>，为真就跑 <code>drover rules</code></td></tr>
         <tr><td><code>/clear</code> 之后</td><td>之前挂着的 watch 报 <code>session-restarted</code>，新对话自己接上，不用你先开口</td><td><code>/new</code> 之后要等你第一条消息才接上；看板照常刷新，herdr 清掉的 <code>drover</code> 名字由看板补登记，飞书消息照样送得进来</td></tr>
         <tr><td>登记主会话</td><td>SessionStart hook 每次会话开始（新开、<code>/clear</code>、resume）跑 <code>drover main-register --hook</code>，在 herdr 里改名为 <code>drover</code></td><td>不装 hook（codex 的新 hook 要手动信任，信任前所有 codex 会话启动都会卡住）；主会话在第一条消息时按路由规则跑 <code>drover main-register</code></td></tr>
         <tr><td>向用户提问</td><td>主会话用 AskUserQuestion；编排者一律写 rollup</td><td>主会话用 request_user_input_async；编排者一律写 rollup</td></tr>
@@ -2328,7 +2328,7 @@ footer.end { margin-top: 64px; font-size: 13px; color: var(--muted); display: fl
       <thead><tr><th>谁卡住</th><th>平时谁批</th><th>确认框 / 提问</th><th>回答完一轮</th></tr></thead>
       <tbody>
         <tr><td>主会话（<code>drover</code>）</td><td>你</td><td>桌面面板马上弹，一会儿没答再推飞书；这一轮是飞书发起的，直接推带按钮的卡片</td><td>只推两种：你在飞书里提问的那一轮的回答（挂在你那条消息下面），和以 <code>【转达】</code> 开头的转达（等你决定 / 完成 / 受阻）；被接口错误打断也推一句。被追踪叫醒的内部处理、终端里的普通对话不推</td></tr>
-        <tr><td>编排者（<code>orch-*</code>）</td><td>主会话（后台挂着 <code>watch --main</code>；Codex 主会话每条消息先跑 <code>board --json</code>）</td><td>不弹也不推；同一个确认框卡 <b>5 分钟</b>没人批才推（主会话跑在 Codex 里时 2 分钟）</td><td>不推，主会话读 rollup 转达</td></tr>
+        <tr><td>编排者（<code>orch-*</code>）</td><td>主会话（后台挂着 <code>watch --main</code>；Codex 主会话挂的是 <code>watch --main --wake</code>）</td><td>不弹也不推；同一个确认框卡 <b>5 分钟</b>没人批才推（主会话跑在 Codex 里时 2 分钟）</td><td>不推，主会话读 rollup 转达</td></tr>
         <tr><td>worker</td><td>编排者（<code>watch</code> 报 blocked，读屏后批）</td><td>不弹也不推；卡 <b>10 分钟</b>没人批才推</td><td>不推</td></tr>
         <tr><td>你自己开的、没名字的 pane</td><td>你</td><td>照插件原来的规则</td><td>照插件原来的规则</td></tr>
       </tbody>

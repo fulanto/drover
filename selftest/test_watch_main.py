@@ -173,10 +173,12 @@ class WatchMainTests(DroverTestCase):
         self.assertEqual(self.main_watch("--idle-minutes", "0.02", timeout="5"), ["EVENT timeout"])
 
     def test_heartbeat_each_round(self) -> None:
-        """watch --main 每一轮写心跳 ~/.drover/main-watch-live.json（pid、at）：看板靠它发现主会话的追踪断了"""
+        """watch --main 每一轮写心跳 ~/.drover/main-watch-live.json（pid、at、wake：是不是带 --wake 的）：看板靠它发现主会话的
+        追踪断了"""
         rc, evs, secs = self.watch("--main", *FAST, "--timeout", "1")
         beat = json.loads((self.state / "main-watch-live.json").read_text())
-        self.assertEqual(set(beat), {"pid", "at"})
+        self.assertEqual(set(beat), {"pid", "at", "wake"})
+        self.assertIs(beat["wake"], False)
         self.assertEqual(beat["pid"], os.getpid())  # 进程里跑
         self.assertLessEqual(time.time() - 5, beat["at"])
         self.assertGreater(secs, 0)

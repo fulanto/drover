@@ -221,7 +221,7 @@ class CallSiteTests(AutoUpdateCase):
         self.assertEqual(len(self.calls), 3)
         with contextlib.redirect_stdout(io.StringIO()):
             self.d.watch_main(argparse.Namespace(main=True, agents=[], idle_minutes=10, interval=0.1,
-                                                 until_event=False, timeout=0.35))
+                                                 until_event=False, timeout=0.35, wake=False))
         self.assertGreaterEqual(len(self.calls), 4)
         self.calls.clear()
         self.assertFalse((self.state / "main-rules.json").exists())
@@ -685,7 +685,8 @@ class BoardDroverTests(AutoUpdateCase):
         是 null"""
         c1, _, c3 = self.commits
         out = json.loads(self.board("--json"))["drover"]
-        self.assertEqual(set(out), {"version", "commit", "auto_update", "rules_changed"})
+        self.assertEqual(set(out), {"version", "commit", "auto_update", "rules_changed", "wake"})
+        self.assertEqual(out["wake"], "missing")  # 没有 watch --main --wake 在跑（见 test_watch_wake.py）
         self.assertEqual((out["version"], out["commit"]), ("v0.1.0+2", c3[:7]))
         self.assertEqual(set(out["auto_update"]), {"enabled", "result", "last_attempt", "error", "from", "to", "from_tag",
                                                    "to_tag", "count", "titles", "routing_changed", "flow_changed",
