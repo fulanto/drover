@@ -998,7 +998,7 @@ footer.end { margin-top: 64px; font-size: 13px; color: var(--muted); display: fl
       <div class="stage-body solo">
         <dl class="pce">
           <div><dt class="p">卡在哪</dt><dd>只在作者本机能用：脚本、流程、路由规则散在好几个目录里，有的路径写死。</dd></div>
-          <div><dt class="c">怎么改</dt><dd>独立包 <code>drover</code>：一条 <code>./install.sh</code> 入口（先查 git、python3，缺 herdr 时可以替你装），后面是 <code>install.py</code>（Claude Code / Codex，link / copy）、README 和这份文档。CLI 从 <code>~/.drover/config.json</code> 读主工作台和仓库目录，不再写死本机路径。打包时名字也统一了：入口都叫 drover（<code>/drover</code>、<code>$drover</code>、<code>~/.drover/bin/drover</code>），装好的东西都在 <code>~/.drover/</code> 下，herdr 里放编排者的 workspace 叫 <code>orch</code>。</dd></div>
+          <div><dt class="c">怎么改</dt><dd>独立包 <code>drover</code>：一条 <code>./install.sh</code> 入口（先查 git、python3，缺 herdr 时可以替你装），后面是 <code>install.py</code>（Claude Code / Codex，link / copy）、README 和这份文档。（这是 11-06 那时的装法；现在的装法是一条 <code>curl</code> 命令下载发布包，见<a href="#install">领一只牧羊犬回家</a>。）CLI 从 <code>~/.drover/config.json</code> 读主工作台和仓库目录，不再写死本机路径。打包时名字也统一了：入口都叫 drover（<code>/drover</code>、<code>$drover</code>、<code>~/.drover/bin/drover</code>），装好的东西都在 <code>~/.drover/</code> 下，herdr 里放编排者的 workspace 叫 <code>orch</code>。</dd></div>
           <div><dt class="e">效果</dt><dd>别人 clone 下来就能装。瓶颈从“只有一个人会用”变成“谁都能用”。</dd></div>
         </dl>
       </div>
@@ -2367,7 +2367,7 @@ footer.end { margin-top: 64px; font-size: 13px; color: var(--muted); display: fl
     <div>
       <h3>配对：扫一次码</h3>
       <blockquote>现在用飞书扫码配对吗？[Y/n]</blockquote>
-      <p>在终端里跑 <code>./install.sh --oncall</code>，装完问这一句，回车就配：打印配对链接（装了 <code>qrencode</code> 还会画二维码），Mac 桌面也弹二维码；手机飞书扫码确认，配上后自动发一条测试消息。让 agent 帮装的，它最后会给你配对链接带你配。之后补配用 <code>drover oncall pair [--wait]</code>，看状态 <code>oncall status</code>，发测试 <code>oncall test</code>。每扫一次码，在你的飞书里建一个只属于你的机器人。</p>
+      <p>在终端里跑安装命令时带上 <code>--oncall</code>（接在 <code>sh -s --</code> 后面），装完问这一句，回车就配：打印配对链接（装了 <code>qrencode</code> 还会画二维码），Mac 桌面也弹二维码；手机飞书扫码确认，配上后自动发一条测试消息。让 agent 帮装的，它最后会给你配对链接带你配。之后补配用 <code>drover oncall pair [--wait]</code>，看状态 <code>oncall status</code>，发测试 <code>oncall test</code>。每扫一次码，在你的飞书里建一个只属于你的机器人。</p>
     </div>
     <div>
       <h3>主会话怎么被认出来</h3>
@@ -2560,12 +2560,10 @@ footer.end { margin-top: 64px; font-size: 13px; color: var(--muted); display: fl
       <p>把下面这段话发给你正在用的 Claude Code 或 Codex：</p>
       <pre class="code wrap"><code>帮我安装 drover：https://github.com/fulanto/drover 。先 clone 到临时目录里读说明，按仓库 README 开头给 agent 的说明来，问完问题先停下等我回答，安装前把演练结果原样给我看。</code></pre>
       <p class="small">为什么要整段发：实测 Claude Code 只给地址也能按说明装好；Codex 不带后半句，容易不等你确认就装。它会按 <code>docs/agent-install.md</code> 先检查环境，再问你几个问题（drover 默认放在 <code>~/.drover/src</code>；以后在哪个文件夹打开 agent 提需求，会让你选），把演练（dry-run）结果原样给你看，你确认后才装。</p>
-      <p class="small"><strong>也可以自己在终端装：</strong>默认 clone 到 <code>~/.drover/src</code>（可以换），link 模式下装完别挪、别删。</p>
-      <pre class="code"><code>git clone https://github.com/fulanto/drover.git ~/.drover/src
-cd ~/.drover/src
-./install.sh --dry-run   <span class="cm"># 先看计划</span>
-./install.sh             <span class="cm"># 正式安装</span></code></pre>
-      <p class="small">第一次安装会问主工作台：用你放代码仓库的那个上级目录（比如 <code>~/code</code>），没有默认值，不能是家目录。<code>./install.sh</code> 是一层很薄的入口：先检查是不是 macOS / Linux、有没有 git 和 python3（3.9 及以上），缺了就打印官方装法后停下；都在就把参数原样交给 <code>python3 install.py</code>。其他参数（<code>--check</code>、<code>--host</code>、<code>--mode copy</code>、<code>--uninstall</code> 等）见 <code>docs/install.md</code>。</p>
+      <p class="small"><strong>也可以自己在终端装：</strong>一条命令，不用 git clone：</p>
+      <pre class="code"><code>curl -fsSL https://github.com/fulanto/drover/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/fulanto/drover/releases/latest/download/install.sh | sh -s -- --dry-run   <span class="cm"># 先看计划</span></code></pre>
+      <p class="small">第一次安装会问主工作台：用你放代码仓库的那个上级目录（比如 <code>~/code</code>），没有默认值，不能是家目录。这条命令先检查是不是 macOS / Linux、有没有 git 和 python3（3.9 及以上），缺了就打印官方装法后停下；都在就下载最新的发布包、对过校验值，解到 <code>~/.drover/releases/&lt;版本&gt;</code>，再跑包里的 <code>install.py</code>。参数接在 <code>sh -s --</code> 后面（<code>--host</code>、<code>--oncall</code>、<code>--version</code> 等）；装好以后检查、卸载用 <code>python3 ~/.drover/pkg/install.py --check</code>、<code>--uninstall</code>，见 <code>docs/install.md</code>。想改 drover 的代码、跟 main 分支，才用 git clone 来装，见 <code>docs/development.md</code>。</p>
       <p class="small"><strong>缺的依赖一次装齐：</strong>herdr、你选的那个 claude / codex、要飞书时一个都没有的 Node，install 都用官方安装脚本装到你的家目录（不用 sudo），计划里写清每一样要跑的命令、装到哪、改不改 shell 配置；装的目录不在 PATH 里时，同一次同意里往 shell 启动文件加一段带标记的 PATH（新开的终端、herdr 的 pane 里都能按名字找到它们，卸载时删掉）。自己在终端装时，正式安装前一句 <code>[Y/n]</code> 问完；加 <code>--install-deps</code> 就不问直接装；让 agent 装时，你看过演练说“装”，它就加 <code>--install-deps</code>。登录 claude / codex 要你自己来。这一版完整支持 macOS，Linux 能装但没实测，Windows 暂不支持（可以在 WSL2 里试，见 <code>docs/install.md</code> 的“依赖”）。</p>
       <p class="small"><strong>要飞书就加 <code>--oncall</code>：</strong>飞书 oncall 是选装的，默认不装。在终端里跑 <code>./install.sh --oncall</code> 的，汇总之后会问一句“现在用飞书扫码配对吗？[Y/n]”，回车就配，扫完自动发一条测试消息（见<a href="#oncall">离开电脑</a>）；让 agent 帮你装的，跟它说要飞书，它最后会给配对链接带你配。之后补配是 <code>~/.drover/bin/drover oncall pair</code>。</p>
       <p class="small">依赖：herdr、git、python3，claude 和 / 或 codex；选装的飞书 oncall 要 Node 22+（装的时候加 <code>--oncall</code> 才装插件和配对）；可选 code-review-graph、uv、bun、pnpm。</p>

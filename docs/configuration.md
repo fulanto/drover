@@ -26,7 +26,8 @@
 | `quality_tools` | [验收工具](quality-tools.md) crapper、dryer。`false` 时 install 不装、`--check` 不查，验收时两步都不跑（已经装的不卸）；环境变量 `DROVER_QUALITY_TOOLS=0` 也能关。install 没有对应参数，手动编辑 | 没有这个键 = 开 |
 | `auto_update_minutes` | 自动更新多久查一次（分钟），离上次尝试满这么久才查 | 30 |
 | `worker_idle_release_minutes` | worker 连续空闲多少分钟就自动释放：退出它的 agent 进程（连同 MCP 子进程）腾出内存，pane、worktree、分支都留着，之后给它发话会自动续上（[release](reference.md#release)）。`0` 关掉自动释放（手动 `drover release` 照常；后台维护照样每分钟给 herdr 同步续命令，见 [herdr 重启后按原参数拉回](reference.md#herdr-重启后按原参数拉回)）；环境变量 `DROVER_IDLE_RELEASE=0` 也能关。只管 `agent-start` 起的 worker，编排者、复审、主会话不受影响。install 没有对应参数，手动编辑 | 10 |
-| `update_channel` | 更新通道（[自动更新](auto-update.md)）：`release` 只装发布的版本（上游历史上最新的 `vX.Y.Z` tag），`main` 跟上游最新（开发 drover 用）。手动 `update` 和自动更新都按它；写了别的值时 `update` 报错、什么都不改。install 没有对应参数，手动编辑 | `release` |
+| `update_channel` | 更新通道（[自动更新](auto-update.md#更新通道)）：`release` 跟发布包（发布页上最新的版本，下载来装，不用 git），`main` 跟 git clone 的上游最新（开发 drover 用，机器要是 git clone 装的）。手动 `update` 和自动更新都按它；写了别的值时 `update` 报错、什么都不改；发布包装的机器写了 `main` 也报错、什么都不改。install 没有对应参数，手动编辑 | `release` |
+| `release_base` | 发布页的地址前缀，`release` 通道查最新版、下包都从它下面取（要有 `latest/download/<文件>` 和 `download/<版本>/<文件>`）。只在 `drover update` / 自动更新时用，还有重跑 install 时重新取自带的 herdr（自带那份不在或校验值对不上，install 调入口脚本去取，见[自带的 herdr](install.md#自带的-herdr)）；环境变量 `DROVER_RELEASE_BASE` 设了就以环境变量为准。第一次安装时还没有这个文件，要换地址用环境变量（见[入口脚本认的环境变量](#入口脚本认的环境变量)）。install 没有对应参数，手动编辑 | 不写：`https://github.com/fulanto/drover/releases` |
 | `heavy_cpu_capacity` | heavy 调度的 CPU 容量（核）：几条构建 / 测试合计占用不超过它就同时跑。默认从硬件值起步、按真实命令的表现自动校准（[目录布局](reference.md#目录布局) `locks/heavy/`），一般不用写；写了就固定用它、不再校准（比如机器还要留给别的重活，或者 Linux 容器里 CPU 配额比看到的核数少） | 不写：Apple 芯片从性能核数（`hw.perflevel0.logicalcpu`）、其他从逻辑核数起步，之后自动校准，不超过逻辑核数 |
 | `heavy_calib_slow` / `heavy_calib_fast` / `heavy_calib_down` / `heavy_calib_up` | 容量校准的阈值：同时跑的命令比同一条命令单独跑慢到 `slow` 倍算明显变慢、快于 `fast` 倍算几乎不变慢；连续 `down` 个明显变慢降一核，连续 `up` 个几乎不变慢（负载接近容量时）加一核。`fast` 也是单独跑基准的抖动界线：同一条命令几次单独跑最慢 ÷ 最快超过它，不拿它当基准（同时跑的变慢和它自己的抖动分不开） | 1.5 / 1.2 / 2 / 3 |
 | `heavy_small_seconds` | 历史上最长也在这么多秒内跑完的命令算小命令：不排队、不计入占用 | 10 |
@@ -38,11 +39,26 @@
 
 **改了配置要不要重装？**
 
-- 只改 `repo_dirs`：不用重装。drover CLI 每次执行都会重新读配置，下一条命令就生效。可以直接编辑文件，也可以 `python3 install.py --repo-dir <目录> [--repo-dir <目录>]...`：只改这个键，改之前先备份。`auto_update`、`auto_update_minutes`、`update_channel`、`worker_idle_release_minutes`、`heavy_*` 同样下一条命令就生效（已经在跑的 `watch --main`、`board --live`、在排队的 `heavy` 用的是启动时读到的配置，重开后才认）。`claude_model`、`claude_effort`、`codex_effort` 从下一个起的编排者、worker、复审开始用，已经起来的不变（例外：编排者报给 herdr 的续命令按报的时候的 config 补默认值，起来以后改了，herdr 重启后它按新默认回来，见 [herdr 重启后按原参数拉回](reference.md#herdr-重启后按原参数拉回)）；所有任务都跟着换，只想换一个任务的用派发时的 `--model` / `--effort`（任务 `orch.json` 记的优先于 config）。
-- 改 `profile` / `playbook_dirs` / `default_coding_rules`：也不用重装，下一条命令就生效（已经发出去的任务书不变）。`python3 install.py --profile <名字|目录>` 只改 `profile` 这个键（改之前先备份，解析不到目录时直接报错、不写），`--profile none` 去掉它。
-- 改 `workspace`：要重跑 `python3 install.py --workspace <新目录>`。路由区块、`CLAUDE.md` 和 `.claude/settings.local.json` 都写在主工作台里，新目录里要有这些；以后也在新目录里开主会话。
+- 只改 `repo_dirs`：不用重装。drover CLI 每次执行都会重新读配置，下一条命令就生效。可以直接编辑文件，也可以 `python3 ~/.drover/pkg/install.py --repo-dir <目录> [--repo-dir <目录>]...`（copy 方式装的再加 `--mode copy`）：只改这个键，改之前先备份。`auto_update`、`auto_update_minutes`、`update_channel`、`worker_idle_release_minutes`、`heavy_*` 同样下一条命令就生效（已经在跑的 `watch --main`、`board --live`、在排队的 `heavy` 用的是启动时读到的配置，重开后才认）。`claude_model`、`claude_effort`、`codex_effort` 从下一个起的编排者、worker、复审开始用，已经起来的不变（例外：编排者报给 herdr 的续命令按报的时候的 config 补默认值，起来以后改了，herdr 重启后它按新默认回来，见 [herdr 重启后按原参数拉回](reference.md#herdr-重启后按原参数拉回)）；所有任务都跟着换，只想换一个任务的用派发时的 `--model` / `--effort`（任务 `orch.json` 记的优先于 config）。
+- 改 `profile` / `playbook_dirs` / `default_coding_rules`：也不用重装，下一条命令就生效（已经发出去的任务书不变）。`python3 ~/.drover/pkg/install.py --profile <名字|目录>`（copy 方式装的再加 `--mode copy`）只改 `profile` 这个键（改之前先备份，解析不到目录时直接报错、不写），`--profile none` 去掉它。
+- 改 `workspace`：要重跑 `python3 ~/.drover/pkg/install.py --workspace <新目录>`（copy 方式装的再加 `--mode copy`）。路由区块、`CLAUDE.md` 和 `.claude/settings.local.json` 都写在主工作台里，新目录里要有这些；以后也在新目录里开主会话。
   - 只传 `--workspace` 时 `repo_dirs` 保持原样，仓库目录也要变就一起传 `--repo-dir`。
   - 旧主工作台 `AGENTS.md` 里那段 drover 区块不会自动删，不想留就手动删掉两个标记之间的内容。`--uninstall` 会把安装记录里所有主工作台的区块都撤掉。
+
+`python3 ~/.drover/pkg/install.py …` 跑的是装着的那一版的 install：只改配置、重装入口，不下新的发布包、不换版本。
+
+## 入口脚本认的环境变量
+
+安装命令（入口脚本 `install.sh`）下载发布包时认这几个环境变量。`drover update` 和自动更新也是经它查最新版、下包，所以同样管用：
+
+| 环境变量 | 含义 | 没设时 |
+|---|---|---|
+| `DROVER_RELEASE_BASE` | 发布页的地址前缀：它下面要有 `latest/download/<文件>` 和 `download/<版本>/<文件>`，`http(s)://` 和 `file://` 都行（内网镜像、自测用） | `https://github.com/fulanto/drover/releases`；`drover update`、install 重新取自带的 herdr 时，`config.json` 写了 `release_base` 就用它 |
+| `DROVER_FETCH_TRIES` | 每个文件最多下几次（正整数），两次之间停 2 秒；发布页上没有这个文件（404）不重试 | 3；自动更新（无人值守）是 1 |
+| `DROVER_FETCH_MAX_TIME` | 每个文件每次下载最多多少秒 | 安装命令不限总时长；`drover update` 和自动更新是 300。不管设没设，卡住的连接（每秒不到 1 KB、持续 60 秒）都会断开 |
+| `DROVER_STATE_DIR` | 状态目录，入口脚本把发布包放到它下面的 `releases/`、`downloads/`、`tools/herdr/` | `~/.drover`。安装程序 `install.py` 固定用 `~/.drover`，正常安装不要设它 |
+
+`drover update` 给前三个的默认值只在你没设时才用：你自己设了的不覆盖。
 
 ## 团队 profile 和 playbook
 
@@ -67,7 +83,7 @@
 - `brief` 自动追加编码规范，每份一节、标题写明来源：先是包默认的 `flow/coding-rules.md`（`default_coding_rules` 没关时），再是各层的 `coding-rules.md`，后面的优先。包默认那份的通用原则总带，MySQL、Java 两节按任务书涉及的 worktree 判断带不带（`drover playbook --repo` 输出的 `default_coding_rules.sections` 写明会带哪几节）。另外 `~/.claude/CLAUDE.md` 的"## 编码规范"一节只给 codex worker 追加（claude 会自动加载 CLAUDE.md）。都没有就不加这一节。
 - 看现在生效的规则：`~/.drover/bin/drover playbook --repo <仓库> --text`。
 
-**切换 profile**：`python3 install.py --profile <名字|目录>`，或者直接编辑 `config.json`；`--profile none` 只用包默认规则。
+**切换 profile**：`python3 ~/.drover/pkg/install.py --profile <名字|目录>`（copy 方式装的再加 `--mode copy`），或者直接编辑 `config.json`；`--profile none` 只用包默认规则。
 
 **写个人覆盖**：建一个目录（比如 `~/my-playbooks`），按上面的布局只放你要补充或改写的文件，再手动把它加进 `config.json` 的 `playbook_dirs`。同一件事说法不同时按后读的（你的）做。
 

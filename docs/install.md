@@ -9,16 +9,16 @@
 | 系统 | 这一版 | 说明 |
 |---|---|---|
 | macOS | 完整支持 | 依赖照下表一起装齐 |
-| Linux | 能装，未实测 | 代码和 macOS 共用；缺 git、python3 时要 sudo，install.sh 只给命令、你自己装 |
-| Windows | 暂不支持 | 原生 Windows 起不来；WSL2 的 Ubuntu 里按 Linux 的方式试（未实测）：管理员 PowerShell 里 `wsl --install`、重启、建好 Linux 用户，再在 Ubuntu 里 clone 和安装，仓库放在 WSL 自己的文件系统里 |
+| Linux | 能装，未实测 | 代码和 macOS 共用；缺 git、python3 时要 sudo，安装命令只给装法、你自己装 |
+| Windows | 暂不支持 | 原生 Windows 起不来；WSL2 的 Ubuntu 里按 Linux 的方式试（未实测）：管理员 PowerShell 里 `wsl --install`、重启、建好 Linux 用户，再在 Ubuntu 里跑下面的安装命令，仓库放在 WSL 自己的文件系统里 |
 
 **将来的路线**：先在 WSL2 的 Ubuntu 里把 Linux 这条路完整实测一遍；通过了，就把 WSL2 写成 Windows 的支持方式，同时写清用户自己要做的事（管理员装 WSL2、重启、装 Windows Terminal、仓库放在 WSL 的文件系统里）。原生 Windows 等 herdr 插件在 Windows 上转正、评估完移植量（文件锁、终端控制、进程管理都要换做法）再说。
 
 | | 工具 | 用途 | 没装时 |
 |---|---|---|---|
-| 必需 | `herdr` | 编排者和 worker 都起在 Herdr 的 pane 里，worktree 也由它建。要的是**命令行版 Herdr**（官网叫 Herdr TUI，在终端里输入 `herdr` 打开），不是桌面版 Herdr（Herdr app）：两个互不相通，见[机器上有桌面版 Herdr 时](#机器上有桌面版-herdr-时)。**主会话必须在命令行版 Herdr 里打开**（装好后敲 `drover start`，见[开主会话](usage.md#开主会话)），否则 `drover preflight` 直接报错 | install 一起装（官方安装脚本，装到 `~/.local/bin`；先问你，见[最短路径](#最短路径)） |
-| 必需 | `git` | 每个条目一个 git worktree | `./install.sh` 给出装法后停下（macOS 点命令行工具的系统框；Linux 要 sudo，你自己装） |
-| 必需 | `python3`（3.9+） | `bin/drover` 和 `install.py` 都只用标准库，不用装包 | `./install.sh` 给出装法后停下（同上） |
+| 必需 | `herdr` | 编排者和 worker 都起在 Herdr 的 pane 里，worktree 也由它建。要的是**命令行版 Herdr**（官网叫 Herdr TUI，在终端里输入 `herdr` 打开），不是桌面版 Herdr（Herdr app）：两个互不相通，见[机器上有桌面版 Herdr 时](#机器上有桌面版-herdr-时)。**主会话必须在命令行版 Herdr 里打开**（装好后敲 `drover start`，见[开主会话](usage.md#开主会话)），否则 `drover preflight` 直接报错 | 不用另装：发布包自带一份钉住版本的 herdr，你自己装了就用你那份（见[自带的 herdr](#自带的-herdr)）。从 git clone 装（[开发 drover](development.md#从-git-clone-安装开发-drover-的人)）时没有才用官方安装脚本装到 `~/.local/bin`，先问你 |
+| 必需 | `git` | 每个条目一个 git worktree（装 drover 本身不用 git clone） | 安装命令给出装法后停下（macOS 点命令行工具的系统框；Linux 要 sudo，你自己装） |
+| 必需 | `python3`（3.9+） | `bin/drover` 和 `install.py` 都只用标准库，不用装包 | 安装命令给出装法后停下（同上） |
 | 必需（你选的那个） | `claude` / `codex` | 主会话、编排者、worker 的宿主，两个都装可以混用 | install 只装 `--host` 选的、又没装的那个（官方安装脚本，先问你，见[最短路径](#最短路径)）；装不上只提示。登录要你自己来 |
 | 飞书 oncall 要（选装，`--oncall`） | `node`（22+） | 内置的飞书 oncall（herdr-oncall 插件）跑在 Node 上：18～21 能推送，但收不到你在飞书里的回复；没有或低于 18 插件跑不起来 | 一个 node 都没有时 install 用 nvm 装一份 Node 22 到 `~/.nvm`（先问你，不改 shell 配置）；已有但版本低只提示升级（插件先用 PATH 上的 node，另装一份也用不上）。插件这一项按 Node 判断，不满足时报失败、其余照装 |
 | 可选 | Xcode 命令行工具（macOS） | 飞书 oncall 的桌面面板（弹框提醒、扫码配对的二维码）装插件时现场编译，要用到它 | 没有时只是没有桌面面板，飞书照常 |
@@ -27,7 +27,7 @@
 | 可选 | `uv` | Python 仓库在 worktree 里装依赖（有 `uv.lock` 用 `uv sync --frozen`，否则复刻源仓库的 `.venv`） | 不管 |
 | 可选 | `bun` / `pnpm` | JS 仓库按 lockfile 在 worktree 里装依赖（`yarn`、`npm` 的 lockfile 也认） | 不管 |
 
-各自的官方安装方式（install 里用的就是这些命令；装到哪、改不改 shell 配置都按脚本原文核实过）：
+各自的官方安装方式（install 替你装时用的就是这些命令；装到哪、改不改 shell 配置都按脚本原文核实过。herdr 那一行只在你想自己装一份、或者从 git clone 装时用得上）：
 
 | 工具 | 官方命令 | 出处 |
 |---|---|---|
@@ -38,47 +38,62 @@
 | python3 | macOS：命令行工具自带，或 python.org 的安装包、`brew install python`；Linux：多数发行版自带 | [docs.python.org/3/using](https://docs.python.org/3/using/mac.html) |
 | Node（22+） | `brew install node`，或官网安装包；用 nvm / fnm / mise 管理的也认。install 替你装时用 nvm：`curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.8/install.sh \| PROFILE=/dev/null bash`，再 `nvm install 22` | [nodejs.org](https://nodejs.org/)、[github.com/nvm-sh/nvm](https://github.com/nvm-sh/nvm) |
 
-装完以后可以用 `./install.sh --check`（或 `python3 install.py --check`）一次看清缺什么（见[检查、更新、卸载](#检查更新卸载)）。
+装完以后可以用 `python3 ~/.drover/pkg/install.py --check` 一次看清缺什么（见[检查、更新、卸载](#检查更新卸载)）。
 
 ## 最短路径
 
-默认 clone 到 `~/.drover/src`（drover 自己的目录 `~/.drover`，配置和任务记录也放在这里；隐藏目录，不占你的代码目录；想放别处也行，换掉下面的路径即可）。默认的 link 模式会把 `~/.drover/pkg` 软链到这份 clone，装完别随手挪、别删。然后一条命令：
+一条命令，不用 git clone，也不用先装 herdr：
 
 ```bash
-git clone https://github.com/fulanto/drover.git ~/.drover/src
-cd ~/.drover/src
-./install.sh --dry-run   # 先看计划：每一项的路径、现状、要做什么、会不会备份
-./install.sh             # 正式安装
-./install.sh --check     # 检查安装状态和依赖
+curl -fsSL https://github.com/fulanto/drover/releases/latest/download/install.sh | sh
 ```
+
+它下载最新的发布包来装，东西都放在 drover 自己的目录 `~/.drover` 里（配置和任务记录也在这里；隐藏目录，不占你的代码目录）。想先看计划、或者要带参数，把参数写在 `sh -s --` 后面：
+
+```bash
+curl -fsSL https://github.com/fulanto/drover/releases/latest/download/install.sh | sh -s -- --dry-run   # 先看计划：每一项的路径、现状、要做什么、会不会备份
+curl -fsSL https://github.com/fulanto/drover/releases/latest/download/install.sh | sh -s -- --workspace ~/code --host claude   # 带参数的正式安装
+python3 ~/.drover/pkg/install.py --check   # 装好以后：检查安装状态和依赖
+```
+
+**这条命令做了什么**（下载下来的是入口脚本 `install.sh`，下面叫它安装命令）：
+
+1. 检查系统：macOS 往下走；Linux 提示一句"能装，但没有实测"再往下走；其他（比如 Windows）停下，说明暂不支持、可以在 WSL2 的 Ubuntu 里试（见[依赖](#依赖)）。
+2. 检查 `git`、`python3`（3.9 及以上）能不能用。缺了就打印上表里的装法，**停下、不替你装**（要管理员权限或弹系统对话框），这时一个字节都还没下：macOS 上点一下命令行工具的安装框（`xcode-select --install`）两样就都有了；Linux 上照它给的 sudo 命令自己装。装好后把安装命令再跑一遍。macOS 上没装命令行工具时，`/usr/bin/git`、`/usr/bin/python3` 只是占位程序，它会真的跑一下来判断，不会被骗过去。
+3. 查发布页（`https://github.com/fulanto/drover/releases`）上最新的版本；想装指定的版本，加 `--version vX.Y.Z`。
+4. 下发布包、对校验值、解到 `~/.drover/releases/<版本>`。第一次装下的是这个系统的全包（带 herdr，现在约 9～11 MiB），里面的 herdr 放到 `~/.drover/tools/herdr/<herdr 版本>/herdr`（见[自带的 herdr](#自带的-herdr)）。先取校验清单 `SHA256SUMS`，包对上了才解；中途失败，机器上什么都没换。下到一半的包留在 `~/.drover/downloads/<版本>/`，重跑接着下，做成了整个 `downloads/` 删掉。
+5. 执行新包的 `python3 install.py --mode release <你给的参数>`，后面的事（问主工作台、装缺的依赖、装两套入口）都由它做。
+
+几点要知道的：
+
+- **`--dry-run` 也会先下载**：第 1～4 步照做（发布包解到 `~/.drover/releases/<版本>`、herdr 放到 `~/.drover/tools/herdr/`），只有第 5 步的 install 是演练、什么都不写。
+- **在终端里跑，它照样能问你话**：经管道跑时脚本占着标准输入，它会把 install 的输入接回终端，主工作台、要不要装依赖这些照问。不在终端里跑（agent 的 shell、CI）时不问，按非交互处理。
+- **重跑不重下**：`~/.drover/releases/<版本>` 已经是完整的这一版、钉的 herdr 也在，就直接用。
+- **退出码**：下完包之后，退出码是 install.py 的。之前的：1 缺命令（git、python3、curl、tar、校验工具）、目录写不了、发布页上没有给这个系统打的包；2 参数错；3 发布页上还没有发布的版本；4 连不上或下载失败（包括要的版本发布页上没有）；5 校验值不对；6 解包失败，或者包里的版本和要的对不上。失败时最后一行是一句原因，怎么办见[排障：安装命令下载失败](troubleshooting.md#安装命令下载失败或者校验不对)。
+- 下面写成 `python3 install.py …` 的命令：第一次装，把参数接在安装命令的 `sh -s --` 后面；装好以后用 `python3 ~/.drover/pkg/install.py …`（跑的是装着的那一版，不下新的发布包、不换版本）。从 git clone 用 copy 方式装的（开发 drover 的人），这样重跑安装时要再加 `--mode copy`：不带 `--mode` 时 install 按 link 装（不看安装记录），包目录那一项会失败；`--check`、`--uninstall` 不用加。install 自己提示你重跑时也写着"（copy 方式装的再加 --mode copy）"。
+- 想改 drover 的代码、跟 main 分支，才需要 git clone 来装，见[开发 drover](development.md#从-git-clone-安装开发-drover-的人)。
 
 **主工作台怎么定**（`--workspace`，含义见[主工作台和仓库目录](#主工作台和仓库目录--workspace----repo-dir)）：
 
 - 推荐用你放代码仓库的那个上级目录：仓库都在 `~/code/xxx`，主工作台就是 `~/code`。在这里开主会话，输入框的 `@` 能直接补全仓库名；路由规则也只覆盖这个目录。
 - **不能是家目录**（或它的上级）：路由规则会进到家目录下所有的 claude / codex 会话，权限设置还会落进 `~/.claude/`。install 会直接拒绝（退出码 2）。
 - 第一次安装（还没有 `~/.drover/config.json`）又没传 `--workspace` 时，终端里会先问一句，**没有默认值**，要自己输入。dry-run 不写配置，所以 dry-run 和正式安装各问一次。
-- 不想被问，就每条都带上同一个 `--workspace`，比如 `./install.sh --dry-run --workspace ~/code`。
-- 不在交互终端里跑（agent 的 shell、管道、CI、`--json`）时不会问：直接退出码 2，提示你用 `--workspace` 指定。
+- 不想被问，就每次都带上同一个 `--workspace`，比如安装命令后面接 `| sh -s -- --dry-run --workspace ~/code`。
+- 不在交互终端里跑（agent 的 shell、输出接了管道、CI、`--json`）时不会问：直接退出码 2，提示你用 `--workspace` 指定。
 - 已经有 `config.json` 时沿用里面的 workspace，不问。
 
-`./install.sh` 是一层很薄的入口：
-
-1. 检查系统：macOS 往下走；Linux 提示一句"能装，但没有实测"再往下走；其他（比如 Windows）停下，说明暂不支持、可以在 WSL2 的 Ubuntu 里试（见[依赖](#依赖)）。
-2. 检查 `git`、`python3`（3.9 及以上）能不能用。缺了就打印上表里的装法，**停下、不替你装**（要管理员权限或弹系统对话框）：macOS 上点一下命令行工具的安装框（`xcode-select --install`）两样就都有了；Linux 上照它给的 sudo 命令自己装。装好后重跑。macOS 上没装命令行工具时，`/usr/bin/git`、`/usr/bin/python3` 只是占位程序，install.sh 会真的跑一下来判断，不会被骗过去。
-3. 都在就执行 `python3 install.py <你给的参数>`，参数原样透传。所以下面所有 `python3 install.py …` 的写法都可以换成 `./install.sh …`。
-
-**缺依赖时一次装齐**：往 `~/.drover` 以外装的几样——herdr、你选的宿主（`--host`）缺的那个命令行（claude / codex）、接飞书（`--oncall`）时一个都没有的 Node——放在计划的最前面：命令所在的目录（装依赖的 `~/.local/bin`、drover 自己的 `~/.drover/bin`）不在 PATH 里时，先把它加进 shell 配置，再按 herdr → claude / codex → Node 的顺序装。都用官方安装脚本、都装在你的家目录、都不用 sudo；dry-run 里每一样写清要跑的命令、装到哪、改不改 shell 配置。接着装 drover 自己的各项，最后一项是安装记录。验收工具（它们要的 uv、Python → crapper、dryer）放在整个计划的最后：最慢、装不上也只是警告，放最后，被打断时 drover 自己的各项已经装好。
+**缺依赖时一次装齐**：往 `~/.drover` 以外装的几样——你选的宿主（`--host`）缺的那个命令行（claude / codex）、接飞书（`--oncall`）时一个都没有的 Node；从 git clone 装时还有 herdr（发布包自带 herdr，不走这里，见[自带的 herdr](#自带的-herdr)）——放在计划的最前面：命令所在的目录（装依赖的 `~/.local/bin`、drover 自己的 `~/.drover/bin`）不在 PATH 里时，先把它加进 shell 配置，再按 herdr → claude / codex → Node 的顺序装。都用官方安装脚本、都装在你的家目录、都不用 sudo；dry-run 里每一样写清要跑的命令、装到哪、改不改 shell 配置。接着装 drover 自己的各项，最后一项是安装记录。验收工具（它们要的 uv、Python → crapper、dryer）放在整个计划的最后：最慢、装不上也只是警告，放最后，被打断时 drover 自己的各项已经装好。
 
 | 怎么跑的 | 会怎样 |
 |---|---|
-| 在终端里直接跑 `./install.sh` | 正式安装前列出这次要装的几样，一句 `现在装吗？[Y/n]` 问完：回车或 `y` 全装，`n` 一样都不装、只给命令。没有要装的、只剩 PATH 那一段要加时（herdr、claude 都装好了的机器多半是这样），问的是 `现在加吗？[Y/n]`：写明往哪个文件末尾加哪几行、加了以后新开的终端里能直接敲 `drover start`、不加也能用完整路径 |
+| 在终端里直接跑安装命令 | 正式安装前列出这次要装的几样，一句 `现在装吗？[Y/n]` 问完：回车或 `y` 全装，`n` 一样都不装、只给命令。没有要装的、只剩 PATH 那一段要加时（herdr、claude 都装好了的机器多半是这样），问的是 `现在加吗？[Y/n]`：写明往哪个文件末尾加哪几行、加了以后新开的终端里能直接敲 `drover start`、不加也能用完整路径 |
 | 加 `--install-deps` | 不问，直接装（agent 帮你装时，你看过 dry-run 说"装"，它就加这个） |
-| 非交互（agent 的 shell、管道、CI、`--json`），没加 `--install-deps` | 不装，计划里给出命令；缺 herdr 时退出码 1 |
+| 非交互（agent 的 shell、输出接了管道、CI、`--json`），没加 `--install-deps` | 不装，计划里给出命令；从 git clone 装又缺 herdr 时退出码 1 |
 | `--dry-run` | 只列出会执行的命令，不装 |
 
 | 依赖 | 装到哪 | 改不改 shell 配置 | 没装上（或你没让装）时 |
 |---|---|---|---|
-| herdr | `~/.local/bin/herdr`（设了 `HERDR_INSTALL_DIR` 就装到那里） | 安装脚本本身不改；目录不在 PATH 里时，install 会在你同意后往 shell 启动文件加一段带标记的 PATH（见表下，`--uninstall` 会删掉） | 必需项：这一项失败（退出码 1），用到 herdr 的几项（herdr 技能、状态 hook）跟着失败，其余照装。安装命令失败时，这一项的"提示"里直接写怎么办：常见原因是网络慢（官方脚本限 120 秒下完约 30 MB 的安装包，超时就失败），用同样的参数重跑一次 install（只补没装上的），或者先 `brew install herdr` 再重跑 |
+| herdr（只在从 git clone 装时；发布包自带） | `~/.local/bin/herdr`（设了 `HERDR_INSTALL_DIR` 就装到那里） | 安装脚本本身不改；目录不在 PATH 里时，install 会在你同意后往 shell 启动文件加一段带标记的 PATH（见表下，`--uninstall` 会删掉） | 必需项：这一项失败（退出码 1），用到 herdr 的几项（herdr 技能、状态 hook）跟着失败，其余照装。安装命令失败时，这一项的"提示"里直接写怎么办：常见原因是网络慢（官方脚本限 120 秒下完约 30 MB 的安装包，超时就失败），用同样的参数重跑一次 install（只补没装上的），或者先 `brew install herdr` 再重跑 |
 | Claude Code | `~/.local/bin/claude`（程序在 `~/.local/share/claude`） | 同上 | 只提示，drover 的入口照样装，退出码不变；装好它之后不用重跑 install |
 | Codex CLI | `~/.local/bin/codex`（程序在 `~/.codex/packages/standalone`） | 同上。它的安装脚本看自己进程的 PATH 里有没有 `~/.local/bin`，没有就往 profile 末尾加它自己那段（关不掉）；install 先加了 PATH、跑它时目录已在 PATH 里，它就不加了 | 同上，只提示 |
 | Node 22（nvm） | `~/.nvm` | 不改（`PROFILE=/dev/null`）；飞书插件自己会去 `~/.nvm` 找 Node，终端里要用 node 时自己 `. ~/.nvm/nvm.sh` | Node 这一项和插件那一项失败（和以前没有 Node 时一样），其余照装 |
@@ -89,28 +104,42 @@ cd ~/.drover/src
 - 写哪个文件，要让"新开的终端"和"herdr 的 pane"两边都读得到：herdr 的 pane 用 `$SHELL`，macOS 上起 login shell、Linux 上起非 login 的交互 shell（herdr 的 `terminal.shell_mode` 默认 `auto`）；macOS 的终端 App 也起 login shell。所以 zsh 写 `~/.zshrc`（设了 `ZDOTDIR` 就是 `$ZDOTDIR/.zshrc`；zsh 的交互 shell 不管 login 与否都读它）；bash 在 macOS 上写 `~/.bash_profile`（已有 `~/.bash_login` 或 `~/.profile` 时写那个，login shell 只读其中第一个），在 Linux 上写 `~/.bashrc`；别的 shell（fish 等）只提示，你自己加。
 - 同一次运行里，后面的安装命令 PATH 里也带上这个目录。
 - 加好了，汇总的"下一步"第 1 条按这个终端的情况写：herdr、claude 刚装进 `~/.local/bin` 的，是"开一个新终端（让 PATH 生效），运行 `drover start`"；它们本来就在 PATH 上、只加了 `~/.drover/bin` 的，是"在终端里运行 `~/.drover/bin/drover start`"（这个终端的 PATH 还没生效，先用完整路径），并说明新开的终端里直接敲 `drover start`。
-- 没让加的（答了 n、非交互没带 `--install-deps`、`drover update`）只提示：`~/.local/bin` 这类装依赖的目录缺了算一条提示（drover 按名字调用 herdr、claude，找不到就用不了），照提示把 `export PATH="$HOME/.local/bin:$PATH"` 加进 shell 配置，再开新终端。只缺 `~/.drover/bin` 不算提示（完整路径 `~/.drover/bin/drover start` 照样能用）：`drover update` 重跑 install 的退出码不变、也不会每次多出一句，`--check` 不查它；"下一步"里给完整路径和 `export PATH="$HOME/.drover/bin:$PATH"` 的写法，重跑 `./install.sh --install-deps`（或在终端里重跑、答 y）会替你加。
+- 用发布包自带的 herdr 时（你自己没装 herdr），加进这一段的还有 `~/.drover/tools/herdr/bin`，它加在 PATH 的**末尾**：你以后自己装了 herdr，敲到的就是你自己那份（见[自带的 herdr](#自带的-herdr)）。
+- 没让加的（答了 n、非交互没带 `--install-deps`、`drover update`）只提示：`~/.local/bin` 这类装依赖的目录缺了算一条提示（drover 按名字调用 herdr、claude，找不到就用不了），照提示把 `export PATH="$HOME/.local/bin:$PATH"` 加进 shell 配置，再开新终端。只缺 `~/.drover/bin` 不算提示（完整路径 `~/.drover/bin/drover start` 照样能用）：`drover update` 重跑 install 的退出码不变、也不会每次多出一句，`--check` 不查它；"下一步"里给完整路径和 `export PATH="$HOME/.drover/bin:$PATH"` 的写法，重跑安装时带 `--install-deps`（或在终端里重跑、答 y）会替你加。
 - `--uninstall` 只删这一段（先备份，文件其余内容不动）。
 
 其余：
 
 - 装完在同一次运行里接着生成 herdr 技能、装 agent 状态 hook、装飞书插件，不用重跑。PATH 没刷新也找得到刚装的 herdr。
-- 已经装了的跳过（PATH 上有，或者在官方安装目录里，只是不在 PATH 上）；不想用脚本装，也可以先自己 `brew install herdr` 之类，再跑 `./install.sh`。
+- 已经装了的跳过（PATH 上有，或者在官方安装目录里，只是不在 PATH 上）；不想用脚本装，也可以先自己 `brew install herdr` 之类，再重跑安装。
+- 登录要你自己来：claude 第一次运行时按浏览器提示登录；codex 先 `codex login`。
+- 本机有 Node 但低于 18：不替你换，只提示升级（`brew install node` 或 nodejs.org）。
+- `drover update` 重跑 install 时不装这些（非交互、不带 `--install-deps`），缺了只在结果里提示。
+- `--uninstall` 不删这几样（你也可能单独用它们；删 herdr 还会断掉正在跑的会话），只列出来、给出手动删法（见[检查、更新、卸载](#检查更新卸载)）。
+- 测试或内网镜像可以用环境变量换掉安装命令：`DROVER_HERDR_INSTALLER`、`DROVER_CLAUDE_INSTALLER`、`DROVER_CODEX_INSTALLER`、`DROVER_NODE_INSTALLER`（照样要你同意或带 `--install-deps`）。
+
+### 自带的 herdr
+
+发布包带着一份钉住版本的 herdr（命令行版，herdr 官方发布的原文件），你不用自己认识、挑选、单独安装它：
+
+- **放在哪**：程序文件是 `~/.drover/tools/herdr/<版本>/herdr`，安装命令下全包时放好。正在用的那一份是软链 `~/.drover/tools/herdr/bin/herdr`，指到某个版本目录里的文件。
+- **用哪一份**（drover 自己和 install 同一个顺序）：PATH 上的 herdr（你自己装的）→ herdr 官方安装目录（`HERDR_INSTALL_DIR`、`~/.local/bin`）→ 自带的那份。你自己装了 herdr 就一直用你那份，自带那份放在盘上不用（新装时照样会下来）：install 不核对它、不建软链，它的目录也不进 PATH。
+- **软链什么时候建、什么时候换**：没有你自己的 herdr 时，install 核对自带那份的校验值（发布包的 `RELEASE.json` 里这个系统的那一个），对得上、软链不在或断了就建；软链已经指向别的版本、那个文件还在就不动。`drover start` 在 herdr 的后台没在跑、要起后台之前，把软链换到当前钉的版本，并把别的旧版本目录删掉；后台正跑着时不换，所以按名字敲到的 `herdr` 和跑着的后台总是同一版。drover 不替你重启 herdr 的后台：更新换了钉的 herdr 版本之后，新版本要等后台停过、下一次 `drover start` 起后台时才用上。
+- **PATH**：用自带那份时，install 往 shell 启动文件加的是 `~/.drover/tools/herdr/bin`，加在 PATH 末尾（以后你自己装了 herdr，按名字敲到的是你那份）；没加时"下一步"里的 herdr 写完整路径。`drover start` 起后台时也在 PATH 末尾带上它，所以 herdr 的窗口里能按名字敲 `herdr`。
+- **herdr 自己的版本检查关着**：用自带那份、herdr 的配置文件又是 drover 新建的时候，里面写上 `[update]` 下的 `version_check = false`。已有的配置文件不动；你自己装的 herdr 不替你关。自带那份的版本由 drover 钉着、跟着发布包换，不要手工跑 `herdr update` 升它：升了校验值就对不上，会被当成坏的。
+- **坏了怎么恢复**：自带那份不在了、或者校验值对不上时，重跑安装（自动更新装新版本时也一样）：install 把对不上的挪到旁边（`herdr.bak-drover-<时间>`，不删）、让入口脚本重新取一份、再核对；取不回来，这一项报失败（退出码 1）。`--check` 只看不取，报缺。drover 找不到 herdr 时也会提示你重跑安装命令把自带的取回来。见[排障：自带的 herdr 坏了](troubleshooting.md#自带的-herdr-坏了或者不见了)。
+- **许可证**：herdr 的许可证和第三方声明随包带着，在包里的 `third_party/herdr/<版本>/`（`LICENSE`、`THIRD-PARTY-NOTICES.txt`），装好后就是 `~/.drover/pkg/third_party/herdr/<版本>/`。
+- **从 git clone 装的**（开发 drover）：没有 herdr 时照旧走 herdr 官方安装脚本；`~/.drover/tools/herdr/bin/herdr` 在的话也认。
 
 ### 机器上有桌面版 Herdr 时
 
 桌面版 Herdr（Herdr app，底下是 `herdr-core`）和 drover 用的命令行版 Herdr（官网叫 Herdr TUI，命令是 `herdr`）是两个互不相通的程序：装了桌面版，机器上也没有 `herdr` 命令，drover 在桌面版里用不了。install 不适配桌面版，也不动它，只是认出来时把话说清楚，不停下来问：
 
 - 怎么认：看桌面版的安装位置在不在。`~/.local/share/herdr-app`（Linux，设了 `XDG_DATA_HOME` 就是它下面的 `herdr-app`）、`~/Applications/Herdr.app`、`/Applications/Herdr.app`（macOS）、`~/.local/bin/herdr-app`；只装了内核的看 `~/.local/bin/herdr-core`。
-- 认出来之后：计划里"herdr 命令"那一项的"现状"、装完的"下一步"、`--check` 依赖栏 herdr 那一行下面的"提示"都会写明：drover 用的是命令行版，要另装一份（和桌面版互不影响）；开主会话是在终端里运行 `~/.drover/bin/drover start`，不是打开桌面应用。
-- 命令行版照旧装：问不问、怎么装、装到哪都和没有桌面版时一样。
+- 认出来之后：计划里"herdr 命令"那一项的"现状"、装完的"下一步"、`--check` 依赖栏 herdr 那一行下面的"提示"都会写明：这台机器上有桌面版，它和 drover 用的命令行版是两个互不相通的程序；开主会话是在终端里运行 `~/.drover/bin/drover start`，不是打开桌面应用。命令行版还没有时（只在从 git clone 装时会遇到，发布包自带）多一句：要另装一份，和桌面版互不影响。
+- 命令行版照旧：发布包用自带的那份；从 git clone 装的，问不问、怎么装、装到哪都和没有桌面版时一样。
 
 已经把主会话开在桌面版里了，见[排障：装的是桌面版 Herdr](troubleshooting.md#装的是桌面版-herdr)。
-- 登录要你自己来：claude 第一次运行时按浏览器提示登录；codex 先 `codex login`。
-- 本机有 Node 但低于 18：不替你换，只提示升级（`brew install node` 或 nodejs.org）。
-- `drover update` 重跑 install 时不装这些（非交互、不带 `--install-deps`），缺了只在结果里提示。
-- `--uninstall` 不删这几样（你也可能单独用它们；删 herdr 还会断掉正在跑的会话），只列出来、给出手动删法（见[检查、更新、卸载](#检查更新卸载)）。
-- 测试或内网镜像可以用环境变量换掉安装命令：`DROVER_HERDR_INSTALLER`、`DROVER_CLAUDE_INSTALLER`、`DROVER_CODEX_INSTALLER`、`DROVER_NODE_INSTALLER`（照样要你同意或带 `--install-deps`）。
 
 **两个宿主都没检测到、又没传 `--host` 时**：退出码 2，提示你用 `--host claude|codex|both` 说要哪个（install 会把它一起装上），也列出两个的官方安装命令。
 
@@ -118,17 +147,19 @@ cd ~/.drover/src
 
 **装完之后**，汇总的"下一步"按编号写好了怎么开始用（和[开主会话](usage.md#开主会话)一样）：在终端里运行 `~/.drover/bin/drover start`——是在终端里敲这条命令，不是打开桌面版 Herdr 那个应用（install 把 `~/.drover/bin` 加进 shell 配置之后，新开的终端里直接敲 `drover start`；herdr、claude 刚装进 `~/.local/bin` 的，要先开一个新终端让 PATH 生效；没让加 PATH 的，给出手动加的写法）。它把 Herdr 开起来、在主工作台起好主会话（两个宿主都装了时先问你起 Claude Code 还是 Codex、照提示选了才起，不想被问就带 `--kind claude` 或 `--kind codex`）、批掉"是否信任这个文件夹"的框，再把终端接进去；主会话已经开着就直接接进去。要你自己做的：第一次登录（`claude` 按浏览器提示；Codex 先 `codex login`）、MCP 之类它不认的弹窗接进去之后自己点掉、离开时 `ctrl+b` 再 `q`、下次回来还是 `drover start`。drover 只能在命令行版 Herdr 的 pane 里用。
 
-**配飞书**（选装）：飞书 oncall 默认不装。要的话安装时加 `--oncall`（要 Node 18+，见[飞书 oncall](oncall.md)；记进 `config.json`，以后重跑、`drover update` 都照旧）；以前已经装上的（安装记录里有、或者 herdr 里装着插件）不用加，重跑 install、`drover update` 照旧保留、照旧更新。没装又没选过的，汇总的"下一步"里会提一句可以加 `--oncall`。带 `--oncall` 在终端里直接跑 `./install.sh` 的，汇总之后会问一句"现在用飞书扫码配对吗？[Y/n]"，回车就是配：终端里打印配对链接（装了 `qrencode` 还会画二维码），Mac 桌面也会弹二维码，用手机飞书扫码、点确认，配上后自动发一条测试消息（见[飞书 oncall](oncall.md)）。已经配对过的只提一句"飞书已配对"。不在交互终端里跑（agent 帮装、管道、`--json`）时不问，"下一步"里提示 `~/.drover/bin/drover oncall pair`。
+**配飞书**（选装）：飞书 oncall 默认不装。要的话安装时加 `--oncall`（要 Node 18+，见[飞书 oncall](oncall.md)；记进 `config.json`，以后重跑、`drover update` 都照旧）；以前已经装上的（安装记录里有、或者 herdr 里装着插件）不用加，重跑 install、`drover update` 照旧保留、照旧更新。没装又没选过的，汇总的"下一步"里会提一句可以加 `--oncall`。带 `--oncall` 在终端里直接跑安装的，汇总之后会问一句"现在用飞书扫码配对吗？[Y/n]"，回车就是配：终端里打印配对链接（装了 `qrencode` 还会画二维码），Mac 桌面也会弹二维码，用手机飞书扫码、点确认，配上后自动发一条测试消息（见[飞书 oncall](oncall.md)）。已经配对过的只提一句"飞书已配对"。不在交互终端里跑（agent 帮装、管道、`--json`）时不问，"下一步"里提示 `~/.drover/bin/drover oncall pair`。
 
 完整参数：
 
 ```
-python3 install.py [--host claude|codex|both] [--mode link|copy] [--workspace DIR] [--repo-dir DIR]... [--profile NAME|DIR] [--oncall|--no-oncall] [--install-deps] [--dry-run] [--check] [--uninstall] [--json]
+python3 install.py [--host claude|codex|both] [--mode link|copy|release] [--workspace DIR] [--repo-dir DIR]... [--profile NAME|DIR] [--oncall|--no-oncall] [--install-deps] [--dry-run] [--check] [--uninstall] [--json]
 ```
 
+- 安装命令（入口脚本）自己另认三个参数，其余的原样交给 install.py：`--version vX.Y.Z` 装指定的版本；`--print-latest`、`--fetch` 是给自动更新调的（只查最新版本 / 只下载解包，不跑 install.py）。
+- `--mode` 用安装命令装的不用传，固定是 `release`（见[选安装方式](#选安装方式--mode-linkcopyrelease)）。
 - `--check` 和 `--uninstall` 二选一；`--dry-run` 可以和安装、`--uninstall` 一起用。
 - `--oncall`：接飞书 oncall（选装，见[飞书 oncall](oncall.md)），记在 `config.json` 里，以后重跑也照旧；`--no-oncall` 不接，同样记住（已经装上的插件不卸）。
-- `--install-deps`：缺的 herdr、选定宿主的 claude / codex 命令、接飞书时的 Node 不问、直接装，只对安装有效（不带时终端里一句 [Y/n] 问完，非交互只给命令）。
+- `--install-deps`：选定宿主的 claude / codex 命令、接飞书时的 Node、从 git clone 装时缺的 herdr 不问、直接装，只对安装有效（不带时终端里一句 [Y/n] 问完，非交互只给命令）。发布包里的 herdr 用自带的那份，不跑官方安装脚本，和这个参数无关（见[自带的 herdr](#自带的-herdr)）。
 - `--json` 输出一个 JSON 对象、不打印文字，给脚本和测试用。
 - `python3 install.py --help` 有每个参数和安装布局的完整说明。
 
@@ -148,22 +179,23 @@ python3 install.py --host codex    # 只装 Codex 那一套
 python3 install.py --host both     # 两边都装：主会话、编排者、worker 可以混用
 ```
 
-## 选安装方式：`--mode link|copy`
+## 选安装方式：`--mode link|copy|release`
 
-| | `link`（默认） | `copy` |
-|---|---|---|
-| 怎么装 | `~/.drover/pkg` 软链到你的 clone | 把包复制到 `~/.drover/pkg` |
-| 更新 | `~/.drover/bin/drover update` | `~/.drover/bin/drover update` |
-| clone 能不能删、能不能挪 | 不能，软链会断 | 可以 |
-| 适合谁 | 大多数人；想改流程、给 drover 提改动的人 | 不想保留 clone 的人 |
+用安装命令装的是发布包，方式固定是 `release`，不用选、不用传。`link`、`copy` 是从 git clone 装时的两种（[开发 drover](development.md#从-git-clone-安装开发-drover-的人)的人用）：
 
-```bash
-python3 install.py --mode copy
-```
+| | `release`（发布包，固定） | `link`（git clone 的默认） | `copy`（git clone） |
+|---|---|---|---|
+| 怎么装 | `~/.drover/pkg` 软链到 `~/.drover/releases/<版本>` | `~/.drover/pkg` 软链到你的 clone | 把包复制到 `~/.drover/pkg` |
+| 怎么来的 | 安装命令下载、解开 | 在 clone 里跑 `./install.sh` | 在 clone 里跑 `./install.sh --mode copy` |
+| 更新（[自动更新](auto-update.md)） | 下新的发布包，软链换到新版本目录 | `main` 通道：快进 clone；默认的 `release` 通道：换成发布包 | 同 link |
+| 适合谁 | 用 drover 的人 | 想改流程、给 drover 提改动的人（clone 不能删、不能挪，软链会断） | 从 clone 装、又不想保留 clone 的人 |
 
-- 副本排除 `.git`、`__pycache__` 等，根目录放一个 `.drover-copy` 标记文件，卸载时靠它认出这是 install 复制的；里面还记着复制自哪个 clone（`source`）、clone 当时的提交（`commit`），副本没有 `.git`，drover 的版本号（看板第一行、看板换新代码）读的是这个 `commit`。
-- link 和 copy 可以随时互相切换：重跑时带上新的 `--mode`，切换不留备份。
-- **copy 模式重跑 install 时每次都要带 `--mode copy`**。不带就按默认的 link 装，软链到你这次运行的那份 clone。用 `drover update` 更新不用管，它按原来的模式重跑。
+- 认的是这份包自己的形态：包根有 `RELEASE.json` 的就是发布包，固定用 `release`，不传和传 `--mode release` 是一回事。发布包里传 `link` / `copy`、git clone 里传 `release` 都是参数错误（退出码 2）。
+- `release`：换版本就是把软链换个指向（一步换过去，不备份）；原来指向的 clone、旧版本目录都不动。
+- `copy`：副本排除 `.git`、`__pycache__` 等，根目录放一个 `.drover-copy` 标记文件，卸载时靠它认出这是 install 复制的；里面还记着复制自哪个 clone（`source`）、clone 当时的提交（`commit`），副本没有 `.git`，drover 的版本号（看板第一行、看板换新代码）读的是这个 `commit`。
+- link 和 copy 可以随时互相切换：在 clone 里重跑时带上新的 `--mode`，切换不留备份。
+- **copy 模式的机器在 clone 里重跑 install 时每次都要带 `--mode copy`**。不带就按默认的 link 装，软链到你这次运行的那份 clone。用 `drover update` 更新不用管，它按原来的模式重跑。
+- 发布包和 git clone 之间也能换：git clone 装的机器跑一遍安装命令（或者等 `release` 通道的更新）就换成发布包，原来的 clone 不动；发布包装的机器在 clone 里跑 `./install.sh` 就改回 git clone，`~/.drover/releases` 留着、提示里说可以删（这时记得把[更新通道](auto-update.md#更新通道)改成 `main`）。两个方向换的都只是 `~/.drover/pkg` 这个入口，不留备份。
 
 ## 主工作台和仓库目录：`--workspace` / `--repo-dir`
 
@@ -188,9 +220,11 @@ python3 install.py --workspace ~/work --repo-dir ~/work/company --repo-dir ~/wor
 
 **两边共用**
 
-- 缺的外部依赖，你同意（或带了 `--install-deps`）时用官方安装脚本装：herdr 到 `~/.local/bin/herdr`，你选的宿主缺的那个命令行到 `~/.local/bin/claude` 或 `~/.local/bin/codex`，接飞书又一个 node 都没有时 nvm 和 Node 22 到 `~/.nvm`（见[最短路径](#最短路径)）。这几样是 install 往 `~/.drover` 以外装的全部东西；都在家目录、都不用 sudo。目录不在 PATH 里时，同一次同意里还会往 shell 启动文件（zsh：`~/.zshrc`；bash：macOS 是 `~/.bash_profile`，Linux 是 `~/.bashrc`）末尾加一段带 `# >>> drover PATH >>>` 标记的 PATH（改之前备份，见[最短路径](#最短路径)；drover 自己的 `~/.drover/bin` 不在 PATH 里时也加进这一段）。装过哪几样、PATH 加在哪个文件都记在安装记录里；`--uninstall` 不删这几样、只列出来，PATH 那一段会删掉
-- `~/.drover/tools/`：验收工具 crapper、dryer（钉提交，各自一个 `.venv`），本机没有能建 venv 的 Python 3.11+ 时还有 uv 装的 `python/`（没有 uv 时还有 drover 私有的 `bin/uv`），第一次分析某种语言时下载的 tree-sitter 语法包 `grammars/`。装不上只记警告（见[验收工具](quality-tools.md)）；`"quality_tools": false` 时不装
-- `~/.drover/pkg` → 包根目录（link：软链；copy：副本）
+- 缺的外部依赖，你同意（或带了 `--install-deps`）时用官方安装脚本装：你选的宿主缺的那个命令行到 `~/.local/bin/claude` 或 `~/.local/bin/codex`，接飞书又一个 node 都没有时 nvm 和 Node 22 到 `~/.nvm`，从 git clone 装又没有 herdr 时 herdr 到 `~/.local/bin/herdr`（见[最短路径](#最短路径)）。这几样是 install 往 `~/.drover` 以外装的全部东西；都在家目录、都不用 sudo。目录不在 PATH 里时，同一次同意里还会往 shell 启动文件（zsh：`~/.zshrc`；bash：macOS 是 `~/.bash_profile`，Linux 是 `~/.bashrc`）末尾加一段带 `# >>> drover PATH >>>` 标记的 PATH（改之前备份，见[最短路径](#最短路径)；drover 自己的 `~/.drover/bin` 不在 PATH 里时也加进这一段，用自带的 herdr 时还有加在末尾的 `~/.drover/tools/herdr/bin`）。装过哪几样、PATH 加在哪个文件都记在安装记录里；`--uninstall` 不删这几样、只列出来，PATH 那一段会删掉
+- `~/.drover/releases/<版本>/`：解开的发布包，一版一个目录，更新时只留新装的和上一版；`~/.drover/downloads/`：下到一半的包，做成了就删。这两个目录由安装命令（入口脚本）写，只有 drover 往里放东西
+- `~/.drover/tools/herdr/`：发布包自带的 herdr（`<版本>/herdr` 是程序文件，`bin/herdr` 是指向正在用的那一版的软链，见[自带的 herdr](#自带的-herdr)）
+- `~/.drover/tools/` 里其余的：验收工具 crapper、dryer（钉提交，各自一个 `.venv`），本机没有能建 venv 的 Python 3.11+ 时还有 uv 装的 `python/`（没有 uv 时还有 drover 私有的 `bin/uv`），第一次分析某种语言时下载的 tree-sitter 语法包 `grammars/`。装不上只记警告（见[验收工具](quality-tools.md)）；`"quality_tools": false` 时不装
+- `~/.drover/pkg` → 包根目录（发布包：软链到 `~/.drover/releases/<版本>`；从 git clone 装的 link 模式：软链到 clone，copy 模式：副本）
 - `~/.drover/bin/drover` → `~/.drover/pkg/bin/drover`（所有文档和权限规则里写的都是这个路径）
 - `~/.drover/config.json`：`workspace`、`repo_dirs`，传了 `--profile` 时还有 `profile`，传了 `--oncall` / `--no-oncall` 时还有 `oncall: true` / `false`（见[配置](configuration.md)）
 - `~/.drover/drover-install.json`：安装记录，记着装了哪些宿主、新建了哪些文件、加了哪些权限规则和 hook、做了哪些备份，以及飞书 oncall 插件是不是 drover 装的、`drover.env` 在哪。`--uninstall` 按它撤；`--check` 不给 `--host` 时按它查
@@ -253,7 +287,6 @@ python3 install.py --workspace ~/work --repo-dir ~/work/company --repo-dir ~/wor
 ## 检查、更新、卸载
 
 ```bash
-python3 install.py --check
 python3 ~/.drover/pkg/install.py --check    # 装好以后在哪都能这样跑
 ```
 
@@ -265,41 +298,45 @@ python3 ~/.drover/pkg/install.py --check    # 装好以后在哪都能这样跑
 **更新**
 
 ```bash
-~/.drover/bin/drover update             # 装新版本（默认只装发布的版本，见 docs/auto-update.md"更新通道"）、按原来的模式重跑 install、检查，最后告诉你下一步
-~/.drover/bin/drover update --dry-run   # 只看有没有新版本：会 fetch，但不快进、不跑 install、不写文件
+~/.drover/bin/drover update             # 装新版本（默认下发布页上最新的发布包，见 docs/auto-update.md"更新通道"）、重跑 install、检查，最后告诉你下一步
+~/.drover/bin/drover update --dry-run   # 只看有没有新版本：只查发布页上最新的版本，不下载、不跑 install、不写文件
 ```
 
-link、copy 模式都是这一条。在主会话里说"更新 drover"也行，它替你跑，再把结果和下一步转告你。
+在主会话里说"更新 drover"也行，它替你跑，再把结果和下一步转告你。平时不用手动跑：装好之后后台会[自动更新](auto-update.md)。
 
-- **找哪份**：按安装记录（`~/.drover/drover-install.json`）。link 模式是 `~/.drover/pkg` 指向的那份 clone，copy 模式是安装时那份 clone；宿主也按记录，不会因为本机有 `~/.codex` 就多装一套。
-- **装哪一版、只快进**：按更新通道（[自动更新](auto-update.md)）定目标：默认的 `release` 是上游（一般是 `origin/main`）历史上最新的版本 tag，`main` 是上游最新的提交。fetch 上游（`release` 顺带拉版本 tag）再快进到目标，不硬覆盖；本地比目标新（有没推送的提交，或者以前跟过 `main`）照常往下、不回退，提一句。这几种什么都不改、不重跑 install，说明原因、退出码 1：有已跟踪的本地改动又落后、和目标分叉、merge / rebase 做到一半、detached 或没有上游、上游上还没有发布的版本（`release`）、连不上远端、`update_channel` 写了不认识的值。
-- **重跑 install、再检查**：每次都按原来的 `--mode` / `--host` 重跑（已经装对的项跳过；不碰飞书配对的 `.env`、`AGENTS.md` 区块外的内容、`settings.json` 里已有的规则），以前只 `git pull`、没重跑 install 留下的过期路由区块顺带刷新；然后跑一次 `--check`。
-- **最后几行中文**：从哪个版本更新到哪个版本（写版本号：正好在版本 tag 上是 tag，tag 之后 N 个提交是 `vX.Y.Z+N`，历史上没有版本 tag 时是 7 位 sha，比如 `drover 已更新：v0.1.0→v0.2.0（3 个新提交）`）、几个新提交和标题、install 改了哪几项、检查结果和下一步。路由区块这次改了 → 主会话跑 `drover rules` 读入改动就生效，不用 `/clear`（[自动更新](auto-update.md)；也可以 `/clear`，Codex 用 `/new`）；`flow/dispatch.md` 变了 → 正在跑的编排者还按旧流程，新起的用新流程（拆出去的 `integrate.md` 等几份是走到那一步时现读的，正在跑的编排者读到的就是新版）；都不涉及就不用做别的。加 `--json` 输出一个 JSON 对象（`channel`、`release` 是这次的通道和目标 tag，`from_tag`、`to_tag` 是更新前后那个提交上的版本 tag）。`--dry-run` 报更新通道和目标、落后几个提交和标题、本地能不能快进、`flow/routing.md` / `install.py` / `flow/dispatch.md` 有没有变。
+- **装哪一版**：按更新通道（[自动更新](auto-update.md#更新通道)）。默认的 `release` 通道跟发布包：查发布页上最新的版本，比装着的新就下载、校验、解到 `~/.drover/releases/<版本>`，跑新包的 install，`~/.drover/pkg` 换到新版本，`~/.drover/releases` 下只留新装的和上一版；最新的比装着的旧不回退。发布页上还没有版本、连不上、校验不对时什么都不换，说明原因、退出码 1。`main` 通道（开发 drover 的人，机器是 git clone 装的）跟 git：fetch 上游、只快进、按原来的 `--mode` / `--host` 重跑 clone 里的 install。`update_channel` 写了不认识的值：报错，什么都不改。
+- **机器还是 git clone 装的**（以前的装法）：默认的 `release` 通道下，`update` 把安装换成发布包，换成了第一行说一句，原来的 clone 不删；clone 里有本地改动、装着的提交不是发布过的版本时不换，退出码 1，原因里写着办法。细节见[已经用 git clone 装的机器](auto-update.md#已经用-git-clone-装的机器换成发布包)。
+- **宿主按安装记录**（`~/.drover/drover-install.json`），不会因为本机有 `~/.codex` 就多装一套。
+- **重跑 install、再检查**：每次都重跑（已经装对的项跳过；不碰飞书配对的 `.env`、`AGENTS.md` 区块外的内容、`settings.json` 里已有的规则），过期的路由区块顺带刷新；然后跑一次 `--check`。
+- **最后几行中文**：从哪个版本更新到哪个版本（写版本号，比如 `drover 已更新：v0.1.0→v0.2.0（3 个新提交）`；写法见[版本号怎么写](auto-update.md#版本号怎么写)）、几个新提交和标题、install 改了哪几项、检查结果和下一步。路由区块这次改了 → 主会话跑 `drover rules` 读入改动就生效，不用 `/clear`（[自动更新](auto-update.md)；也可以 `/clear`，Codex 用 `/new`）；`flow/dispatch.md` 变了 → 正在跑的编排者还按旧流程，新起的用新流程（拆出去的 `integrate.md` 等几份是走到那一步时现读的，正在跑的编排者读到的就是新版）；都不涉及就不用做别的。加 `--json` 输出一个 JSON 对象（`channel`、`release` 是这次的通道和目标版本，`from_tag`、`to_tag` 是更新前后的版本号）。`--dry-run` 在 `release` 通道下报装着的是什么、当前版本、发布页上最新的版本、去掉 `--dry-run` 会怎样（更新了什么在包里，不下载拿不到，不报）；`main` 通道下报落后几个提交和标题、本地能不能快进、`flow/routing.md` / `install.py` / `flow/dispatch.md` 有没有变。
 - **手动 `update` 和后台的自动更新（[自动更新](auto-update.md)）用同一把机器级的锁**：自动更新正在跑时，手动的先说一句再等它跑完，两个 install 不会同时改 `settings.json`、`AGENTS.md`。
-- **copy 模式没留 clone 的**：`update` 报错并给出手动步骤，不替你 clone。重新 clone 一份到临时目录，在里面跑 `python3 install.py --mode copy`，跑完那份 clone 就可以删了。
+- **想顺手改安装参数**（加 `--profile`、`--oncall`、换 `--host`）：`python3 ~/.drover/pkg/install.py <参数>`（copy 方式装的再加 `--mode copy`），用装着的那一版重跑 install，不换版本。把安装命令再跑一遍也行（参数接在 `sh -s --` 后面），那样会顺便装上最新的发布包。
 
 **卸载**
 
 ```bash
-python3 install.py --uninstall --dry-run    # 先看会撤掉什么
-python3 install.py --uninstall              # 两个宿主都撤
-python3 install.py --uninstall --host codex # 只撤 Codex 那一套
+python3 ~/.drover/pkg/install.py --uninstall --dry-run    # 先看会撤掉什么
+python3 ~/.drover/pkg/install.py --uninstall              # 两个宿主都撤
+python3 ~/.drover/pkg/install.py --uninstall --host codex # 只撤 Codex 那一套
 ```
 
 按安装记录 `drover-install.json` 撤，只撤 install 自己加的东西：
 
 - **撤掉**：
-  - 指向 drover 的软链（指向别处的不动）；
+  - 指向 drover 的软链（指向别处的不动）。`~/.drover/pkg` 这个软链指向的目录：在 `~/.drover/releases` 里的随下一条一起删，在别处的（git clone）不动；
+  - 发布包的两个目录 `~/.drover/releases`、`~/.drover/downloads`，整个删（解开的各版发布包、下到一半的文件；正在跑卸载的这一份也在里面，照删）；
   - copy 模式的副本（有 `.drover-copy` 标记的才删）；
   - `AGENTS.md` 里的 drover 区块（安装记录里的每个主工作台都撤）；
   - install 新建的 herdr 技能和 `CLAUDE.md`（`CLAUDE.md` 只在内容没改过时删）；
   - 权限规则里 install 加的那几条（你原来就有的不删）；
   - install 加的 cd+git 拦截 hook、主会话登记 hook、读新规则 hook（只撤安装记录里的这几项，别的 hook 不动；`PreToolUse`、`SessionStart`、`UserPromptSubmit`、`hooks` 撤空了就去掉）；
   - 飞书 oncall 的 `drover.env`；插件本身只在安装记录里记着"是 drover 装的"时才 `herdr plugin uninstall`，你原来就装着的不动；
-  - `~/.drover/tools` 整个目录（验收工具、它们用的 Python / uv、语法包）；
+  - `~/.drover/tools` 里除 `herdr/` 以外的（验收工具、它们用的 Python / uv、语法包）；
   - shell 配置里 drover 加的 PATH 那一段（按安装记录找文件，只删这一段，改之前备份；文件是 install 新建的、删完是空的就整个删）；
   - 安装记录本身。
 - **保留**：`config.json`（重装时沿用，不要了可以手动删）、任务记录 `~/.drover/<slug>/`、worktree、herdr 的 agent 状态 hook、插件配置目录里的 `.env`（飞书配对还在，以后重装不用重新扫码）。
-- **drover 替你装过的 herdr、claude / codex、nvm / Node 不删**：你也可能单独用它们，删 herdr 还会断掉正在跑的会话。卸载的输出里列出这几样（安装记录里记着哪些是 drover 装的）和手动删法，比如 herdr 是先 `herdr server stop` 再删 `~/.local/bin/herdr`，Claude Code 照官方步骤删 `~/.local/bin/claude` 和 `~/.local/share/claude`，nvm 删 `~/.nvm`。shell 配置里 drover 加的 PATH 那一段会删掉，还要在新终端里直接用它们，就自己把 `~/.local/bin` 加回 PATH。
+- **自带的 herdr 留着**（`~/.drover/tools/herdr/`）：删了会断掉正在跑的会话。卸载的输出把它列在"没删的工具"里，附手动删法：先 `~/.drover/tools/herdr/bin/herdr server stop`（会结束所有正在跑的会话），再 `rm -rf ~/.drover/tools/herdr`。
+- **copy 模式装的**（开发 drover 的人）：要在 clone 里跑 `python3 install.py --uninstall`。从 `~/.drover/pkg` 那份副本里跑时，副本自己不删，会提示你从 clone 跑或者手动删。
+- **drover 替你装过的 herdr（从 git clone 装时）、claude / codex、nvm / Node 不删**：你也可能单独用它们，删 herdr 还会断掉正在跑的会话。卸载的输出里列出这几样（安装记录里记着哪些是 drover 装的）和手动删法，比如 herdr 是先 `herdr server stop` 再删 `~/.local/bin/herdr`，Claude Code 照官方步骤删 `~/.local/bin/claude` 和 `~/.local/share/claude`，nvm 删 `~/.nvm`。shell 配置里 drover 加的 PATH 那一段会删掉，还要在新终端里直接用它们，就自己把 `~/.local/bin` 加回 PATH。
 - **带 `--host`** 时只撤那个宿主的项。另一个宿主还装着的话，共用的包、脚本入口、路由区块、飞书 oncall 都保留。
 - `.bak-drover-*` 备份**不会自动还原**，只列出来让你自己决定（见[想回滚](troubleshooting.md#想回滚)）。

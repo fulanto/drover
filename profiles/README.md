@@ -61,10 +61,10 @@ drover 读的规则分三层（包默认又分流程和编码规范两份），�
 ```
 
 - `profile` 写路径（带 `/` 或以 `~` 开头）→ 用那个目录，团队把 profile 放在自己的仓库里维护时用；相对路径按 `config.json` 所在目录算。写名字（如 `"example"`）→ 用包里的 `profiles/<名字>/`。`null` 或不写：只有包默认规则（含包默认编码规范）。
-- 切换：`python3 install.py --profile <名字|目录>`（只改这个键，改之前备份），`--profile none` 去掉。也可以直接编辑文件，下一条 `drover` 命令就生效。
-- 配置了但目录不存在时，`drover playbook` 报 `ok: false`、`python3 install.py --check` 报 ✗、`drover preflight` 的 `profile.error` 写明怎么修：这时迁移规则会悄悄丢掉，不能将就用。
+- 切换：`python3 ~/.drover/pkg/install.py --profile <名字|目录>`（只改这个键，改之前备份；copy 方式装的再加 `--mode copy`），`--profile none` 去掉。也可以直接编辑文件，下一条 `drover` 命令就生效。
+- 配置了但目录不存在时，`drover playbook` 报 `ok: false`、`python3 ~/.drover/pkg/install.py --check` 报 ✗、`drover preflight` 的 `profile.error` 写明怎么修：这时迁移规则会悄悄丢掉，不能将就用。
 - 查看现在生效的内容：`~/.drover/bin/drover playbook --repo <仓库> --text`。
-- 想先看看效果：`python3 install.py --profile example`，再对一个叫 `example-app` 的仓库目录跑上面那条；看完 `--profile none` 去掉。
+- 想先看看效果：`python3 ~/.drover/pkg/install.py --profile example`（copy 方式装的再加 `--mode copy`），再对一个叫 `example-app` 的仓库目录跑上面那条；看完 `--profile none` 去掉。
 
 ## 写个人覆盖
 
@@ -82,4 +82,4 @@ drover 读的规则分三层（包默认又分流程和编码规范两份），�
    - 数据库迁移的授权例外和执行步骤（哪个环境、谁执行、执行前后核对什么、执行记录写到哪）；没写的仓库，执行迁移一律升级给用户；
    - 整体检查时哪些命令基线本来就有失败（放 `--verify-baseline`）；
    - 给 worker 的约束（比如"只写迁移文件，不执行"）。
-5. 用 `python3 install.py --profile <目录>` 切过去，`drover playbook --repo <仓库> --text` 看输出对不对。
+5. 用 `python3 ~/.drover/pkg/install.py --profile <目录>`（copy 方式装的再加 `--mode copy`）切过去，`drover playbook --repo <仓库> --text` 看输出对不对。

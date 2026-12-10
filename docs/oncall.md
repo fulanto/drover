@@ -6,7 +6,7 @@
 - **在飞书里跟主会话说话**：直接发消息（不引用任何通知），就和在终端里跟主会话说一样：派新活、问"进度怎么样"（发"看板"回的是纯文字版看板）、回答它的问题、说"提交推送""收尾""全部收尾"。主会话对这条消息的回答会挂在你那条消息下面。
 - **其余的不吵你**：主会话被编排者状态叫醒后的内部处理、你在终端里跟它的普通对话，都不推。编排者和 worker 的确认框平时有人批（worker 由编排者批，编排者由主会话批），卡太久没人批才升级推给你。飞书是用来接收审批和下达命令的，不是把所有对话都转一遍。
 
-**配对**（一次就行）：在终端里跑 `./install.sh --oncall` 装的，装完会直接问一句"现在用飞书扫码配对吗？[Y/n]"，回车就开始：打印配对链接（装了 `qrencode` 还会在终端里画出二维码），Mac 桌面也会弹二维码；用手机飞书扫码、点确认，配上后自动发一条测试消息（最多等 5 分钟，Ctrl-C 跳过）。让 agent 帮你装的，它会在最后带你配。之后要补配或者看状态：
+**配对**（一次就行）：在终端里跑安装时带了 `--oncall` 的（[安装命令](install.md#最短路径)后面接 `--oncall`），装完会直接问一句"现在用飞书扫码配对吗？[Y/n]"，回车就开始：打印配对链接（装了 `qrencode` 还会在终端里画出二维码），Mac 桌面也会弹二维码；用手机飞书扫码、点确认，配上后自动发一条测试消息（最多等 5 分钟，Ctrl-C 跳过）。让 agent 帮你装的，它会在最后带你配。之后要补配或者看状态：
 
 ```bash
 ~/.drover/bin/drover oncall pair          # 发起配对：输出里的 link 是配对链接；Mac 桌面会弹二维码，没弹就用手机飞书打开 link
@@ -39,6 +39,6 @@
 
 **安全**：插件只认配对时扫码的那个人、只认单聊。但如果你的飞书账号被别人拿到，他就能像你本人一样指挥主会话：派任务、提交推送、收尾删 worktree。飞书来的消息和你在终端里说的一样，不会再额外确认，这是有意的（不然离开电脑时什么都批不了）。手机丢了或者觉得不对劲：飞书里发 `/off`，或者在电脑上 `~/.drover/bin/drover oncall off`；要彻底解绑，`~/.drover/bin/drover oncall unpair`。
 
-**装和关**：要就 `python3 install.py --oncall`（记在 `config.json`，以后重跑、`drover update` 都照旧；以前装 drover 时已经装上的不用加，照旧保留、照旧更新）。不要了：`python3 install.py --no-oncall`（同样记住，以后重跑也不装；已经装上的插件不会被卸，要卸就 `herdr plugin uninstall com.codreamer.herdr.oncall`）。
+**装和关**：要就 `python3 ~/.drover/pkg/install.py --oncall`（copy 方式装的再加 `--mode copy`；记在 `config.json`，以后重跑、`drover update` 都照旧；以前装 drover 时已经装上的不用加，照旧保留、照旧更新）。不要了：`python3 ~/.drover/pkg/install.py --no-oncall`（copy 方式装的同样再加 `--mode copy`；同样记住，以后重跑也不装；已经装上的插件不会被卸，要卸就 `herdr plugin uninstall com.codreamer.herdr.oncall`）。
 
 基于 [herdr-oncall](https://github.com/fulanto/herdr-oncall) 插件，接了飞书时 install 自动安装和更新（之后插件每几个小时自己跟 `stable` 更新）。你以前单独装过它的，install 把它算作已经接上：保留你的安装和飞书配对，只补一个 `drover.env`（不想让 drover 动它就 `--no-oncall`）。

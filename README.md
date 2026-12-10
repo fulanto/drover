@@ -6,15 +6,15 @@ drover 要的是**命令行版 Herdr**（官网叫 Herdr TUI，在终端里输�
 
 ## 让你的 agent 来安装
 
-**如果你是 agent，用户让你安装 drover**：先完整读 [`docs/agent-install.md`](docs/agent-install.md)，按它一步步做。还没 clone 的话，先 clone 到 `mktemp -d` 建的临时目录里读，正式位置要问用户。不要直接跑 `./install.sh`：首次安装在非交互的 shell 里必须带 `--workspace`，这个目录要先问用户；安装还会改用户的 `~/.claude`、`~/.codex`、`~/.drover` 和主工作台。问完就停下等用户回答；dry-run 的输出原样给用户看，用户明确说装才装。
+**如果你是 agent，用户让你安装 drover**：先完整读 [`docs/agent-install.md`](docs/agent-install.md)，按它一步步做。不用 clone 仓库：这份说明在 GitHub 上直接读，安装是一条下载发布包的命令。不要拿到命令就直接跑：首次安装在非交互的 shell 里必须带 `--workspace`，这个目录要先问用户；安装还会改用户的 `~/.claude`、`~/.codex`、`~/.drover` 和主工作台。问完就停下等用户回答；dry-run 的输出原样给用户看，用户明确说装才装。
 
 **如果你是人**：把下面这段话发给你正在用的 Claude Code 或 Codex：
 
 ```
-帮我安装 drover：https://github.com/fulanto/drover 。先 clone 到临时目录里读说明，按仓库 README 开头给 agent 的说明来，问完问题先停下等我回答，安装前把演练结果原样给我看。
+帮我安装 drover：https://github.com/fulanto/drover 。按仓库 README 开头给 agent 的说明来，问完问题先停下等我回答，安装前把演练结果原样给我看。
 ```
 
-为什么要整段发：实测 Claude Code 只给地址也能按说明装好，Codex 不带后半句容易不等你确认就装，所以两个都建议整段发。它会先问你几个问题（drover 默认放在 `~/.drover/src`；以后在哪个文件夹打开 agent 提需求，会让你选），给你看演练结果，你确认后才装。想自己装，看[安装](#安装)。
+建议整段发，后半句不要省：那半句是要 agent 问完问题先停下等你回答、装之前把演练结果给你看。agent 会先问你几个问题（以后在哪个文件夹打开 agent 提需求，会让你选），给你看演练结果，你确认后才装。想自己装，看[安装](#安装)。
 
 ---
 
@@ -44,40 +44,43 @@ drover 的名字取"赶牧群的人"：Herdr 管牧场，drover 负责把一群 
 
 **一次派发的时序**：实线是命令或消息，虚线是写文件、对方去读；赤陶色箭头是编排者发出的 CLI 命令。虚线框里那一段对每个条目各走一遍，同时进行。
 
-它是一步步长出来的：一个 agent 一个终端 → 引入 Herdr 管多个 agent → Herdr 多 worktree 并行 → 把重复操作收进脚本（drover 的前身 dispatch）→ 交给编排者，主会话只做路由 → Codex 也能当宿主 → 打包成独立的 drover 包 → 离开电脑：内置飞书 oncall。每一步为什么这么改，见 [`docs/architecture.html`](docs/architecture.html)（技术架构与流程说明，配插画；clone 下来用浏览器打开）。
+它是一步步长出来的：一个 agent 一个终端 → 引入 Herdr 管多个 agent → Herdr 多 worktree 并行 → 把重复操作收进脚本（drover 的前身 dispatch）→ 交给编排者，主会话只做路由 → Codex 也能当宿主 → 打包成独立的 drover 包 → 离开电脑：内置飞书 oncall。每一步为什么这么改，见 [`docs/architecture.html`](docs/architecture.html)（技术架构与流程说明，配插画；把仓库下载下来用浏览器打开）。
 
 ## 安装
 
 **支持的系统**：macOS 完整支持；Linux 能装，但没有实测；Windows 暂不支持，可以在 WSL2 的 Ubuntu 里按 Linux 的方式试（未实测）。
 
-**依赖**：必需 `herdr`（命令行版 Herdr，不是桌面版 Herdr：装了桌面版也要另装这一份，install 认出桌面版时会说明）、`git`、`python3`（3.9+），以及你选的宿主 `claude` 或 `codex`；飞书 oncall 另要 Node（18+，收飞书回复要 22+）。缺的 herdr、claude / codex、Node，install 问过你之后用官方安装脚本一次装齐（都在家目录、不用 sudo）；缺 git、python3 时它只给装法，要你自己装。完整的依赖表见 [docs/install.md](docs/install.md#依赖)。
+**依赖**：`git`、`python3`（3.9+），以及你选的宿主 `claude` 或 `codex`；飞书 oncall 另要 Node（18+，收飞书回复要 22+）。`herdr`（命令行版 Herdr，不是桌面版 Herdr）不用你装：发布包自带一份钉住版本的，你自己装了就用你那份。缺的 claude / codex、Node，install 问过你之后用官方安装脚本一次装齐（都在家目录、不用 sudo）；缺 git、python3 时它只给装法，要你自己装。完整的依赖表见 [docs/install.md](docs/install.md#依赖)。
 
-默认 clone 到 `~/.drover/src`。默认的 link 模式会把 `~/.drover/pkg` 软链到这份 clone，装完别挪、别删：
+一条命令，不用 git clone：
 
 ```bash
-git clone https://github.com/fulanto/drover.git ~/.drover/src
-cd ~/.drover/src
-./install.sh --dry-run   # 先看计划：每一项的路径、现状、要做什么、会不会备份
-./install.sh             # 正式安装
-./install.sh --check     # 检查安装状态和依赖
+curl -fsSL https://github.com/fulanto/drover/releases/latest/download/install.sh | sh
+```
+
+它下载最新的发布包、对过校验值，解到 `~/.drover/releases/<版本>`，再跑包里的安装程序；东西都放在 drover 自己的目录 `~/.drover` 里。要先看计划、要带参数，写在 `sh -s --` 后面：
+
+```bash
+curl -fsSL https://github.com/fulanto/drover/releases/latest/download/install.sh | sh -s -- --dry-run   # 先看计划：每一项的路径、现状、要做什么、会不会备份（发布包会先下载好，别的不改）
+python3 ~/.drover/pkg/install.py --check   # 装好以后：检查安装状态和依赖
 ```
 
 **主工作台**（`--workspace`）是以后开主会话、提需求的目录：
 
 - 推荐用放代码仓库的那个上级目录：仓库都在 `~/code/xxx`，主工作台就是 `~/code`。
 - 不能是家目录（或它的上级），install 会直接拒绝。
-- 第一次安装时终端里会问，没有默认值；不在交互终端里跑（agent 的 shell、管道、CI）时要用 `--workspace` 指定。
+- 第一次安装时终端里会问，没有默认值；不在交互终端里跑（agent 的 shell、CI）时要用 `--workspace` 指定。
 
-常用参数：
+常用参数（接在 `sh -s --` 后面）：
 
 - `--host claude|codex|both`：装哪个宿主的那一套，不传时按本机装了什么自动判断；
-- `--mode copy`：复制一份装进去，装完 clone 可以删（默认 link）；
 - `--repo-dir DIR`：仓库分散在几个目录时，补充按名字找仓库的目录；
 - `--profile NAME|DIR`：团队 profile（团队规则、编码规范、各仓库的 playbook）；
 - `--oncall`：接飞书 oncall；
-- `--install-deps`：缺的依赖不问、直接装。
+- `--install-deps`：缺的依赖不问、直接装；
+- `--version vX.Y.Z`：装指定的版本（不给就是最新的）。
 
-装好之后 drover 会在后台自己更新（见 [docs/auto-update.md](docs/auto-update.md)），也可以手动 `~/.drover/bin/drover update`。卸载先 `./install.sh --uninstall --dry-run` 看会撤掉什么，再 `./install.sh --uninstall`。每个参数、install 会改哪些地方、备份和回滚见 [docs/install.md](docs/install.md)。
+装好之后 drover 会在后台自己更新：下新的发布包换上，不用你管（见 [docs/auto-update.md](docs/auto-update.md)），也可以手动 `~/.drover/bin/drover update`。以前用 git clone 装的，之后的更新会自动换成发布包（原来的 clone 不删；换不成时会写明原因和办法）。卸载先 `python3 ~/.drover/pkg/install.py --uninstall --dry-run` 看会撤掉什么，再去掉 `--dry-run`。每个参数、install 会改哪些地方、备份和回滚见 [docs/install.md](docs/install.md)。想改 drover 的代码、跟 main 分支，才需要 git clone 来装，见 [docs/development.md](docs/development.md#从-git-clone-安装开发-drover-的人)。
 
 ## 开始使用
 
@@ -142,6 +145,6 @@ cd ~/.drover/src
 
 ## 致谢与许可
 
-致谢：[Herdr](https://herdr.dev/tui)（牧场是它的，我们只是赶羊的），code-review-graph（验收时的那张图），以及 Claude Code 和 Codex 两位宿主。默认编码规范的通用原则改编自 Robert C. Martin 的 [ub-mode](https://github.com/unclebob/ub-mode)（MIT，原文和许可证见 [`third_party/ub-mode/`](third_party/ub-mode/)）；验收用的 crapper、dryer 和可以手动跑的 mutator 也出自他（0BSD），drover 不带它们的代码。
+致谢：[Herdr](https://herdr.dev/tui)（牧场是它的，我们只是赶羊的），code-review-graph（验收时的那张图），以及 Claude Code 和 Codex 两位宿主。默认编码规范的通用原则改编自 Robert C. Martin 的 [ub-mode](https://github.com/unclebob/ub-mode)（MIT，原文和许可证见 [`third_party/ub-mode/`](third_party/ub-mode/)）；验收用的 crapper、dryer 和可以手动跑的 mutator 也出自他（0BSD），drover 不带它们的代码。发布包里带着一份 Herdr 的程序文件（官方发布的原文件），它的许可证和第三方声明在 `third_party/herdr/<版本>/`。
 
 drover 本身用 MIT 许可，见 [LICENSE](LICENSE)。

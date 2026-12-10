@@ -26,19 +26,73 @@ drover 的几条核心原则：
 ## 开发约定
 
 - CLI 改动保持向后兼容：改参数、改子命令、改输出字段时，旧写法至少再留一个版本（新旧都认），下一个版本再删。正在跑的编排者和 worker 按它们上下文里的旧流程敲旧写法，新代码不认就会在半路出错。
-- **发了版（推了版本 tag），用户的机器很快就会装上**：主会话开着时最晚在下一个检查间隔（30 分钟）里。发错了只能再发一个修复版本。所以发版之前照旧在集成 worktree 里跑全量自测（`flow/integrate.md` 第 3 步）。只推 main 不打 tag 时，只有 `main` 通道的机器会装。不想自动更新的可以用[自动更新](auto-update.md)里"怎么关"的开关关掉。
+- **发了版（推了版本 tag、GitHub 建好了 Release），用户的机器很快就会装上**：主会话开着时最晚在下一个检查间隔（30 分钟）里。发错了只能再发一个修复版本。所以发版之前照旧在集成 worktree 里跑全量自测（`flow/integrate.md` 第 3 步）。只推 main 不打 tag 时，只有 `main` 通道的机器会装。不想自动更新的可以用[自动更新](auto-update.md)里"怎么关"的开关关掉。
+
+## 从 git clone 安装（开发 drover 的人）
+
+用 drover 的人用[一条安装命令](install.md#最短路径)装发布包，不用 clone。要改 drover 的代码、推完就在本机装上，才从 git clone 装，并把更新通道改成 `main`：
+
+```bash
+git clone https://github.com/fulanto/drover.git ~/.drover/src
+cd ~/.drover/src
+./install.sh --dry-run   # 先看计划
+./install.sh             # 正式安装：~/.drover/pkg 软链到这份 clone（link 模式）
+./install.sh --check     # 检查安装状态和依赖
+```
+
+- **在 `~/.drover/config.json` 里写 `"update_channel": "main"`**（装完就写）。不写就是默认的 `release` 通道，之后的更新可能把安装换成发布包（clone 正好停在发布过的版本上时），或者被挡住（clone 里有本地改动、停在没发布过的提交上），见[自动更新](auto-update.md#已经用-git-clone-装的机器换成发布包)。写了 `main`，`drover update` 和自动更新就 fetch 上游、只快进这份 clone、重跑 clone 里的 install。
+- clone 里的 `./install.sh` 只检查系统和 git、python3，再把参数原样交给旁边的 `install.py`，不下载；带了 `--version vX.Y.Z` 才会改走下载发布包那条路。
+- link 模式（默认）：`~/.drover/pkg` 软链到这份 clone，clone 不能挪、不能删。`--mode copy` 是复制一份装进去，clone 可以删；copy 模式的机器重跑 install 每次都要带 `--mode copy`，不带会被改成 link（[选安装方式](install.md#选安装方式--mode-linkcopyrelease)）。
+- herdr：git clone 的装法不带 herdr。机器上没有时照旧用 herdr 官方安装脚本装（先问你）；以前用发布包装过、`~/.drover/tools/herdr/bin/herdr` 还在的话也认。
+- clone 的根目录不要放 `RELEASE.json`：install 和 drover 都靠"包根有没有这个文件"认发布包，有了它这份 clone 会被当成发布包。
+- 机器原来是发布包装的：在 clone 里跑 `./install.sh` 就改回 git clone（`~/.drover/pkg` 直接改指 clone，`~/.drover/releases` 留着、提示里说可以删）。
+- 检查、卸载在 clone 里跑 `./install.sh --check`、`./install.sh --uninstall`（先加 `--dry-run` 看会撤掉什么）。
 
 ## 怎么发版（作者）
 
-要发的提交推到 main 之后，在它上面打附注 tag，再推 tag：
+要发的提交推到 main 之后，在它上面打附注 tag，再推这一个 tag：
 
 ```bash
-git tag -a v0.2.0 -m "v0.2.0"
-git push origin v0.2.0
+git tag -a v0.4.0 -m "v0.4.0"
+git push origin v0.4.0
 ```
 
-- 推了 tag，`release` 通道的机器在主会话开着时最晚下一个检查间隔（30 分钟）里装上。只推 main、不打 tag，只有 `main` 通道的机器会装。
-- 不要挪已经推出去的 tag：挪到更新的提交，用户照着快进过去；挪到更旧的提交，已经装了的不回退。发错了就修好再发一个新版本号。
+推 `v*` 的 tag 触发 GitHub 自动构建（`.github/workflows/release.yml`），不用在本机打包、上传：
+
+1. 取代码（带全部历史和 tag），跑 `python3 scripts/pack.py --version <tag> --out dist` 打包：从 herdr 官方发布页取钉住版本的四个系统的文件，对过 `third_party/herdr/pin.json` 里的校验值才出包。
+2. 建 Release、传附件、发布。附件是：入口脚本 `install.sh`、`VERSION`（三行：版本号、提交、钉的 herdr 版本）、校验清单 `SHA256SUMS`、通用小包 `drover.tar.gz`、四个系统的全包 `drover-<系统>-<CPU>.tar.gz`（小包的内容加上这个系统的 herdr）。
+3. 正式版（`vX.Y.Z`）明确设为最新，发布后再匿名取一次 `releases/latest/download/VERSION` 核对第一行是不是这一版（取 6 次、每次隔 10 秒），对不上这次构建算失败。
+
+要注意的：
+
+- **tag 名**：打包脚本只认 `vX.Y.Z` 和 `vX.Y.Z-后缀`。`vfoo` 这样的名字也会触发构建，但在建 Release 之前就失败。
+- **带后缀的 tag（`vX.Y.Z-rcN`）建成预发布、不设为最新**：用户的安装命令和自动更新取的都是"最新"，不会装上它。要试它，安装命令后面加 `--version vX.Y.Z-rcN`。
+- **一次推的 tag 不超过三个，不要 `git push --tags`**：一次推的 tag 超过三个 GitHub 不触发构建。
+- **tag 要打在已经带着 `.github/workflows/release.yml` 的提交上**：推 tag 触发时用的是 tag 指向的那个提交里的这份配置。
+- 包的内容取自 tag 指向的提交，不是工作区：没提交的改动进不了包。
+- 打包这一步取不到 herdr 的官方文件（或校验值对不上）时不出包、构建失败，重跑。
+- 推了 tag、Release 建好之后，`release` 通道的机器在主会话开着时最晚下一个检查间隔（30 分钟）里装上。只推 main、不打 tag，只有 `main` 通道的机器会装。
+- 不要挪已经推出去的 tag、不要重发同一个版本号。发错了就修好再发一个新版本号。
+
+**在本机跑打包脚本**（自测、看包里有什么；上传只在自动构建里做）：
+
+```bash
+python3 scripts/pack.py --version v0.4.0 --out dist
+```
+
+- `--version` 是这个仓库里已有的 tag（先打 tag，不用推）；`--out` 是产物目录，没有就建，开工先删掉里面上一次的同名产物。
+- **`--out` 不能指仓库根目录**：产物里有一个 `install.sh`，会盖掉源码的 `install.sh`，脚本直接报错、什么都不动。换一个目录（如 `dist`）。
+- herdr 的官方文件默认从 `pin.json` 写的地址下载；设环境变量 `DROVER_PACK_HERDR_DIR=<目录>` 改读 `<目录>/herdr-<系统>-<CPU>`（文件名是地址的最后一段），不联网。两种来源都要对上 `pin.json` 的校验值。
+- 做的过程中失败（版本号不合规、tag 不存在、`pin.json` 内容不对、缺许可证文件、要带的范围里有软链、herdr 文件取不到或校验值对不上）不出包，退出码 1。
+- 同样的输入打出来字节相同（条目排序、时间用提交时间）；不同版本的 zlib 压出的字节可能不同，解开后的内容相同。
+- 进包的是：`install.sh`、`install.py`、`LICENSE`、`README.md`，`bin/`、`flow/`、`hooks/`、`codex/`、`profiles/` 整个目录，`docs/` 下的 `.md`（不带图片和 `architecture.html`），`selftest/live_herdr.py`，`third_party/`（herdr 只带钉的那个版本的许可证目录，`pin.json` 不带），外加打包时生成的 `RELEASE.json`（版本号、提交、钉的 herdr、发布过的各版本和它们的提交标题）。
+
+**换 herdr 钉的版本**，改两处，一起提交：
+
+- `third_party/herdr/pin.json`：`version`、`protocol`、`assets`（四个系统的官方下载地址）、`sha256`（同一组系统名对应的校验值）。
+- 新建许可证声明目录 `third_party/herdr/<新版本>/`，放这个版本的 `LICENSE` 和 `THIRD-PARTY-NOTICES.txt`：缺了打包脚本报错、不出包。包里只带钉的那个版本的目录。
+
+发出去之后，用户机器上这一次更新下的是全包（带新版本的 herdr），新的 herdr 要等 herdr 的后台停过、下一次 `drover start` 起后台时才换上（[自带的 herdr](install.md#自带的-herdr)）。
 
 ## 自测
 
@@ -58,11 +112,14 @@ python3 selftest/run.py -v                     # 每个用例跑完打一行（�
 ```bash
 python3 -m unittest discover -s selftest -v    # bin/drover 的自测（本机约 2 分钟）
 python3 tests/test_install.py                  # install.py / install.sh 的测试（约 50 秒）
-python3 tests/test_update.py                   # drover update：快进后按原模式重跑 install、拉不下来时什么都不改、--dry-run、--auto（自动更新）
+python3 tests/test_update.py                   # drover update 的 main 通道（跟 git）：快进后按原模式重跑 install、拉不下来时什么都不改、--dry-run、--auto（自动更新）
+python3 tests/test_update_release.py           # drover update 的 release 通道（跟发布包）：下新包、只留两版、装不了什么都不换、git clone 换成发布包
+python3 tests/test_entry.py                    # 入口脚本 install.sh 的下载跑法（查最新版、下包、校验、解包），sh 和 dash 各跑一遍
+python3 tests/test_pack.py                     # 打包脚本 scripts/pack.py
 python3 tests/test_cd_git_guard.py             # cd+git 拦截 hook 的判定、改写建议、出错放行（不到 1 秒）
 ```
 
-`tests/test_install.py` 也不碰真实状态、不联网：临时 HOME；验收工具默认关着（`DROVER_QUALITY_TOOLS=0`），uv、claude / codex、Node 的安装命令和 herdr 一样换成"禁止安装"；测验收工具的用例（`QualityToolsTests`）自己打开，工具源换成本地仓库（`DROVER_QUALITY_TOOLS_SOURCE`），PATH 最前面放假的 python3.14…python3（版本可设、`-m venv` 建假 `.venv`），覆盖装成功 / 重跑不动 / `--check` / 卸载删掉、pip 失败只记警告且退出码 0（半截 `.venv` 删掉，修好后重跑装上）、没有 3.11+ 时装私有 uv（`UV_INSTALL_DIR`、`UV_NO_MODIFY_PATH=1`）再装 Python、装 uv 也失败只记警告、版本够但建不了 venv 的 python 被跳过改走 uv（假 python 旁边放一个 `no-venv` 标记文件，`import ensurepip` 和 `-m venv` 就都失败，像没装 `python3-venv` 的 Ubuntu）、失败的报错留得住说怎么办的那一行（去掉颜色码，十来行以内整段留，很长的只留最后 12 行并写明前面还有几行）、`--dry-run` 和 `quality_tools: false`、计划里这几项排在 drover 自己的各项（含安装记录）之后；PATH 最前面是假 herdr（`plugin list / install / update / uninstall / config-dir` 也是假的，只改它自己的状态文件）和假 `node`；"没装 herdr"的用例会把 PATH 里所有含 herdr 的目录去掉，安装命令换成假的安装器（照官方脚本的行为把假 herdr 放进临时 HOME 的 `~/.local/bin`），PATH 里还放了一个只记日志的假 `curl`，安装命令失败的那条核对这一项的提示里写了怎么办（重跑只补没装上的、`brew install herdr`），用户选了不装的不带这段话；机器上有桌面版 Herdr 的用例（`DesktopHerdrTests`）在临时 HOME 里放桌面版落下的文件（`~/.local/share/herdr-app`、`~/Applications/Herdr.app`、`~/.local/bin/herdr-app`，只有内核的 `~/.local/bin/herdr-core`），系统的应用程序目录用 `DROVER_HERDR_APP_DIRS` 换成临时目录（所有用例都设了它，不看本机的 `/Applications`），核对计划里"herdr 命令"的现状、"下一步"、`--check` 依赖栏三处都说明用的是命令行版、开主会话是在终端里运行 `~/.drover/bin/drover start`（不是打开桌面应用），说明不进提示；没有桌面版（只有一个叫 `hc` 的文件也不算）时这三处没有这句；"下一步"对所有人都写启动命令替你做什么（开 Herdr、在主工作台起主会话、批信任框、接进去）和要你自己做的（第一次登录、MCP 之类的弹窗、`ctrl+b` 再 `q` 离开、下次敲同一条），不再教输入 herdr、cd、启动 claude 那几步；"全新机器"的用例（`ExternalDepsTests`）把 PATH 里含 herdr、claude、codex、node 的目录都去掉，四样的安装命令都换成假安装器（claude、codex 放进 `~/.local/bin`，Node 放进 `~/.nvm/versions/node/…`，记下收到的 `CODEX_NON_INTERACTIVE`、`NVM_DIR`），覆盖 dry-run 里每样写清命令 / 装到哪 / 改不改 shell 配置 / 不用 sudo、交互终端一句 [Y/n]（答 Y 全装、答 n 只给命令）、`--install-deps` 非交互全装、非交互不带它只给命令、装过的跳过、Node 只在接飞书且一个 node 都没有时装、只装选定宿主的命令行、herdr 装失败退出码 1 其余照装、宿主命令行装失败只提示、`--uninstall` 不删只列出删法；PATH 那几条用 `SHELL=/bin/zsh`、临时 HOME 的 `~/.zshrc`：不在 PATH 时写一次带标记的块（写前备份）、重跑不重复、答 n / 非交互不写只提示（也不先备份）、已在 PATH 不写、`--uninstall` 只删这一段且原内容一字不差、同一次运行里后面的安装命令 PATH 里有这个目录（假 codex 安装器照它 `add_to_path` 的判断，不再写 `~/.zprofile`）、块被 sh / zsh / bash 连着 source 两次只加一次、bash 和认不出的 shell 选哪个文件；drover 自己的入口目录 `~/.drover/bin`（`DroverBinPathTests`；别的用例的 PATH 里都带着临时 HOME 的这个目录，只有这一组和从真实 PATH 另拼的几组不带）：交互终端里这次要问的只有 PATH 那一段时问的是"现在加吗"（不说装，写明加了以后怎样、不加会怎样；还有别的要装时问法照旧），答 Y 写进块里、"下一步"给完整路径并说明新终端里直接敲 `drover start`，答 n / 非交互不写、不算警告也不进提示（"下一步"里说怎么自己加），已在 PATH 不动，不在 PATH 时非交互重跑和 `--check` 的退出码、结论、提示和在 PATH 时一样，`--install-deps` 把它补进旧的块；`tests/test_update.py` 里有一条核对 `drover update` 重跑 install 不装外部依赖；其余用例的安装命令一律换成"禁止安装"，谁意外触发了安装，用例就报错。"没有 Node"的用例同样把 PATH 里含 node 的目录去掉。交互终端里"先问一句"的分支（缺依赖时一句问完要不要装、装完问要不要配对飞书）用伪终端测；配对用例里假插件的 status 脚本按假 herdr 的状态报飞书配没配，假 `qrencode` 只打印一行。权限规则的范围：全局只放行 `drover heavy`、整个 CLI 只在主工作台；旧版本加在全局的宽规则（安装记录里也记着）`--check` 报没装对，重跑时换掉、用户自己的规则不动、安装记录跟着改，再跑不动。路由区块那一步执行时重读 `AGENTS.md`（假 herdr 装插件时往文件末尾追加一段，追加的不被盖掉）。安装记录的 `installed_commit`：都装好才记包的 HEAD，有失败项留着旧值，旧记录没有它的重跑时补记（只改安装记录这一项）。`tests/test_update.py` 同样用临时 HOME，远端是本地的 bare 仓库，不联网、不碰真实状态；`--auto` 的用例覆盖快进成功（连着两次没报的并成一次）、已是最新（不重跑 install）、快进后 install 失败（result `install_failed`、看板写"装失败"、`watch --main` 报 update-blocked 不报 updated；下一次检查没有新提交照样重跑、error 留着；修好后重跑装好，error 清掉，这时看板写"已自动更新"、报 `updated(…) rules`；再查不重跑）、有改动 / 分叉被挡住、远端没了、`DROVER_AUTO_UPDATE=0`、锁被占着，每种都核对 `auto-update.json`；无人值守那条把远端换成 `ssh://`、PATH 里放假 `ssh`（记参数，报连不上或一直挂着），核对 `BatchMode=yes`、`GIT_TERMINAL_PROMPT=0`、只试 1 次、用户自己的 `core.sshCommand` 不覆盖，挂着的那条在进程里把 60 秒超时换成 2 秒（只核对报错里的"命令超时（2 秒）"和只试 1 次，不数假 ssh 被调了几次、不量墙钟：机器忙时 2 秒内 git 可能还没起到假 ssh）；要等的另外两条也在进程里跑：远端没了那条把重试前的 sleep 换成只记下来（仓库不存在不会自己好：核对只试 1 次、一次都不等），锁被占着那条把等锁上限从 5 秒改成 0.3 秒。手动 `update` 换了版本也写 `auto-update.json` 的 update（source manual、announced true，上一次自动检查的 result / last_attempt / finished / error 原样）；之前有一次自动更新还没报的并成一次、announced 保持 false；没有新提交、`--dry-run`、被挡住、update_run 抛错都不写；上一次已经报过的不并；copy 模式 install 复制副本失败（clone 新了、副本标记还是旧的）不记、看板第二行没有"已更新"，接着重跑成功（clone 已是新的，副本换成新的）记旧副本版本→新版本、标题按这一段现算。更新通道（`UpdateReleaseTests`，远端初始提交是 `v0.1.0`）：release 只快进到上游历史上最新的版本 tag，输出、看板第二行、`watch --main` 的两头写版本号（`v0.1.0→v0.10.0`、比最新 tag 新的写 `v0.2.0+1`）；main 通道 fetch 自动跟进 tag：远端新打的 tag 进了 clone（`--dry-run` 那次就带回来）、作者本地改过的同名 tag 不被盖、update 照常成功，`--dry-run` 的当前版本、已更新、已是最新都写版本号。
+`tests/test_install.py` 也不碰真实状态、不联网：临时 HOME；验收工具默认关着（`DROVER_QUALITY_TOOLS=0`），uv、claude / codex、Node 的安装命令和 herdr 一样换成"禁止安装"；测验收工具的用例（`QualityToolsTests`）自己打开，工具源换成本地仓库（`DROVER_QUALITY_TOOLS_SOURCE`），PATH 最前面放假的 python3.14…python3（版本可设、`-m venv` 建假 `.venv`），覆盖装成功 / 重跑不动 / `--check` / 卸载删掉、pip 失败只记警告且退出码 0（半截 `.venv` 删掉，修好后重跑装上）、没有 3.11+ 时装私有 uv（`UV_INSTALL_DIR`、`UV_NO_MODIFY_PATH=1`）再装 Python、装 uv 也失败只记警告、版本够但建不了 venv 的 python 被跳过改走 uv（假 python 旁边放一个 `no-venv` 标记文件，`import ensurepip` 和 `-m venv` 就都失败，像没装 `python3-venv` 的 Ubuntu）、失败的报错留得住说怎么办的那一行（去掉颜色码，十来行以内整段留，很长的只留最后 12 行并写明前面还有几行）、`--dry-run` 和 `quality_tools: false`、计划里这几项排在 drover 自己的各项（含安装记录）之后；PATH 最前面是假 herdr（`plugin list / install / update / uninstall / config-dir` 也是假的，只改它自己的状态文件）和假 `node`；"没装 herdr"的用例会把 PATH 里所有含 herdr 的目录去掉，安装命令换成假的安装器（照官方脚本的行为把假 herdr 放进临时 HOME 的 `~/.local/bin`），PATH 里还放了一个只记日志的假 `curl`，安装命令失败的那条核对这一项的提示里写了怎么办（重跑只补没装上的、`brew install herdr`），用户选了不装的不带这段话；机器上有桌面版 Herdr 的用例（`DesktopHerdrTests`）在临时 HOME 里放桌面版落下的文件（`~/.local/share/herdr-app`、`~/Applications/Herdr.app`、`~/.local/bin/herdr-app`，只有内核的 `~/.local/bin/herdr-core`），系统的应用程序目录用 `DROVER_HERDR_APP_DIRS` 换成临时目录（所有用例都设了它，不看本机的 `/Applications`），核对计划里"herdr 命令"的现状、"下一步"、`--check` 依赖栏三处都说明用的是命令行版、开主会话是在终端里运行 `~/.drover/bin/drover start`（不是打开桌面应用），说明不进提示；没有桌面版（只有一个叫 `hc` 的文件也不算）时这三处没有这句；"下一步"对所有人都写启动命令替你做什么（开 Herdr、在主工作台起主会话、批信任框、接进去）和要你自己做的（第一次登录、MCP 之类的弹窗、`ctrl+b` 再 `q` 离开、下次敲同一条），不再教输入 herdr、cd、启动 claude 那几步；"全新机器"的用例（`ExternalDepsTests`）把 PATH 里含 herdr、claude、codex、node 的目录都去掉，四样的安装命令都换成假安装器（claude、codex 放进 `~/.local/bin`，Node 放进 `~/.nvm/versions/node/…`，记下收到的 `CODEX_NON_INTERACTIVE`、`NVM_DIR`），覆盖 dry-run 里每样写清命令 / 装到哪 / 改不改 shell 配置 / 不用 sudo、交互终端一句 [Y/n]（答 Y 全装、答 n 只给命令）、`--install-deps` 非交互全装、非交互不带它只给命令、装过的跳过、Node 只在接飞书且一个 node 都没有时装、只装选定宿主的命令行、herdr 装失败退出码 1 其余照装、宿主命令行装失败只提示、`--uninstall` 不删只列出删法；PATH 那几条用 `SHELL=/bin/zsh`、临时 HOME 的 `~/.zshrc`：不在 PATH 时写一次带标记的块（写前备份）、重跑不重复、答 n / 非交互不写只提示（也不先备份）、已在 PATH 不写、`--uninstall` 只删这一段且原内容一字不差、同一次运行里后面的安装命令 PATH 里有这个目录（假 codex 安装器照它 `add_to_path` 的判断，不再写 `~/.zprofile`）、块被 sh / zsh / bash 连着 source 两次只加一次、bash 和认不出的 shell 选哪个文件；drover 自己的入口目录 `~/.drover/bin`（`DroverBinPathTests`；别的用例的 PATH 里都带着临时 HOME 的这个目录，只有这一组和从真实 PATH 另拼的几组不带）：交互终端里这次要问的只有 PATH 那一段时问的是"现在加吗"（不说装，写明加了以后怎样、不加会怎样；还有别的要装时问法照旧），答 Y 写进块里、"下一步"给完整路径并说明新终端里直接敲 `drover start`，答 n / 非交互不写、不算警告也不进提示（"下一步"里说怎么自己加），已在 PATH 不动，不在 PATH 时非交互重跑和 `--check` 的退出码、结论、提示和在 PATH 时一样，`--install-deps` 把它补进旧的块；`tests/test_update.py` 里有一条核对 `drover update` 重跑 install 不装外部依赖；其余用例的安装命令一律换成"禁止安装"，谁意外触发了安装，用例就报错。"没有 Node"的用例同样把 PATH 里含 node 的目录去掉。交互终端里"先问一句"的分支（缺依赖时一句问完要不要装、装完问要不要配对飞书）用伪终端测；配对用例里假插件的 status 脚本按假 herdr 的状态报飞书配没配，假 `qrencode` 只打印一行。权限规则的范围：全局只放行 `drover heavy`、整个 CLI 只在主工作台；旧版本加在全局的宽规则（安装记录里也记着）`--check` 报没装对，重跑时换掉、用户自己的规则不动、安装记录跟着改，再跑不动。路由区块那一步执行时重读 `AGENTS.md`（假 herdr 装插件时往文件末尾追加一段，追加的不被盖掉）。安装记录的 `installed_commit`：都装好才记包的 HEAD，有失败项留着旧值，旧记录没有它的重跑时补记（只改安装记录这一项）。`tests/test_update.py` 同样用临时 HOME，远端是本地的 bare 仓库，不联网、不碰真实状态；`--auto` 的用例覆盖快进成功（连着两次没报的并成一次）、已是最新（不重跑 install）、快进后 install 失败（result `install_failed`、看板写"装失败"、`watch --main` 报 update-blocked 不报 updated；下一次检查没有新提交照样重跑、error 留着；修好后重跑装好，error 清掉，这时看板写"已自动更新"、报 `updated(…) rules`；再查不重跑）、有改动 / 分叉被挡住、远端没了、`DROVER_AUTO_UPDATE=0`、锁被占着，每种都核对 `auto-update.json`；无人值守那条把远端换成 `ssh://`、PATH 里放假 `ssh`（记参数，报连不上或一直挂着），核对 `BatchMode=yes`、`GIT_TERMINAL_PROMPT=0`、只试 1 次、用户自己的 `core.sshCommand` 不覆盖，挂着的那条在进程里把 60 秒超时换成 2 秒（只核对报错里的"命令超时（2 秒）"和只试 1 次，不数假 ssh 被调了几次、不量墙钟：机器忙时 2 秒内 git 可能还没起到假 ssh）；要等的另外两条也在进程里跑：远端没了那条把重试前的 sleep 换成只记下来（仓库不存在不会自己好：核对只试 1 次、一次都不等），锁被占着那条把等锁上限从 5 秒改成 0.3 秒。手动 `update` 换了版本也写 `auto-update.json` 的 update（source manual、announced true，上一次自动检查的 result / last_attempt / finished / error 原样）；之前有一次自动更新还没报的并成一次、announced 保持 false；没有新提交、`--dry-run`、被挡住、update_run 抛错都不写；上一次已经报过的不并；copy 模式 install 复制副本失败（clone 新了、副本标记还是旧的）不记、看板第二行没有"已更新"，接着重跑成功（clone 已是新的，副本换成新的）记旧副本版本→新版本、标题按这一段现算。更新通道（`tests/test_update.py` 的 `UpdateChannelTests`，远端初始提交是 `v0.1.0`）：没写通道时按 release 走（跟发布包，不碰 git，那一支的用例在 `tests/test_update_release.py`）；写了不认识的值报错、不 fetch、不快进，`--auto` 记 failed；main 通道 fetch 自动跟进 tag：远端新打的 tag 进了 clone（`--dry-run` 那次就带回来）、作者本地改过的同名 tag 不被盖、update 照常成功，`--dry-run` 的当前版本、已更新、已是最新都写版本号。
 
 只跑一个文件：`python3 selftest/run.py test_push`，或者 `python3 -m unittest discover -s selftest -p test_push.py -v`。只用标准库，不用装包。`selftest/` 下没有 `__init__.py`，入口就是上面这条，不要加 `-t .`；公共工具在 `selftest_support.py`（临时环境、执行 / 加载 `bin/drover`、假时钟和在进程里跑命令）、`selftest_fakes.py`（假 herdr、假测试工具，测联网重试的用例按需装的假 ssh）、`selftest_repos.py`（integrate / push 用的仓库布局）、`selftest_screens.py`（watch 用例的真实屏幕：确认弹框、正文引用、后台子 agent 的确认框、Claude Code 2.1.337 的接口错误行和滚出屏幕的确认框；启动弹窗用例的信任框，两个 Claude Code 版本的）、`selftest_vitest_samples.py`（vitest 4.1.7 的真实输出：describe 级套件失败、整个文件失败、一条用例两个 error、未处理错误、`--bail`；假 vitest 照它的结构打印）。`selftest/live_herdr.py` 不是用例（`run.py` 只收 `test*.py`）：它是给要真实 herdr server 的实测用的隔离环境，见下面"[要真实 herdr 的实测](#要真实-herdr-的实测)"。
 

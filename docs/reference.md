@@ -15,7 +15,7 @@
 | `rules` | 主会话读 drover 规则的改动，不用 `/clear`（[自动更新](auto-update.md)）：`AGENTS.md` 里的 drover 区块和主会话载入时的（`main-rules.json`）比，开头一句"从现在起以下面为准"，再是改动的行；`--full` 给整个区块。主会话读完记成载入时，最近一次自动更新标成已报；不是主会话跑的（同 `rollup` 按 `HERDR_PANE_ID` 认）照样输出、开头多一行说明，什么都不记。`--hook` 给 Claude Code 的 UserPromptSubmit hook 用（只在主会话里输出，退出码恒为 0）：规则变了输出改动；主会话的追踪没在跑（`watch --main` 的心跳 `main-watch-live.json` 停了 5 分钟、或写心跳的进程不在了）输出一句提醒，让它先用后台 Bash 挂上 `watch --main --until-event` 再处理这条消息，挂上之前每条消息都提醒；两样都有时规则在前 | 主会话 |
 | `oncall` | 飞书 oncall（[飞书 oncall](oncall.md)）：`pair` 发起扫码配对，输出里的 `link` 是配对链接（Mac 桌面没弹二维码时用飞书打开它），`--wait` 等到配上再自动发测试消息；`unpair` 解绑、`test` 发测试消息、`on` / `off` 开关（交给插件执行，立即返回，真实结果看 `herdr plugin log list --plugin com.codreamer.herdr.oncall --limit 5`）；`status` 看插件版本、开关、飞书配没配、poller、`drover.env`、主会话登记了没有、飞书 oncall 归属哪个 herdr（`plugin_status.owner`；归属的不是现在这个时 `hints` 里说明后果和怎么切过来），不打印密钥 | **你** |
 | `main-register` | 把当前会话在 herdr 里登记成主会话（改名为 `drover`）：已经是就什么都不做；别的 pane 已经登记了、自己叫别的名字、在编排者的 `orch` workspace 里都不改，报出原因。`--hook` 给 Claude Code 的 SessionStart hook 用（退出码恒为 0）：工作目录不是主工作台直接结束；登记上了在后台开看板 tab（和 `board --tab` 同一个结果，已有就复用；不等它，开失败不影响登记，输出追加进 `~/.drover/board-tab.log`）；只在一种情况下往会话里输出——工作目录是主工作台、终端是桌面版 Herdr 的，这时 stdout 是一个 JSON（`systemMessage` 给你看，`hookSpecificOutput.additionalContext` 进模型上下文，都是表格下面那句话），别的情况什么都不输出。认出主会话后记下载入时的规则（`main-rules.json`）、触发自动更新检查；登记上了写 `main-session.json`（`session_id`、`pane_id`、`source`，`rules --hook`、`watch --main`、`drover rollup` 用；Claude Code 不带 `--hook` 的兜底登记只在记的不是这个 pane 时补写，`session_id` 写 null） | 主会话（会话开始时）；你排障时手动跑 |
-| `update` | 更新 drover（[检查、更新、卸载](install.md#检查更新卸载)）：按安装记录找到 clone，fetch 上游只快进（`main` 通道顺带拿回上游历史上的 tag，本地已有的同名 tag 不动），按原来的 `--mode` / `--host` 重跑 install、再 `--check`，最后几行中文说更新到哪（新旧都写版本号，同看板第一行）、改了什么、下一步（规则变了就跑 `drover rules`）；本地有改动、分叉、连不上远端时什么都不改、退出码 1；跑着的版本真的换了时和自动更新一样记进 `auto-update.json`（看板第二行"drover 已更新 <旧>→<新>（时间，手动）"）。`--dry-run` 只 fetch、看有没有新版本，`--json` 输出 JSON；`--auto` 是后台的自动更新（[自动更新](auto-update.md)：无人值守、没新提交且这一版装好了才不重跑 install，没装好的每次检查都重跑，结果写 `auto-update.json`），一般不用手敲 | **你**、主会话；`--auto` 由主会话那边的命令在后台起 |
+| `update` | 更新 drover（[检查、更新、卸载](install.md#检查更新卸载)）。新版本从哪来按更新通道（[自动更新](auto-update.md#更新通道)）：默认的 `release` 通道查发布页上最新的版本，比装着的新就下载发布包、校验、解到 `~/.drover/releases/<版本>`，跑新包的 install（`~/.drover/pkg` 由它换过去），只留新装的和上一版；机器还是 git clone 装的就换成发布包（原来的 clone 不删）；`main` 通道（开发 drover 的人）按安装记录找到 clone，fetch 上游只快进（顺带拿回上游历史上的 tag，本地已有的同名 tag 不动），按原来的 `--mode` / `--host` 重跑 clone 里的 install。两个通道装完都再 `--check`，最后几行中文说更新到哪（新旧都写版本号，同看板第一行）、改了什么、下一步（规则变了就跑 `drover rules`）；发布页上还没有版本、连不上、校验不对、git clone 换不成发布包（有本地改动、不在发布的版本上），`main` 通道下本地有改动、分叉、连不上远端时什么都不改、退出码 1；跑着的版本真的换了时和自动更新一样记进 `auto-update.json`（看板第二行"drover 已更新 <旧>→<新>（时间，手动）"）。`--dry-run` 只看有没有新版本（`release` 通道只查发布页、不下载，`main` 通道只 fetch），`--json` 输出 JSON；`--auto` 是后台的自动更新（[自动更新](auto-update.md)：无人值守、没有新的可装且这一版装好了才不重跑 install，没装好的每次检查都重跑，结果写 `auto-update.json`），一般不用手敲 | **你**、主会话；`--auto` 由主会话那边的命令在后台起 |
 | `watch` | 追踪 agent 状态，变化时输出一行 `EVENT <名字> <状态> @<时间>`（编排者另有 `rollup:<状态>` 事件，rollup 按内容判断改没改）；`--once` 只查一次，`--until-event` 第一个事件就退出（启动时就有 `blocked` / `api-error` / `gone` 的输出完就退出）。`--main` 是主会话专用：不写名字就自动盯所有顶层编排者，只报要处理的事（未读的 rollup，编排者写完"完成"就退出了的也报；确认框、接口错误、意外退出、停住：显示状态是进行中或已转答复、编排者停着，和看板同一个判定），另外报 drover 自己的事（`drover updated(…)`、`drover update-blocked`、`drover update-unreachable(24h)`、`/clear` 之后的 `drover session-restarted`），报过的记在磁盘上，重挂不重报（rollup 仍未读、确认框还在的 10 分钟后再报），两个同时跑也只报一次；每轮写心跳 `main-watch-live.json`（看板靠它发现追踪断了）。`--main --wake` 给 Codex 主会话放在后台终端里用（Codex 的后台命令退出时不会叫醒对话）：一直跑着，有事件时除了输出，还经飞书插件的 `send-main.mjs` 把事件行送进主会话（`[看板] 追踪事件（不是用户的话，按"追踪与转达"逐行处理）：EVENT … @…；EVENT …`，主会话在忙、卡在确认框、有草稿时由插件排队）。起来后第一行是 `WATCHING pid=<pid>`（挂上了）、`WATCHING already pid=<pid>`（已经有一个在跑，这一条立刻退出，退出码 0）或 `WAKE-UNAVAILABLE <原因>`（插件没装或太旧、第一轮就送不进去，退出码 3）；之后送不进去每轮接着试，连着 60 秒不行也以退出码 3 退出。报了却没送进去的事件行记在 `main-wake-pending.json`，下一次 `watch --main`（带不带 `--wake`）先报它们；起这条命令的进程不在了就自己退出 | **你**、主会话、编排者 |
 | `history` | 按仓库列出历史派发记录（结论、未决、踩坑），`--grep` 摘出相关行 | **你**、编排者 |
 | `playbook` | 读团队 profile 和个人覆盖目录的规则：`general.md` 和每个 `--repo` 的 `repos/<仓库名>.md`，按层拼好；`--text` 只打印正文。配置了 profile 但目录不存在时报错 | **你**（看生效的规则）、编排者 |
@@ -40,7 +40,7 @@
 | `collect` | 复审结束后存档输出原文、关闭复审 pane | 编排者 |
 | `review-start` | （底层）只分屏启动只读 codex，不发 prompt；一般用 `review` | 很少用 |
 
-**在桌面版 Herdr 的终端里**：drover 只在命令行版 Herdr（<https://herdr.dev/tui>）里能用，不支持桌面版 Herdr。没有 `HERDR_ENV=1`、有 `HC_TERMINAL_ID` 的终端按桌面版算；两个都有，是在桌面版的终端里进了命令行版，按命令行版算。在这种终端里，下面几处原来的话换成同一句："这是桌面版 Herdr 的终端，drover 要在命令行版 Herdr（https://herdr.dev/tui）里用：在这个终端里运行 ~/.drover/bin/drover start，它会打开命令行版 Herdr、在主工作台（路径）起好主会话并把你带进去"；机器上还没有 `herdr` 命令时，先说照 <https://herdr.dev/tui/docs/install/> 装（或者重跑 `install.py` 时加 `--install-deps`）。
+**在桌面版 Herdr 的终端里**：drover 只在命令行版 Herdr（<https://herdr.dev/tui>）里能用，不支持桌面版 Herdr。没有 `HERDR_ENV=1`、有 `HC_TERMINAL_ID` 的终端按桌面版算；两个都有，是在桌面版的终端里进了命令行版，按命令行版算。在这种终端里，下面几处原来的话换成同一句："这是桌面版 Herdr 的终端，drover 要在命令行版 Herdr（https://herdr.dev/tui）里用：在这个终端里运行 ~/.drover/bin/drover start，它会打开命令行版 Herdr、在主工作台（路径）起好主会话并把你带进去"；机器上还没有 `herdr` 命令时，先说怎么办：用发布包装的，是重跑一遍 drover 的安装命令把自带的那份取回来（话里写着整条命令，带安装记录里的宿主）；从 git clone 装的，是照 <https://herdr.dev/tui/docs/install/> 装（或者重跑 `install.py` 时加 `--install-deps`）。
 
 - `preflight`、`main-register` 的"不在 Herdr 里"（`main-register` 的 `reason` 仍是 `not_in_herdr`）；`main-register --hook` 在主工作台里还会把这句话写进会话（见上表）；
 - `orch-start`、`agent-start`、`brief` 没给 `--kind`、又认不出调用方宿主时的报错（不再让加 `--kind`：加了也没有 pane 可起 agent；明确给了 `--kind` 的不拦）；
@@ -298,10 +298,14 @@ drover/
 │   ├── README.md                   # 三层关系、目录布局、怎么写新的团队 profile
 │   └── example/                    # 示例团队 profile（虚构的团队和仓库），照着写你自己的
 ├── third_party/ub-mode/            # Robert C. Martin 的 ub-mode 原文和许可证（MIT），编码规范的通用原则改编自它
+├── third_party/herdr/              # 发布包自带的 herdr：pin.json 钉版本、四个系统的下载地址和校验值；<版本>/ 是那一版的 LICENSE、THIRD-PARTY-NOTICES.txt
 ├── codex/skills/drover/SKILL.md    # Codex 的 $drover 技能：一层壳，让 codex 去读 flow/dispatch.md
 ├── hooks/cd_git_guard.py           # Claude Code 的 PreToolUse hook：拦下 cd <目录> && git …，提示改成 git -C（install 装进 ~/.claude/settings.json）
-├── install.sh                      # 一键安装入口：检查 git / python3，再把参数交给 install.py
-├── install.py                      # 安装脚本（Claude Code / Codex，link / copy；缺 herdr 时可以替你装；飞书 oncall 插件、主会话登记 hook）
+├── install.sh                      # 安装入口：curl … | sh 下载发布包（最新的，或 --version 指定的）、对校验值、解开，再交给包里的 install.py；
+│                                   #   clone 里直接跑时检查 git / python3 再交给旁边的 install.py；--print-latest、--fetch 给自动更新用
+├── install.py                      # 安装脚本（Claude Code / Codex；release（发布包）/ link / copy；核对、取回自带的 herdr，git clone 装时缺 herdr 可以替你装；飞书 oncall 插件、主会话登记 hook）
+├── scripts/pack.py                 # 打发布包：小包、四个系统的全包（带钉的 herdr）、install.sh、VERSION、SHA256SUMS（见 docs/development.md"怎么发版"）
+├── .github/workflows/release.yml   # 推 v* 的 tag 时在 GitHub 上跑 pack.py、建 Release、传附件
 ├── tests/                          # install.py、install.sh、cd+git hook 和 drover update 的测试
 ├── selftest/                       # bin/drover 的自测：假 herdr、本地裸仓库，不碰真实状态；run.py 并行跑全部自测（见 docs/development.md）
 ├── README.md                       # 首页：是什么、怎么装、怎么开始、主要概念
@@ -327,12 +331,16 @@ drover/
 
 ```
 ~/.drover/
-├── src/                                          # 默认的 clone 位置（clone 放在别处时没有这个目录）
-├── pkg -> <你的 clone>                           # link 模式软链到 clone；copy 模式下是副本，根目录有 .drover-copy 标记（记着 source、commit）
+├── releases/<版本>/                              # 解开的发布包（drover update 只留新装的和上一版；卸载时整个删）
+├── downloads/<版本>/                             # 下到一半的发布包（装成功后整个 downloads/ 删掉；卸载时删）
+├── pkg -> releases/<版本>                        # 正在用的那一版。从 git clone 装的（开发 drover）：link 模式软链到 clone；
+│                                                 #   copy 模式下是副本，根目录有 .drover-copy 标记（记着 source、commit）
 ├── bin/drover -> ~/.drover/pkg/bin/drover
 ├── config.json                                   # workspace、repo_dirs、profile、playbook_dirs、oncall
 ├── drover-install.json                           # 安装记录：宿主、新建的文件、加的规则和 hook、备份、飞书 oncall（--uninstall / --check 用）
 ├── oncall-images/                                # 飞书里发给主会话的图片（飞书 oncall 插件存的，7 天后自动删；卸载时保留）
+├── tools/herdr/                                  # 发布包自带的 herdr（见 docs/install.md"自带的 herdr"，卸载时留着）：<版本>/herdr 是程序文件，
+│                                                 #   bin/herdr 是正在用的那一份（软链 → ../<版本>/herdr）
 ├── tools/                                        # 验收工具（见 docs/quality-tools.md，卸载时删）：crapper/、dryer/（钉提交的 clone + .venv）、grammars/（tree-sitter 语法包）；
 │                                                 #   本机没有 Python 3.11+ 时还有 python/（uv 装的），没有 uv 时还有 bin/uv
 └── backups/codex-skills/                         # Codex 技能目录的备份（有替换时才有）

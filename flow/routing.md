@@ -36,7 +36,7 @@
     - 原因：凭推断回答外部平台的行为、再问用户要不要查，等于把没核实的结论交给用户；这类问题查几次官方文档往往就有答案。
   - 查进度、审核和转达；
   - 本机配置的一两处小改，比如改一行设置、更新一条记忆。
-  - 用户说"更新 drover"：跑 `~/.drover/bin/drover update`，把结果和下一步用一两句转告；输出说路由规则（AGENTS.md 里的 drover 区块）变了的，跑 `~/.drover/bin/drover rules` 读入新规则，不用 `/clear`。平时不用手动跑：主会话活着时 drover 每 30 分钟在后台自动检查、能快进就装（见"追踪与转达"里 `drover updated` 那条）；在 `~/.drover/config.json` 写 `"auto_update": false` 可以关掉。
+  - 用户说"更新 drover"：跑 `~/.drover/bin/drover update`，把结果和下一步用一两句转告；输出说路由规则（AGENTS.md 里的 drover 区块）变了的，跑 `~/.drover/bin/drover rules` 读入新规则，不用 `/clear`。平时不用手动跑：主会话活着时 drover 每 30 分钟在后台自动检查、有新版本就装（见"追踪与转达"里 `drover updated` 那条）；在 `~/.drover/config.json` 写 `"auto_update": false` 可以关掉。
   - 判断标准：预计要读 3 个以上文件、调用 5 次以上工具、跨仓库，或者要和用户来回好几轮的，就派发。
   - 原因：线上排查、出优化方案这类活在主会话里做，会把上下文撑大，违背主会话只做路由的原则。
 - **拿不准属于哪类**：默认派发，用一句话说明为什么派发，不用停下来等确认。用户说"直接改""在这里改"才直接做；说"派发"就派发。
@@ -55,7 +55,7 @@
   - `herdr unreachable`：herdr 连不上（`--until-event` 时 watch 以退出码 1 退出）。跑 `~/.drover/bin/drover preflight`：herdr server 还在跑就再挂；报 herdr server 没在运行，就告诉用户，先不挂。
   - 编排者名那一栏是 `drover` 的事件是 drover 自己的（不是哪个任务的）。自动更新的三种都只给用户一行，在终端里说，不加 `【转达】`、不推手机：
     - `drover updated(<a>..<b>)` 或 `drover updated(<a>..<b>) rules`：drover 在后台自动更新了。跑 `~/.drover/bin/drover rules`：它输出主会话规则这次改了什么，并说明以它为准、替换你上下文里 AGENTS.md drover 区块的旧版本；从这一刻起就按新规则做，不用 `/clear`。再跑一次 `~/.drover/bin/drover board --tab`（看板 tab 里的旧进程换成新代码；新代码之后会自己换）：返回 `restarted: true` 就是重启过了，报主会话没登记就跳过。再给用户一行："drover 自动更新到 <b>（N 个提交：…）；新规则已经读入，不用 /clear"；没带 `rules` 的，就只说更新到哪了。然后照常重挂 watch。
-    - `drover update-blocked`：自动更新被挡住了，比如 clone 里有本地改动、和上游分叉了。跑 `~/.drover/bin/drover board`，看第一行下面那行原因，给用户一行："drover 自动更新暂停：<原因>，处理完会自动恢复"；那行写的是装失败（下次自动检查重试）的，给用户一行："drover 自动更新装失败：<原因>，下次自动检查会重试"。同一个原因 drover 只报一次。
+    - `drover update-blocked`：自动更新被挡住了，比如发布页上还没有发布的版本、下载的包校验值对不上；从 git clone 装的机器还有 clone 里有本地改动、和上游分叉了。跑 `~/.drover/bin/drover board`，看第一行下面那行原因，给用户一行："drover 自动更新暂停：<原因>，处理完会自动恢复"；那行写的是装失败（下次自动检查重试）的，给用户一行："drover 自动更新装失败：<原因>，下次自动检查会重试"。同一个原因 drover 只报一次。
     - `drover update-unreachable(24h)`：连续 24 小时连不上更新源（网络、代理或认证）。给用户一行："drover 一天没连上更新源，检查网络后会自动恢复"。
     - `drover session-restarted`（Claude Code）：主会话 `/clear`（或者新开会话）之后，之前挂着的后台 watch 叫醒了你。照"宿主差异 / Claude Code"里"会话刚开始"的步骤接上：`board --tab` 会复用，`board` 最底下"主会话在处理"那一行列的先处理，重新挂 watch，用一两句话告诉用户现在有哪些任务、各自在等谁。不等用户先发消息。`main-register` 由 SessionStart hook 做过了，这里不用再跑；跑了返回 `already` 也没关系。
   - 被叫醒了却没有要处理的事（只有 `EVENT timeout`，或者只是后台命令要重挂）：只重挂，不输出文字，也不加 `【转达】`。
