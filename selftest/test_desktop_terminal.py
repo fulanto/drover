@@ -2,10 +2,12 @@
 
 命令行版 Herdr 给每个 pane 设 HERDR_ENV=1；桌面版 Herdr（herdr-core）不设，给每个终端设 HC_TERMINAL_ID。drover 只在命令行版
 里能用：没有 HERDR_ENV=1、有 HC_TERMINAL_ID 就是桌面版的终端，原来说"不在 Herdr 里""认不出调用方""herdr 连不上"的几处改成
-说明这是桌面版 Herdr 的终端、drover 要在命令行版 Herdr 里用、在这个终端里输入 herdr 进去、再 cd 到主工作台启动 claude / codex。
-两个变量都有（在桌面版终端里进了命令行版）按命令行版算。
+说明这是桌面版 Herdr 的终端、drover 要在命令行版 Herdr 里用、在这个终端里运行启动命令（START_CMD）就进去了：它打开命令行版
+Herdr、在主工作台起好主会话。不再教人自己输入 herdr、cd、启动 claude / codex。两个变量都有（在桌面版终端里进了命令行版）按
+命令行版算。
 
-每一处都配一条普通终端（两个变量都没有）的对照：原来的话一字不变。main-register 和它的 --hook 在 test_main_register.py。
+每一处都配一条普通终端（两个变量都没有）的对照：原来的话一字不变（preflight 那句也改成了启动命令）。main-register 和它的
+--hook 在 test_main_register.py。
 """
 
 from __future__ import annotations
@@ -16,7 +18,11 @@ import unittest
 from selftest_support import DroverTestCase
 
 DESKTOP = {"HC_TERMINAL_ID": "t1"}
-PHRASES = ("这是桌面版 Herdr 的终端", "命令行版 Herdr", "输入 herdr", "cd 到主工作台")
+# 开主会话的命令（bin/drover 的 START_CMD）：提示里给的是完整路径，~/.drover/bin 不在 PATH 上的终端里也能敲。
+START_CMD = "~/.drover/bin/drover start"
+PHRASES = ("这是桌面版 Herdr 的终端", "命令行版 Herdr", f"运行 {START_CMD}")
+# 以前教人手动做的那几步：有了启动命令之后哪句话里都不该再出现。
+MANUAL_STEPS = ("输入 herdr", "cd 到主工作台", "启动 claude 或 codex")
 NO_CALLER = "认不出调用方的宿主（不在 Herdr 的 pane 里，或这个 pane 里没有 claude / codex agent）"
 UNREACHABLE = "herdr 连不上（herdr agent list 失败）"
 TASK = "### 背景\n测试用。\n\n### 要做的\n什么都不做。\n\n### 不做\n不改任何文件。\n"
@@ -29,17 +35,19 @@ class DesktopTerminalTests(DroverTestCase):
         return tuple(self.drover_json(*args, rc=1, env=env)["error"] for env in ({}, DESKTOP))
 
     def assert_desktop(self, text: str, *absent: str) -> None:
-        """text 是桌面版终端里的那句话：该说的都说了，absent（原来的话）一个都没有；整句在一行里。"""
+        """text 是桌面版终端里的那句话：该说的都说了，absent（原来的话）和手动开主会话的那几步一个都没有；整句在一行里。"""
         for phrase in PHRASES:
             self.assertIn(phrase, text)
-        for phrase in absent:
+        for phrase in (*absent, *MANUAL_STEPS):
             self.assertNotIn(phrase, text)
         self.assertNotIn("\n", text.rstrip("\n"))
 
     def test_preflight(self) -> None:
-        """preflight：普通终端照旧说不在 Herdr 中；桌面版终端说明是桌面版的终端；HERDR_ENV=1 也在时按命令行版往下查"""
+        """preflight：普通终端说不在 Herdr 中、用启动命令开主会话；桌面版终端说明是桌面版的终端；HERDR_ENV=1 也在时按
+        命令行版往下查"""
         plain, desktop = self.both("preflight")
-        self.assertEqual(plain, "不在 Herdr 中（HERDR_ENV 不是 1），无法派发。请在 Herdr 管理的 pane 里运行。")
+        self.assertEqual(plain, f"不在 Herdr 中（HERDR_ENV 不是 1），无法派发。在终端里运行 {START_CMD} 开主会话"
+                                "（已经开着的会直接接进去），在主会话里再派发。")
         self.assert_desktop(desktop, "不在 Herdr 中")
         inside = self.drover("preflight", rc=None, env={**DESKTOP, "HERDR_ENV": "1"})
         self.assertNotIn("桌面版", inside.stdout)

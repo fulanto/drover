@@ -37,6 +37,13 @@ APP_DIRS_ENV = "DROVER_HERDR_APP_DIRS"  # install 认桌面版 Herdr 时代替 /
 HERDR_OFFICIAL = "curl -fsSL https://herdr.dev/install.sh | sh"
 CLAUDE_OFFICIAL = "curl -fsSL https://claude.ai/install.sh | bash"
 CODEX_OFFICIAL = "curl -fsSL https://chatgpt.com/codex/install.sh | sh"
+# 开主会话的命令（install.py 的 START_CMD / START_SHORT）：完整路径在哪个终端里都能敲，短的要 ~/.drover/bin 在 PATH 上。
+START_CMD = "~/.drover/bin/drover start"
+START_SHORT = "drover start"
+DROVER_BIN_EXPORT = 'export PATH="$HOME/.drover/bin:$PATH"'
+# 交互终端里正式安装前的那一问，两种问法各自的话（互不出现在对方里）：有要装的问"装"；这次要问的只有 PATH 那一段问"加"。
+DEPS_ASK = ("这次要往 ~/.drover 以外装这几样", "官方安装脚本，都装在你的家目录", "现在装吗？[Y/n]")
+PATH_ONLY_ASK = ("这次不装东西，只有一处要改：往 ~/.zshrc 末尾加一段带 drover 标记的 PATH", "现在加吗？[Y/n]")
 BEGIN = "<!-- drover:routing:begin -->"
 END = "<!-- drover:routing:end -->"
 FAKE_SKILL = "---\nname: herdr\ndescription: fake herdr skill for tests\n---\n\n# herdr（测试用的假技能）\n"
@@ -233,8 +240,12 @@ class InstallTestBase(unittest.TestCase):
                                  "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "DROVER_STATE_DIR", QUALITY_SOURCE_ENV,
                                  UV_INSTALLER_ENV, "CODEX_INSTALL_DIR", "NVM_DIR", "ZDOTDIR", *DEP_INSTALLER_ENVS.values())}
         # SHELL 定成 zsh：install 按它选往哪个 shell 启动文件加 PATH（临时 HOME 下的 ~/.zshrc），不随跑测试的机器变。
-        self.env.update(HOME=str(self.home), PATH=f"{self.fakebin}{os.pathsep}{os.environ.get('PATH', '')}",
-                        PYTHONDONTWRITEBYTECODE="1", SHELL="/bin/zsh")
+        # ~/.drover/bin（drover 命令所在的目录）默认算已经在 PATH 上：不相干的用例不用每次过"要不要把它加进 PATH"。它不在
+        # PATH 上的情形由 DroverBinPathTests 测；缺依赖的那几组（NoHerdrBase、ExternalDepsTests）的 PATH 是从真实环境另拼的，
+        # 里面本来就没有它。
+        self.env.update(HOME=str(self.home), PYTHONDONTWRITEBYTECODE="1", SHELL="/bin/zsh",
+                        PATH=os.pathsep.join([str(self.fakebin), str(self.home / ".drover" / "bin"),
+                                              os.environ.get("PATH", "")]))
         # 保险：默认把 herdr、uv、claude / codex、Node 的安装命令换成"禁止安装"，哪个用例意外触发安装都会记下来、用例报错，
         # 绝不联网。
         self.forbidden_log = self.tmp / "forbidden-installer.log"
@@ -503,6 +514,10 @@ class LinkInstallTests(InstallTestBase):
         p = self.run_install("--host", "codex", *self.ws_args(), env=env)
         self.assertIn("danger-full-access", p.stdout)  # 沙箱只提示
         self.assertIn("sandbox_mode = workspace-write", p.stdout)
+        # 提示说准谁要管：启动命令开的 Codex 主会话自带这个参数，自己敲 codex 开主会话的才要自己带（或改 config.toml）
+        self.assertIn(f"用 {START_SHORT} 开的 Codex 主会话、orch-start 起的编排者都自带 -s danger-full-access", p.stdout)
+        self.assertIn(f"不经 {START_SHORT}、自己敲 codex 开主会话的才要自己带", p.stdout)
+        self.assertNotIn("要在 Codex 里跑主会话，把 config.toml", p.stdout)
 
         self.assert_link(codex_home / "skills" / "drover", self.pkg_dir / "codex" / "skills" / "drover")
         self.assertTrue((codex_home / "skills" / "drover" / "SKILL.md").is_file())
@@ -1525,8 +1540,9 @@ class MissingHerdrTests(NoHerdrBase):
         self.assertEqual(self.claude_skill.read_text(), FAKE_SKILL)
         self.assert_link(self.codex / "skills" / "herdr", self.claude / "skills" / "herdr")
         joined = "\n".join(out["next_steps"])
-        self.assertIn("开一个新终端（让 PATH 生效", joined)  # ~/.local/bin 不在 PATH 里：drover 加进了 ~/.zshrc
-        self.assertIn("在 Herdr 里开主会话", joined)
+        # ~/.local/bin、~/.drover/bin 都不在 PATH 里：drover 加进了 ~/.zshrc，新终端里直接敲短的那条
+        self.assertIn("1. 开主会话：开一个新终端（让 PATH 生效：drover 把 ~/.local/bin、~/.drover/bin 加进了 ~/.zshrc），"
+                      f"运行 {START_SHORT}", joined)
         self.assertEqual((self.home / ".zshrc").read_text().count("# >>> drover PATH >>>"), 1)
         # 再跑一次：herdr 已经在官方安装目录里，不再装
         again = self.install_json("--host", "both", *self.ws_args(), env=self.env_with_installer())
@@ -1600,14 +1616,15 @@ class MissingHerdrTests(NoHerdrBase):
         self.assertEqual(rc, 0, text[-800:])
         self.assertEqual(self.installer_log.read_text().count("fake-installer"), 1)
         self.assertIn("integration install claude", self.herdr_calls())
-        self.assertIn("在 Herdr 里开主会话", text)
+        self.assertIn("开主会话：开一个新终端（让 PATH 生效", text)
+        self.assertIn(f"运行 {START_SHORT}", text)
 
 
 # ---------------------------------------------------------------- 机器上已经有桌面版 Herdr
 
 
 # 认出桌面版时三处（计划里"herdr 命令"的现状、"下一步"、--check 依赖栏 herdr 那一行）都要有的两句。
-DESKTOP_WORDS = ("命令行版 herdr（官网叫 Herdr TUI）", "在终端里输入 herdr，不是打开桌面应用")
+DESKTOP_WORDS = ("命令行版 herdr（官网叫 Herdr TUI）", f"在终端里运行 {START_CMD}，不是打开桌面应用")
 
 
 class DesktopHerdrTests(NoHerdrBase):
@@ -1633,7 +1650,7 @@ class DesktopHerdrTests(NoHerdrBase):
 
     def test_plan_next_steps_and_check_say_which_herdr(self) -> None:
         """只有桌面版、没有 herdr 命令：dry-run 的计划、--check、装完的"下一步"都写明 drover 用的是命令行版、要另装一份、
-        在终端里输入 herdr；说明写在"现状"里，不进提示。装上以后重跑和 --check 照样说明，不再说"另装"。"""
+        开主会话是在终端里运行启动命令；说明写在"现状"里，不进提示。装上以后重跑和 --check 照样说明，不再说"另装"。"""
         self.put_linux_app()
         plan = self.install_json("--dry-run", "--install-deps", "--host", "claude", *self.ws_args(), env=self.official_env())
         herdr = self.step(plan, "herdr")
@@ -1686,18 +1703,44 @@ class DesktopHerdrTests(NoHerdrBase):
         self.assertEqual(self.plan_state(self.official_env()), "没装（PATH 和官方安装目录里都没有）")
         out = self.install_json("--host", "claude", *self.ws_args())
         self.assertEqual(self.step(out, "herdr")["state"], "已装")
-        self.assertEqual(out["next_steps"][1], "  1. 打开 Herdr：终端里运行 herdr")
+        self.assertEqual(out["next_steps"][1], f"  1. 开主会话：在终端里运行 {START_SHORT}")
         text = self.run_install("--check").stdout
         self.assertNotIn("桌面", "\n".join(out["next_steps"]) + text)
         self.assertNotIn("      提示：", text.split("安装状态：")[0])
         self.assertIsNone([d for d in self.install_json("--check")["deps"] if d["name"] == "herdr"][0]["note"])
 
-    def test_next_steps_cover_first_run_dialogs(self) -> None:
-        """"下一步"对所有人都写：herdr 第一次启动的两个框（欢迎框回车、设置框 Esc），信任框先看选中的是哪一项、
-        不是 Yes 就按 ↓（直接回车可能选的是 No）"""
-        joined = "\n".join(self.install_json("--host", "claude", *self.ws_args())["next_steps"])
-        for words in ("欢迎框（按回车）", "设置框（按 Esc 关掉）", "是否信任这个文件夹", "按 ↓", "直接回车"):
+    def test_next_steps_say_what_start_does_and_what_is_left_to_you(self) -> None:
+        """"下一步"对所有人都写：启动命令替你做什么（开 Herdr、在主工作台起主会话、批信任框、接进去），和省不掉、要你自己
+        做的几步（第一次登录、MCP 之类的弹窗、怎么离开、下次怎么回来）。以前手动做的那几步（过 herdr 的欢迎框和设置框、
+        cd、自己启动 claude、自己选信任框）不再写"""
+        # 只装了一个宿主：只说它的登录，不提另一个
+        claude = "\n".join(self.install_json("--host", "claude", *self.ws_args())["next_steps"])
+        self.assertIn("在主工作台 ~/ws 起好 claude 主会话、", claude)
+        self.assertIn("claude 第一次启动按浏览器提示登录", claude)
+        self.assertNotIn("codex", claude.lower())
+        self.assertNotIn("问你", claude)  # 只装了一个：启动命令不问
+        # 两个都装了（安装记录里以前装过的也算）：启动命令先问起哪个、选了才起，不替你选；写出不想被问时怎么带 --kind
+        steps = self.install_json("--host", "codex")["next_steps"]
+        joined = "\n".join(steps)
+        for words in ("问你这次主会话起 Claude Code 还是 Codex", "照提示选，选了才起",
+                      f"不想被问就敲 {START_SHORT} --kind claude 或 {START_SHORT} --kind codex",
+                      "在主工作台 ~/ws 起好你选的那个", "选 Codex 时它替你带上 -s danger-full-access",
+                      "是否信任这个文件夹", "已经开着就直接接进去，不问",
+                      "claude 第一次启动按浏览器提示登录", "先 codex login", "MCP 之类的其他弹窗", "自己点掉",
+                      "ctrl+b 再按 q", f"下次回来还是敲 {START_SHORT}"):
             self.assertIn(words, joined)
+        for words in ("欢迎框", "设置框", "cd ", "按 ↓", "运行 herdr", "输入 herdr"):
+            self.assertNotIn(words, joined)
+        does = next(line for line in steps if "它会把 Herdr 开起来" in line)  # 起哪个不替你定：没有"默认"，也不写死 claude
+        for words in ("默认", "起好 claude 主会话", "要用 Codex 就敲"):
+            self.assertNotIn(words, does)
+
+    def test_next_steps_single_codex_host_is_started_without_asking(self) -> None:
+        """只装了 Codex：启动命令不问，直接起 codex 主会话，写明它替你带上沙箱参数"""
+        steps = "\n".join(self.install_json("--host", "codex", *self.ws_args())["next_steps"])
+        self.assertIn("在主工作台 ~/ws 起好 codex 主会话（它替你带上 -s danger-full-access）、", steps)
+        self.assertNotIn("问你", steps)
+        self.assertNotIn("--kind", steps)
 
 
 # ---------------------------------------------------------------- 缺依赖：claude / codex 没装
@@ -1827,10 +1870,11 @@ class ExternalDepsTests(InstallTestBase):
             self.assertIn("直接执行（--install-deps）", step["action"])
             for part in (*parts, "不用 sudo"):
                 self.assertIn(part, step["action"], key)
-        path_step = self.step(out, "shell-path")  # 改哪个文件、加哪几行都写清
+        path_step = self.step(out, "shell-path")  # 改哪个文件、加哪几行都写清；drover 自己的入口目录也在同一段里
         self.assertEqual((path_step["path"], path_step["changes"]), ("~/.zshrc", True))
         for part in ("往 ~/.zshrc 末尾加一段带 drover 标记的 PATH", "# >>> drover PATH >>>", "# <<< drover PATH <<<",
                      'case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac',
+                     f'case ":$PATH:" in *":$HOME/.drover/bin:"*) ;; *) {DROVER_BIN_EXPORT} ;; esac',
                      "--uninstall 会删掉这一段"):
             self.assertIn(part, path_step["action"])
         self.assertIn("nvm install 22", self.step(out, "oncall-node")["action"])
@@ -1882,7 +1926,8 @@ class ExternalDepsTests(InstallTestBase):
         self.assertEqual(self.load(self.state)["path_block"], str(self.zshrc))
         self.assertEqual(self.zshrc.read_text().count("# >>> drover PATH >>>"), 1)
         joined = "\n".join(out["next_steps"])
-        self.assertIn("1. 开一个新终端（让 PATH 生效：drover 把 ~/.local/bin 加进了 ~/.zshrc），运行 herdr", joined)
+        self.assertIn("1. 开主会话：开一个新终端（让 PATH 生效：drover 把 ~/.local/bin、~/.drover/bin 加进了 ~/.zshrc），"
+                      f"运行 {START_SHORT}", joined)
         self.assertNotIn("export PATH=", joined)  # 不用新手自己改 shell 配置
         self.assertIn("先 codex login", joined)
         self.assertIn("ctrl+b 再按 q", joined)
@@ -1903,9 +1948,13 @@ class ExternalDepsTests(InstallTestBase):
                                           [(b"[Y/n]", answer)])
         self.assertTrue(answered, f"没看到提问：{text[-500:]}")
         self.assertEqual(text.count("[Y/n]"), 1, text[-2000:])  # 一句问完
-        for line in ("  - PATH：往 ~/.zshrc 末尾加一段带 drover 标记的 PATH", "  - herdr：sh '", "  - Claude Code：sh '",
+        # 有要装的：问的是"装"，PATH 那一段和要装的几样列在一起（只有 PATH 一项时的另一种问法见 PATH_ONLY_ASK）
+        for line in ("这次要往 ~/.drover 以外装这几样（官方安装脚本，都装在你的家目录）：", "现在装吗？[Y/n]",
+                     "  - PATH：往 ~/.zshrc 末尾加一段带 drover 标记的 PATH", "  - herdr：sh '", "  - Claude Code：sh '",
                      "  - Codex CLI：sh '"):
             self.assertIn(line, text)
+        for words in PATH_ONLY_ASK:
+            self.assertNotIn(words, text)
         self.assertLess(text.index("  - PATH："), text.index("  - herdr："))  # 列的顺序跟着计划走
         return rc, text
 
@@ -1929,7 +1978,7 @@ class ExternalDepsTests(InstallTestBase):
         self.assertEqual(self.installed(), ["herdr", "claude", "codex"])
         self.assertIn("# >>> drover PATH >>>", self.zshrc.read_text())
         self.assertIn("开一个新终端（让 PATH 生效", text)
-        self.assertIn("在 Herdr 里开主会话", text)
+        self.assertIn(f"运行 {START_SHORT}", text)
 
     def test_only_selected_host_cli(self) -> None:
         """--host claude：claude、codex 都没装，只装 claude"""
@@ -2017,14 +2066,14 @@ class ExternalDepsTests(InstallTestBase):
         self.assertEqual(self.zshrc.read_text(), original + "export EDITOR=vim\n")
 
     def test_path_already_on_path_not_written(self) -> None:
-        """~/.local/bin 已在 PATH 里：不写 shell 配置，"下一步"直接运行 herdr"""
+        """~/.local/bin、~/.drover/bin 都已在 PATH 里：不写 shell 配置，"下一步"直接敲短的那条启动命令"""
         env = self.env_with()
-        env["PATH"] = os.pathsep.join([str(self.local_bin), env["PATH"]])
+        env["PATH"] = os.pathsep.join([str(self.local_bin), str(self.state_home / "bin"), env["PATH"]])
         out = self.install_json("--install-deps", "--host", "claude", *self.ws_args(), env=env)
         self.assertTrue(out["ok"])
         self.assertIn("不用加", self.step(out, "shell-path")["state"])
         self.assertFalse(self.zshrc.exists())
-        self.assertIn("1. 打开 Herdr：终端里运行 herdr", "\n".join(out["next_steps"]))
+        self.assertIn(f"1. 开主会话：在终端里运行 {START_SHORT}", "\n".join(out["next_steps"]))
         self.assertNotIn("path_block", self.load(self.state))
 
     def test_later_installers_see_dir_on_path(self) -> None:
@@ -2036,19 +2085,41 @@ class ExternalDepsTests(InstallTestBase):
                 self.assertIn(f"PATH={self.local_bin}{os.pathsep}", line)
         self.assertFalse((self.home / ".zprofile").exists())
 
-    def test_existing_tools_off_path_only_need_path(self) -> None:
-        """herdr、claude 早就在 ~/.local/bin、只是不在 PATH 里：不重装，只加 PATH（同一次同意）"""
+    def put_tools_in_local_bin(self) -> None:
+        """herdr、claude 早就装在 ~/.local/bin，这个目录不在 PATH 里。"""
         self.local_bin.mkdir(parents=True)
         os.symlink(self.fakebin / "herdr", self.local_bin / "herdr")
         (self.local_bin / "claude").write_text("#!/bin/sh\nexit 0\n")
         (self.local_bin / "claude").chmod(0o755)
+
+    def test_only_path_to_ask_says_what_breaks_without_it(self) -> None:
+        """herdr、claude 早就装了、只是目录不在 PATH 里：交互终端里这次要问的只有 PATH 这一项，问的是"加"不是"装"；照实说
+        加了以后找得到这几个命令，不加的话 drover 在 Herdr 里按名字调用它们会报找不到"""
+        self.put_tools_in_local_bin()
+        rc, text, answered = self.pty_run([sys.executable, str(INSTALL), "--host", "claude", *self.ws_args()],
+                                          self.env_with(), [(b"[Y/n]", "n")])
+        self.assertEqual((rc, answered), (0, 1), text[-1500:])
+        for words in (*PATH_ONLY_ASK, f"  加了以后：新开的终端里找得到 herdr、claude / codex、能直接敲 {START_SHORT}",
+                      "  不加：drover 在 Herdr 里按名字调用 herdr、claude / codex 会报找不到，得自己把目录加进 PATH"):
+            self.assertIn(words, text)
+        for words in DEPS_ASK:
+            self.assertNotIn(words, text)
+        self.assertEqual(self.installed(), [])
+        self.assertFalse(self.zshrc.exists())
+
+    def test_existing_tools_off_path_only_need_path(self) -> None:
+        """herdr、claude 早就在 ~/.local/bin、只是不在 PATH 里：不重装，只加 PATH（同一次同意）"""
+        self.put_tools_in_local_bin()
         out = self.install_json("--host", "claude", *self.ws_args(), env=self.env_with())  # 非交互、不带 flag：只提示
         step = self.step(out, "shell-path")
         self.assertEqual((step["changes"], step["level"]), (False, "warn"))
         self.assertIn("重跑时加 --install-deps 会往 ~/.zshrc 末尾加", step["action"])
         self.assertIn('export PATH="$HOME/.local/bin:$PATH"', step["note"])
         self.assertFalse(self.zshrc.exists())
-        self.assertIn("终端里运行 ~/.local/bin/herdr", "\n".join(out["next_steps"]))  # 没加：照旧给完整路径和手动写法
+        # 没加：herdr、claude 不在这个终端的 PATH 上，启动命令在这里起不来——先自己加 PATH（两个目录一起）、开新终端再敲
+        joined = "\n".join(out["next_steps"])
+        self.assertIn(f'1. 开主会话：先把 export PATH="$HOME/.local/bin:$PATH"、{DROVER_BIN_EXPORT} 写进 ~/.zshrc', joined)
+        self.assertIn(f"再运行 {START_SHORT}", joined)
         out = self.install_json("--install-deps", "--host", "claude", env=self.env_with())
         self.assertEqual(self.installed(), [])
         self.assertTrue(self.step(out, "shell-path")["result"].startswith("完成"))
@@ -2081,6 +2152,130 @@ class ExternalDepsTests(InstallTestBase):
         fish = path_step(SHELL="/opt/homebrew/bin/fish")
         self.assertEqual((fish["changes"], fish["level"]), (False, "warn"))
         self.assertIn("认不出你的 shell", fish["action"])
+
+
+# ---------------------------------------------------------------- PATH：drover 自己的入口目录（~/.drover/bin）
+
+
+class DroverBinPathTests(InstallTestBase):
+    """herdr、claude 都在 PATH 上，只有 ~/.drover/bin（drover 命令所在的目录）不在：已经装过 drover 的机器、和大多数第一次装的
+    机器都是这样。加不加沿用装依赖的那一次同意（交互终端问一句、--install-deps 直接加、非交互只提示）。它单独缺不算警告：
+    完整路径照样能用，所以非交互重跑（drover update 就是这样跑 install 的）和 --check 的退出码、结论都和它在 PATH 上时一样。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.zshrc = self.home / ".zshrc"
+        dirs = [d for d in self.env["PATH"].split(os.pathsep) if d != str(self.state_home / "bin")]
+        self.off_env = dict(self.env, PATH=os.pathsep.join(dirs))
+
+    def ask(self, answer: str) -> tuple:
+        """交互终端里装一次（~/.drover/bin 不在 PATH 上）：只问一句，问的就是 PATH 那一段。"""
+        rc, text, answered = self.pty_run([sys.executable, str(INSTALL), "--host", "claude", *self.ws_args()], self.off_env,
+                                          [(b"[Y/n]", answer)])
+        self.assertTrue(answered, f"没看到提问：{text[-500:]}")
+        self.assertEqual(text.count("[Y/n]"), 1, text[-2000:])
+        # 这一问不装东西：照实说往哪个文件加一段、加了以后新开的终端里能直接敲启动命令、不加也能用完整路径
+        for words in (*PATH_ONLY_ASK, f"  加了以后：新开的终端里能直接敲 {START_SHORT}",
+                      f"  不加：也能用，{START_SHORT} 敲完整路径 {START_CMD}"):
+            self.assertIn(words, text)
+        for words in DEPS_ASK:
+            self.assertNotIn(words, text)
+        return rc, text
+
+    def test_interactive_yes_adds_it(self) -> None:
+        """交互终端里同意（直接回车）：往 ~/.zshrc 加带标记的那一段，里面只有 ~/.drover/bin；"下一步"给完整路径（这个终端的
+        PATH 还没生效），并说明新开的终端里直接敲短的；新开的 shell 读了这个文件就找得到 drover"""
+        rc, text = self.ask("")
+        self.assertEqual(rc, 0, text[-1500:])
+        block = self.zshrc.read_text()
+        self.assertEqual(block.count("# >>> drover PATH >>>"), 1)
+        self.assertIn(DROVER_BIN_EXPORT, block)
+        self.assertNotIn(".local/bin", block)  # 别的目录都在 PATH 上，不多加
+        self.assertEqual(self.load(self.state)["path_block"], str(self.zshrc))
+        self.assertIn(f"1. 开主会话：在终端里运行 {START_CMD}（这个终端的 PATH 还没生效，先用完整路径；drover 把 ~/.drover/bin "
+                      f"加进了 ~/.zshrc，新开的终端里直接敲 {START_SHORT}）", text)
+        p = subprocess.run(["/bin/sh", "-c", f". '{self.zshrc}'; command -v drover"],
+                           env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.stdout.strip(), str(self.bin), p.stderr)
+
+    def test_interactive_no_leaves_rc_alone(self) -> None:
+        """交互终端里答 n：不写 shell 配置、也不先备份；只记警告，退出码还是 0；"下一步"给完整路径和自己加的写法"""
+        self.zshrc.write_text("# 原来的\n")
+        rc, text = self.ask("n")
+        self.assertEqual(rc, 0, text[-1500:])
+        self.assertIn("你选了不加", text)
+        self.assertEqual(self.zshrc.read_text(), "# 原来的\n")
+        self.assertEqual(self.backups(self.home, ".zshrc"), [])
+        self.assertIn(f"1. 开主会话：在终端里运行 {START_CMD}", text)
+        self.assertIn(f"想直接敲 {START_SHORT}：把 {DROVER_BIN_EXPORT} 写进 ~/.zshrc", text)
+
+    def test_non_interactive_only_hints(self) -> None:
+        """非交互、不带 --install-deps（agent 的 shell、drover update）：不写 shell 配置，只在这一项的现状、动作和"下一步"里说；
+        不算警告，也不进提示（notes）"""
+        out = self.install_json("--host", "claude", *self.ws_args(), env=self.off_env)
+        self.assertTrue(out["ok"])
+        step = self.step(out, "shell-path")
+        self.assertEqual((step["changes"], step["level"], step["note"]), (False, "ok", ""))
+        self.assertIn("~/.drover/bin 不在 PATH 里", step["state"])
+        self.assertIn(START_CMD, step["state"])  # 完整路径照样能用
+        self.assertIn("重跑时加 --install-deps 会往 ~/.zshrc 末尾加", step["action"])
+        self.assertIn(DROVER_BIN_EXPORT, step["action"])
+        self.assertFalse([n for n in out["notes"] if "PATH" in n], out["notes"])
+        self.assertFalse(self.zshrc.exists())
+        self.assertNotIn("path_block", self.load(self.state))
+        self.assertEqual(out["next_steps"][1], f"  1. 开主会话：在终端里运行 {START_CMD}")
+        self.assertIn(f"     想直接敲 {START_SHORT}：把 {DROVER_BIN_EXPORT} 写进 ~/.zshrc（bash 用 ~/.bashrc），开一个新终端",
+                      out["next_steps"])
+
+    def test_on_path_nothing_to_do(self) -> None:
+        """~/.drover/bin 已在 PATH 上：这一项不用动（带 --install-deps 也不写），交互终端里不问；"下一步"直接敲短的"""
+        out = self.install_json("--install-deps", "--host", "claude", *self.ws_args())
+        step = self.step(out, "shell-path")
+        self.assertEqual((step["changes"], step["level"]), (False, "ok"))
+        self.assertIn("不用加", step["state"])
+        self.assertFalse(self.zshrc.exists())
+        self.assertNotIn("path_block", self.load(self.state))
+        self.assertEqual(out["next_steps"][1], f"  1. 开主会话：在终端里运行 {START_SHORT}")
+        rc, text, answered = self.pty_run([sys.executable, str(INSTALL), "--host", "claude"], self.env, [(b"[Y/n]", "n")])
+        self.assertEqual((rc, answered), (0, 0), text[-1500:])
+        self.assertFalse(self.zshrc.exists())
+
+    def test_rerun_and_check_same_as_on_path(self) -> None:
+        """已经装了的机器非交互重跑（drover update 调 install 的写法）和 --check：~/.drover/bin 不在 PATH 上时，退出码、ok、
+        每一项的 level、提示（notes）、--check 的结论都和它在 PATH 上时一样；重跑几次都不多出提示，也不写 shell 配置"""
+        self.install_json("--host", "claude", *self.ws_args())
+        update_args = ("--mode", "link", "--host", "claude")  # bin/drover 的 update_install 这样调（install_json 再加 --json）
+        on = self.install_json(*update_args)  # run_install 默认断言退出码 0
+        for _ in range(2):
+            off = self.install_json(*update_args, env=self.off_env)
+            self.assertEqual((off["ok"], off["notes"]), (on["ok"], on["notes"]))
+            self.assertEqual([(s["key"], s["level"], s["changes"]) for s in off["steps"]],
+                             [(s["key"], s["level"], s["changes"]) for s in on["steps"]])
+        self.assertFalse(self.zshrc.exists())
+        check_on, check_off = self.install_json("--check"), self.install_json("--check", env=self.off_env)
+        self.assertEqual((check_off["ok"], check_off["verdicts"], check_off["deps"]),
+                         (check_on["ok"], check_on["verdicts"], check_on["deps"]))
+
+        def verdict_line(env: dict) -> str:
+            return next(line for line in self.run_install("--check", env=env).stdout.splitlines() if line.startswith("结果："))
+        self.assertEqual(verdict_line(self.off_env), verdict_line(self.env))
+
+    def test_install_deps_extends_older_block(self) -> None:
+        """旧版 drover 加过的那一段（只管 ~/.local/bin）：--install-deps 重跑时原地换成两个目录都有的一段，不多出第二段；
+        --uninstall 只删这一段，其余内容不动"""
+        old = ('# >>> drover PATH >>>\n# 旧版的说明\n'
+               'case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac\n'
+               '# <<< drover PATH <<<\n')
+        self.zshrc.write_text("# 我的\n" + old)
+        out = self.install_json("--install-deps", "--host", "claude", *self.ws_args(), env=self.off_env)
+        self.assertTrue(self.step(out, "shell-path")["result"].startswith("完成"), self.step(out, "shell-path"))
+        text = self.zshrc.read_text()
+        self.assertTrue(text.startswith("# 我的\n# >>> drover PATH >>>\n"), text)
+        self.assertEqual(text.count("# >>> drover PATH >>>"), 1)
+        self.assertIn('export PATH="$HOME/.local/bin:$PATH"', text)
+        self.assertIn(DROVER_BIN_EXPORT, text)
+        self.install_json("--uninstall", env=self.off_env)
+        self.assertEqual(self.zshrc.read_text(), "# 我的\n")
 
 
 # ---------------------------------------------------------------- 首次安装：主工作台没有默认值，不能是家目录

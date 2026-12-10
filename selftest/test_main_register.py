@@ -5,7 +5,7 @@
 - --hook（Claude Code 的 SessionStart hook）：工作目录不是主工作台就直接结束（不调 herdr）；先等 herdr 里的
   agent_session 对上 stdin 的 session_id 再判断（/clear 后 herdr 过一会儿才换 session、清名字，探针实测）；
   任何情况退出码都是 0；stdout 只在"工作目录是主工作台、终端是桌面版 Herdr 的"时有一个 JSON，别的情况为空。
-- 桌面版 Herdr 的终端（没有 HERDR_ENV=1、有 HC_TERMINAL_ID）：报错说明这是桌面版的终端、要输入 herdr 进命令行版；
+- 桌面版 Herdr 的终端（没有 HERDR_ENV=1、有 HC_TERMINAL_ID）：报错说明这是桌面版的终端、运行启动命令（START_CMD）进命令行版；
   HERDR_ENV=1 也在时按命令行版算。
 - --hook 登记成功后在后台开看板 tab（和 board --tab 同一个结果，已有就复用）：hook 不等它，开失败不影响登记，没登记上、
   不是主会话的不起。后台那条的输出在 board-tab.log（hook 先写一行"# …"再起它），用例等它跑完再往下。
@@ -33,8 +33,12 @@ from selftest_support import DroverTestCase
 PANE = "w1:p1"
 SHORT_WAIT = "0.3"  # 等到上限的用例：至少再查一次（轮询间隔 0.5 秒）就到上限
 LIVE_CMD = "~/.drover/bin/drover board --live"
+# 开主会话的命令（bin/drover 的 START_CMD）：提示里给的是完整路径，~/.drover/bin 不在 PATH 上的终端里也能敲。
+START_CMD = "~/.drover/bin/drover start"
 # 桌面版 Herdr 的终端里每句话都要说到的：这是哪种终端、drover 要在哪用、怎么过去
-DESKTOP_PHRASES = ("这是桌面版 Herdr 的终端", "命令行版 Herdr", "输入 herdr", "cd 到主工作台")
+DESKTOP_PHRASES = ("这是桌面版 Herdr 的终端", "命令行版 Herdr", f"运行 {START_CMD}")
+# 以前教人手动做的那几步：有了启动命令之后不该再出现。
+MANUAL_STEPS = ("输入 herdr", "cd 到主工作台", "启动 claude 或 codex")
 
 
 class MainRegisterTests(DroverTestCase):
@@ -143,38 +147,41 @@ class MainRegisterTests(DroverTestCase):
         self.assertNotIn("name", self.pane())
 
     def test_not_in_herdr(self) -> None:
-        """普通终端（没有 HERDR_ENV，也没有 HC_TERMINAL_ID）：原来的话一字不变"""
+        """普通终端（没有 HERDR_ENV，也没有 HC_TERMINAL_ID）：说不在 Herdr 的 pane 里、用启动命令开主会话"""
         self.env.pop("HERDR_ENV")
         out = self.drover_json("main-register", rc=1)
         self.assertEqual(out["reason"], "not_in_herdr")
-        self.assertEqual(out["error"], "不在 Herdr 的 pane 里（HERDR_ENV 不是 1 或没有 HERDR_PANE_ID）：主会话要在 Herdr 里打开才能登记")
+        self.assertEqual(out["error"], "不在 Herdr 的 pane 里（HERDR_ENV 不是 1 或没有 HERDR_PANE_ID）：主会话要开在 Herdr 里才能登记，"
+                                       f"在终端里运行 {START_CMD} 开")
         self.assertEqual(self.herdr_calls(), [])
 
     # ---- 桌面版 Herdr 的终端
 
     def test_desktop_terminal_says_so(self) -> None:
-        """桌面版 Herdr 的终端里跑 main-register：报错说明这是桌面版的终端、drover 要在命令行版里用、在这个终端里输入 herdr
-        进去再开主会话（reason 仍是 not_in_herdr），不调 herdr；PATH 里没有 herdr 命令时多说一句还没装、指到官方安装页；
+        """桌面版 Herdr 的终端里跑 main-register：报错说明这是桌面版的终端、drover 要在命令行版里用、在这个终端里运行启动命令
+        就进去了（reason 仍是 not_in_herdr），不调 herdr；PATH 里没有 herdr 命令时多说一句还没装、指到官方安装页；
         HERDR_ENV=1 也在（在桌面版终端里进了命令行版）按命令行版算，照常登记"""
         self.desktop_env()
         out = self.drover_json("main-register", rc=1, cwd=self.work)
         self.assertEqual(out["reason"], "not_in_herdr")
         for phrase in DESKTOP_PHRASES:
             self.assertIn(phrase, out["error"])
-        self.assertNotIn("不在 Herdr 的 pane 里", out["error"])
-        self.assertNotIn("还没有 herdr 命令", out["error"])
+        for phrase in ("不在 Herdr 的 pane 里", "还没有 herdr 命令", *MANUAL_STEPS):
+            self.assertNotIn(phrase, out["error"])
         self.assertEqual(self.herdr_calls(), [])
 
         out = self.drover_json("main-register", rc=1, cwd=self.work, env={"PATH": self.path_without_herdr()})
         for phrase in (*DESKTOP_PHRASES, "还没有 herdr 命令", "https://herdr.dev/tui/docs/install/", "--install-deps"):
             self.assertIn(phrase, out["error"])
+        for phrase in MANUAL_STEPS:
+            self.assertNotIn(phrase, out["error"])
 
         self.env.update(HERDR_ENV="1", HERDR_PANE_ID=PANE, HERDR_WORKSPACE_ID="w1")
         self.assertEqual(self.drover_json("main-register", cwd=self.work)["action"], "renamed")
 
     def test_hook_speaks_in_desktop_terminal(self) -> None:
         """桌面版终端里、工作目录是主工作台：hook 的 stdout 是一个 JSON，systemMessage（Claude Code 显示给用户）和
-        hookSpecificOutput.additionalContext（进模型上下文）都说明这是桌面版 Herdr 的终端、要输入 herdr；退出码 0、不调 herdr、
+        hookSpecificOutput.additionalContext（进模型上下文）都说明这是桌面版 Herdr 的终端、要运行启动命令；退出码 0、不调 herdr、
         不登记。别的目录（worker、别处开的会话）、没配主工作台照旧零输出"""
         self.desktop_env()
         out = json.loads(self.hook(quiet=False).stdout)
@@ -184,6 +191,8 @@ class MainRegisterTests(DroverTestCase):
         for text in (out["systemMessage"], out["hookSpecificOutput"]["additionalContext"]):
             for phrase in DESKTOP_PHRASES:
                 self.assertIn(phrase, text)
+            for phrase in MANUAL_STEPS:
+                self.assertNotIn(phrase, text)
         self.assertIn("告诉用户", out["hookSpecificOutput"]["additionalContext"])
         self.assertEqual(self.herdr_calls(), [])
         self.assertFalse((self.state / "main-session.json").exists())

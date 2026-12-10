@@ -81,13 +81,12 @@ cd ~/.drover/src
 
 ## 开始使用
 
-主会话要开在命令行版 Herdr 的 pane 里（install 汇总的"下一步"也是这几步）：
+主会话开在命令行版 Herdr 里，敲一条命令就进去（install 汇总的"下一步"也是这几步）：
 
-1. 开一个新终端，输入 `herdr` 回车（不在 PATH 里就用 `~/.local/bin/herdr`）。是在终端里输入这个命令，不是打开桌面版 Herdr 那个应用。
-2. herdr 第一次启动会先弹两个框：一个欢迎框，按回车；一个设置框，按 `Esc` 关掉。之后是它自动开的一个 workspace，点一下 pane，`cd <主工作台>`。
-3. 启动 `claude`，第一次按浏览器提示登录；用 Codex 的话先 `codex login`，再 `codex -s danger-full-access`（原因见 [Codex 注意事项](docs/usage.md#codex-注意事项)）。
-4. 第一次在主工作台启动会问"是否信任这个文件夹"：先看选中的是哪一项，不是 Yes 就按 `↓` 移过去再回车。直接回车可能选的是 No（claude 选了 No 会直接退出，重新启动再选一次）。MCP server 批准之类的其他弹窗也点掉，以后起编排者才不会卡在这里。
-5. 离开时按 `ctrl+b` 再按 `q`，agent 照样在跑；下次运行 `herdr` 就回来了。
+1. 在终端里运行 `drover start`。装完的那个终端里 PATH 还没生效，用完整路径 `~/.drover/bin/drover start`；新开的终端里直接敲短的。是在终端里敲这条命令，不是打开桌面版 Herdr 那个应用。
+2. 它替你把 Herdr 开起来、在主工作台起好主会话（只装了一个宿主就起它；`claude`、`codex` 两个都装了，它先问你这次起 Claude Code 还是 Codex，照提示选了才起，不想被问就加 `--kind claude` 或 `--kind codex`）、批掉"是否信任这个文件夹"的框，再把这个终端接进 Herdr、停在主会话上。主会话已经开着就直接接进去，不问。
+3. 要你自己做的只有两样：第一次登录（`claude` 按浏览器提示；用 Codex 的话先在终端里 `codex login`）；主会话里 MCP server 批准之类的其他弹窗 drover 不认，接进去之后自己点掉，以后起编排者才不会卡在这里。
+4. 离开时按 `ctrl+b` 再按 `q`，agent 照样在跑；下次回来还是 `drover start`。
 
 然后直接说需求，不用写 `/drover`：
 

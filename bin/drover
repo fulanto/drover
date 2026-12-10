@@ -144,6 +144,10 @@ HERDR_WORKTREES = HOME / ".herdr" / "worktrees"
 # 展开成 /Users/<名字>/... 就对不上，worker 每跑一次
 # heavy 都弹确认框（实测一个 Java 任务弹了 8 次、等了 145 秒）。也不跟 DROVER_STATE_DIR 走：临时状态目录下没有 bin/drover。
 DROVER_CMD = "~/.drover/bin/drover"
+# 开主会话的命令（从普通终端敲：开 Herdr、在主工作台起主会话、接进界面；已经开着就直接接进去）。提示里要人敲它的地方都引用
+# 这个常量，子命令名只写在这里（install.py 不 import 本文件，那边另有一份同名常量）。和 DROVER_CMD 一样写完整路径：
+# ~/.drover/bin 不在 PATH 上的终端里也能照着敲。
+START_CMD = f"{DROVER_CMD} start"
 # claude / codex 在新目录启动时的信任弹窗。
 TRUST_PROMPT_RE = re.compile(
     r"(?i)(do you trust|trust (the|this) (files|folder|directory|workspace|project)|trust the contents)"
@@ -558,15 +562,16 @@ def desktop_terminal() -> bool:
 
 
 def desktop_terminal_text() -> str:
-    """桌面版 Herdr 的终端里说的那句话：这是哪种终端、drover 要在哪用、怎么过去；没有 herdr 命令时先说去哪装（install.py
-    的 plan_herdr：缺 herdr 时加了 --install-deps 才替你装）。一行、句末不带标点，嵌得进"不是主会话（原因）"那样的句子。"""
-    enter = "在这个终端里输入 herdr 进命令行版"
+    """桌面版 Herdr 的终端里说的那句话：这是哪种终端、drover 要在哪用、怎么过去（敲启动命令，START_CMD）；没有 herdr 命令时
+    先说去哪装（install.py 的 plan_herdr：缺 herdr 时加了 --install-deps 才替你装）。一行、句末不带标点，嵌得进
+    "不是主会话（原因）"那样的句子。"""
+    enter = f"在这个终端里运行 {START_CMD}"
     if not shutil.which("herdr"):
         enter = (f"这台机器上还没有 herdr 命令，先照 {HERDR_INSTALL_URL} 装（或者重跑 drover 的 install.py 时加 "
                  f"--install-deps），再{enter}")
     where = f"（{home_path(TRUSTED_ROOT)}）" if TRUSTED_ROOT else ""
     return (f"这是桌面版 Herdr 的终端，drover 要在命令行版 Herdr（{HERDR_TUI_URL}）里用：{enter}，"
-            f"然后 cd 到主工作台{where}、启动 claude 或 codex")
+            f"它会打开命令行版 Herdr、在主工作台{where}起好主会话并把你带进去")
 
 
 def outside_herdr(plain: str) -> str:
@@ -879,7 +884,8 @@ def config_info() -> dict:
 
 def cmd_preflight(a: argparse.Namespace) -> dict:
     if os.environ.get("HERDR_ENV") != "1":
-        raise DroverError(outside_herdr("不在 Herdr 中（HERDR_ENV 不是 1），无法派发。请在 Herdr 管理的 pane 里运行。"))
+        raise DroverError(outside_herdr(f"不在 Herdr 中（HERDR_ENV 不是 1），无法派发。在终端里运行 {START_CMD} 开主会话"
+                                        "（已经开着的会直接接进去），在主会话里再派发。"))
     if not shutil.which("herdr"):
         raise DroverError("找不到 herdr 命令")
     server_status, output = herdr_server_status()
@@ -4277,7 +4283,8 @@ def main_register(hook: bool, info: dict) -> dict:
             raise DroverError(f"工作目录 {cwd} 不是主工作台 {TRUSTED_ROOT}，不是主会话", reason="not_workspace")
     pane = os.environ.get("HERDR_PANE_ID")
     if os.environ.get("HERDR_ENV") != "1" or not pane:
-        plain = "不在 Herdr 的 pane 里（HERDR_ENV 不是 1 或没有 HERDR_PANE_ID）：主会话要在 Herdr 里打开才能登记"
+        plain = ("不在 Herdr 的 pane 里（HERDR_ENV 不是 1 或没有 HERDR_PANE_ID）：主会话要开在 Herdr 里才能登记，"
+                 f"在终端里运行 {START_CMD} 开")
         raise DroverError(outside_herdr(plain), reason="not_in_herdr")
     env_ws = os.environ.get("HERDR_WORKSPACE_ID")
     check_not_orch(env_ws)
@@ -4838,7 +4845,7 @@ def redact(obj: Any) -> Any:
 def oncall_plugin() -> Optional[dict]:
     ok, res = herdr(["plugin", "list", "--json", "--plugin", ONCALL_PLUGIN_ID], timeout=30)
     if not ok:
-        raise DroverError("herdr plugin list 失败（herdr 没在运行时，先在终端里运行 herdr）", error=res)
+        raise DroverError(f"herdr plugin list 失败（herdr 没在运行时，先在终端里运行 {START_CMD}）", error=res)
     return next((p for p in res.get("plugins", []) if p.get("plugin_id") == ONCALL_PLUGIN_ID), None)
 
 
@@ -14944,7 +14951,7 @@ def build_parser() -> argparse.ArgumentParser:
                                    "不管成败退出码都是 0；登记上了在后台开看板 tab（同 board --tab，已有就复用，不等它，输出在 "
                                    "~/.drover/board-tab.log）；stdout 只在工作目录是主工作台、终端是桌面版 Herdr 的（没有 "
                                    "HERDR_ENV=1、有 HC_TERMINAL_ID）时写一个 JSON（systemMessage 给用户看、additionalContext 进"
-                                   "模型上下文：这是桌面版 Herdr 的终端，要输入 herdr 进命令行版），别的情况不输出。"
+                                   f"模型上下文：这是桌面版 Herdr 的终端，要运行 {START_CMD} 进命令行版），别的情况不输出。"
                                    "认出是主会话后（不在 orch workspace 里）：--hook 和 Codex "
                                    "会话记下主会话载入时的 drover 规则（~/.drover/main-rules.json，drover rules 拿它比），"
                                    "再触发自动更新检查（到时间才在后台查，不等它）；登记上了（改名成功或本来就是 drover）时"

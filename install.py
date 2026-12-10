@@ -34,6 +34,7 @@ STATE_HOME = HOME / ".drover"
 # 安装布局（和 docs/install.md、分享材料一致）：包放在固定位置，其他入口都经它指过去，link / copy 两种模式下路径都不变。
 INSTALL_ROOT = STATE_HOME / "pkg"
 BIN_LINK = STATE_HOME / "bin" / "drover"
+BIN_DIR = BIN_LINK.parent
 BIN_TARGET = INSTALL_ROOT / "bin" / "drover"
 CONFIG_FILE = STATE_HOME / "config.json"
 # 安装记录：装了哪些宿主、哪种模式、新建了哪些文件、往 settings 里加了哪些规则（--uninstall 只撤这些）、做过哪些备份。
@@ -163,6 +164,11 @@ NODE_INSTALL_HINT = "装 Node 22+：brew install node，或 https://nodejs.org�
 PAIR_WAIT = float(os.environ.get("DROVER_PAIR_WAIT") or 300)
 PAIR_POLL = float(os.environ.get("DROVER_PAIR_POLL") or 3)
 PAIR_CMD = "~/.drover/bin/drover oncall pair"
+# 开主会话的命令（和 bin/drover 的 START_CMD 是同一条：install.py 不 import bin/drover，各放一份）。从普通终端敲：开 Herdr、
+# 在主工作台起主会话、接进界面；已经开着就直接接进去。子命令名只写在这里，提示、"下一步"、--help 都引用这两个常量。
+# START_CMD 是完整路径，~/.drover/bin 还不在 PATH 上的终端里也能敲；START_SHORT 是它在 PATH 上之后直接敲的写法。
+START_CMD = "~/.drover/bin/drover start"
+START_SHORT = START_CMD.rsplit("/", 1)[1]
 
 # copy 模式不复制的东西（也是比较"内容是否相同"时忽略的东西）。
 COPY_IGNORE = {".git", "__pycache__", ".DS_Store", ".venv", "node_modules", ".pytest_cache",
@@ -224,12 +230,20 @@ NVM_INSTALL_CMD = "curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.8
 NVM_USE_CMD = f'. "$HOME/.nvm/nvm.sh" && nvm install {NODE_INSTALL_VERSION}'
 NODE_INSTALLER_ENV = "DROVER_NODE_INSTALLER"
 NODE_REMOVE = "rm -rf ~/.nvm（nvm 和它装的 Node 都在里面；drover 没改 shell 配置，不用再改别处）"
-# 装依赖的目录（~/.local/bin，或 HERDR_INSTALL_DIR / CODEX_INSTALL_DIR）不在 PATH 里时，在同一次同意里往 shell 启动文件末尾加一段
-# 带标记的块（写哪个文件见 shell_rc），块里先判断目录已在 PATH 里就不加；--uninstall 按安装记录只删这一段。
+# 命令所在的目录不在 PATH 里时，在装依赖的那一次同意里往 shell 启动文件末尾加一段带标记的块（写哪个文件见 shell_rc），块里先
+# 判断目录已在 PATH 里就不加；--uninstall 按安装记录只删这一段。管两种目录：
+# - 装依赖的目录（~/.local/bin，或 HERDR_INSTALL_DIR / CODEX_INSTALL_DIR）：drover 在 Herdr 里按名字调用 herdr、claude / codex，
+#   不在 PATH 里用不了，这一项算警告。
+# - drover 自己的入口目录（BIN_DIR，~/.drover/bin）：只影响能不能直接敲 START_SHORT，完整路径（START_CMD）照样能用。只缺它
+#   时这一项不算警告、不带提示（level ok、note 空）：已经装了的机器它都不在 PATH 上，带提示的话每次非交互重跑 install
+#   （drover update 就是这样跑的）汇总和 --json 的 notes 里都多出同一句。退出码本来就不受影响：没有 run 的项只有 level 是
+#   fail 才让 install 失败（execute）；--check 不列这一项（build_plan），依赖栏也不看这个目录（check_deps）。
+PATH_STEP_LABEL = "把命令所在的目录加进 PATH"
 PATH_BLOCK_BEGIN = "# >>> drover PATH >>>"
-PATH_BLOCK_NOTE = "# drover 的 install.py 加的：herdr、claude / codex 装在下面的目录。python3 install.py --uninstall 会删掉这一段。"
+PATH_BLOCK_NOTE = ("# drover 的 install.py 加的：drover、herdr、claude / codex 这几个命令在下面的目录里。"
+                   "python3 install.py --uninstall 会删掉这一段。")
 PATH_BLOCK_END = "# <<< drover PATH <<<"
-PATH_BY_DROVER = "目录不在 PATH 里时，由\"把装依赖的目录加进 PATH\"那一项处理"
+PATH_BY_DROVER = f"目录不在 PATH 里时，由\"{PATH_STEP_LABEL}\"那一项处理"
 GIT_HINT = {"Darwin": "xcode-select --install（或 brew install git）", "Linux": "sudo apt-get install git / sudo dnf install git"}
 
 # 验收工具：Robert C. Martin 的 crapper（圈复杂度）和 dryer（重复代码），都是 0BSD。条目验收跑 crapper（只算复杂度，不跑测试），
@@ -463,6 +477,7 @@ class Ctx:
     deps_mode: str = "no"
     deps_planned: list = field(default_factory=list)  # 这次计划要装的外部依赖：(ask 时一起问的那一行, 计划项)
     deps_consent: Optional[bool] = None  # ask 时用户的回答；还没问是 None
+    path_ask: list = field(default_factory=list)  # ask 时这次要问的只有 PATH 那一段的话，提问前面的几行（plan_shell_path 填）
     deps_installed: dict = field(default_factory=dict)  # 这次由 drover 装上的外部依赖：名字 → 路径（记进安装记录，卸载时列出来）
     path_dirs: list = field(default_factory=list)  # shell 配置里 drover 那段 PATH 管的目录（加好了或早就加过）：后面的安装命令 PATH 里带上
     path_block: Optional[str] = None     # 这次往哪个 shell 启动文件加了 PATH 那一段（记进安装记录，--uninstall 按它删）
@@ -555,7 +570,7 @@ def desktop_note(installed: bool) -> str:
     if not found:
         return ""
     head = f"这台机器上有{found}，它和 drover 用的命令行版 herdr（官网叫 Herdr TUI）是两个互不相通的程序"
-    tail = "开主会话是在终端里输入 herdr，不是打开桌面应用"
+    tail = f"开主会话是在终端里运行 {START_CMD}，不是打开桌面应用"
     return f"{head}；{tail}" if installed else f"{head}：要另装一份命令行版，和桌面版互不影响；装完{tail}"
 
 
@@ -617,16 +632,24 @@ def deps_allowed(ctx: "Ctx") -> bool:
     return ctx.deps_mode == "yes" or bool(ctx.deps_consent)
 
 
+def deps_question(ctx: "Ctx") -> tuple:
+    """交互终端里正式安装前那一问的 (提问前面的几行, 提问那句)。有要装的（herdr、宿主命令行、Node）：列出这几样一起问，
+    PATH 那一段也列在里面。这次要问的只有 PATH 那一段（plan_shell_path 留了 ctx.path_ask）：这一问不装东西，问的是加不加。"""
+    if ctx.path_ask and len(ctx.deps_planned) == 1:
+        return ctx.path_ask, "现在加吗？[Y/n] "
+    return (["这次要往 ~/.drover 以外装这几样（官方安装脚本，都装在你的家目录）：",
+             *[f"  - {line}" for line, _ in ctx.deps_planned]], "现在装吗？[Y/n] ")
+
+
 def ask_deps(ctx: "Ctx") -> None:
-    """交互终端里正式安装之前：这次要往 ~/.drover 以外装的几样，一句 [Y/n] 问完（直接回车算同意）。答 n：这几项都不做，
-    也不先备份。Ctrl-C：还什么都没装，退出码 130。"""
+    """交互终端里正式安装之前：这次要往 ~/.drover 以外改的几样，一句 [Y/n] 问完（直接回车算同意；怎么问见 deps_question）。
+    答 n：这几项都不做，也不先备份。Ctrl-C：还什么都没装，退出码 130。"""
     if ctx.deps_mode != "ask" or ctx.dry_run or not ctx.deps_planned:
         return
-    print("这次要往 ~/.drover 以外装这几样（官方安装脚本，都装在你的家目录）：")
-    for line, _ in ctx.deps_planned:
-        print(f"  - {line}")
+    lead, prompt = deps_question(ctx)
+    print("\n".join(lead))
     try:
-        ctx.deps_consent = confirm("现在装吗？[Y/n] ")
+        ctx.deps_consent = confirm(prompt)
     except KeyboardInterrupt:
         print()
         raise InstallError("取消了：什么都没装。", rc=130)
@@ -1117,13 +1140,13 @@ def path_note(d: Path, name: str = "herdr") -> str:
         return f"{name} 装在 {disp(d)}：drover 已把这个目录加进 {disp(rc)}，这个终端还没生效，开一个新终端就好"
     return (f"{name} 装在 {disp(d)}，这个目录不在 PATH 里：drover 按名字调用 {name}，不在 PATH 里会报找不到。"
             "重跑 install 加 --install-deps 会替你往 shell 配置里加；也可以自己把 "
-            f"export PATH=\"{shell_dir(d)}:$PATH\" 加进 ~/.zshrc（bash 用 ~/.bashrc），开一个新终端再启动 herdr")
+            f"export PATH=\"{shell_dir(d)}:$PATH\" 加进 ~/.zshrc（bash 用 ~/.bashrc），开一个新终端再运行 {START_CMD}")
 
 
 def off_path_step(key: str, label: str, exe: Path) -> Step:
-    """herdr / 宿主命令行装了、但目录不在 PATH 上：PATH 怎么办统一由"把装依赖的目录加进 PATH"那一项说。"""
+    """herdr / 宿主命令行装了、但目录不在 PATH 上：PATH 怎么办统一由 PATH_STEP_LABEL 那一项说。"""
     return Step(key, label, disp(exe), f"已装，但 {disp(exe.parent)} 不在 PATH 里", level="warn",
-                note=f"{disp(exe.parent)} 不在 PATH 里：见\"把装依赖的目录加进 PATH\"那一项")
+                note=f"{disp(exe.parent)} 不在 PATH 里：见\"{PATH_STEP_LABEL}\"那一项")
 
 
 def plan_herdr(ctx: Ctx) -> Step:
@@ -1229,7 +1252,7 @@ def plan_host_cli(ctx: Ctx, host: str) -> Step:
     return plan_dep(ctx, step, info["name"], host_install_cmd(host), where, profile, lambda: install_host_cli(ctx, host))
 
 
-# ---------------------------------------------------------------- 计划项：把装依赖的目录加进 PATH（shell 配置）
+# ---------------------------------------------------------------- 计划项：把命令所在的目录加进 PATH（shell 配置）
 
 
 def shell_rc() -> Optional[Path]:
@@ -1312,20 +1335,21 @@ def rc_with_path(d: Path) -> Optional[Path]:
     return rc if d in block_dirs(text) else None
 
 
-def path_dirs_needed(ctx: Ctx) -> list:
-    """要加进 PATH 的目录：herdr、选定宿主的命令行要装进去的（还没装，不管这次是 drover 装还是你照提示自己装），或者已经
-    装在里面、但不在 PATH 里的。"""
+def off_path(dirs: list) -> list:
+    """dirs 里不在这个进程的 PATH 上的（去重，按出现顺序）。"""
+    on_path = os.environ.get("PATH", "").split(os.pathsep)
+    return [d for d in dict.fromkeys(dirs) if str(d) not in on_path]
+
+
+def dep_dirs_needed(ctx: Ctx) -> list:
+    """装依赖的目录里要加进 PATH 的：herdr、选定宿主的命令行要装进去的（还没装，不管这次是 drover 装还是你照提示自己装），
+    或者已经装在里面、但不在 PATH 里的。"""
     found = []
     for name, off, target in [("herdr", herdr_off_path(), herdr_fallback_dirs()[0] / "herdr"),
                               *[(h, host_cli_off_path(h), host_cli_dir(h) / h) for h in ctx.hosts]]:
         if off or not shutil.which(name):
             found.append((off or target).parent)
-    on_path = os.environ.get("PATH", "").split(os.pathsep)
-    out = []
-    for d in found:
-        if str(d) not in on_path and d not in out:
-            out.append(d)
-    return out
+    return off_path(found)
 
 
 def read_if_exists(path: Path) -> str:
@@ -1355,25 +1379,49 @@ def add_path_block(ctx: Ctx, rc: Path, dirs: list, manual: str) -> str:
     return f"加好了：{disp(rc)}（新开的终端、herdr 的 pane 里就有 {'、'.join(disp(d) for d in dirs)}）"
 
 
+def path_state(deps: list, own: list) -> tuple:
+    """PATH 那一项的 (现状, 为什么要加)。deps 是装依赖的目录里不在 PATH 上的，own 是 drover 自己的入口目录不在 PATH 上时的
+    [BIN_DIR]（见 PATH_STEP_LABEL 上面的说明：两种目录缺了后果不一样）。"""
+    own_why = f"{disp(BIN_DIR)} 不在 PATH 里：不影响使用，只是 {START_SHORT} 要敲完整路径 {START_CMD}"
+    if not deps:
+        return own_why, own_why
+    shown = "、".join(disp(d) for d in deps)
+    why = f"{shown} 不在 PATH 里：新开的终端里找不到 herdr、claude / codex，drover 在 Herdr 里按名字调用它们也会报找不到"
+    return ("、".join(disp(d) for d in [*deps, *own]) + " 不在 PATH 里", "。".join([why, own_why] if own else [why]))
+
+
+def path_ask(deps: list, own: list, detail: str) -> list:
+    """交互终端里这次要问的只有 PATH 那一段时，提问前面的几行（deps_question）：这一问不装东西，照实说往哪个文件加什么
+    （detail）、加了以后怎样、不加会怎样。deps、own 同 path_state：两种目录不加的后果不一样。"""
+    gain = [*(["找得到 herdr、claude / codex"] if deps else []), *([f"能直接敲 {START_SHORT}"] if own else [])]
+    skip = ("drover 在 Herdr 里按名字调用 herdr、claude / codex 会报找不到，得自己把目录加进 PATH" if deps
+            else f"也能用，{START_SHORT} 敲完整路径 {START_CMD}")
+    return [f"这次不装东西，只有一处要改：{detail}", f"  加了以后：新开的终端里{'、'.join(gain)}", f"  不加：{skip}"]
+
+
 def plan_shell_path(ctx: Ctx) -> Step:
-    """装依赖的目录不在 PATH 里：和装依赖共用一次同意，往 shell 启动文件末尾加 drover 那一段（改之前备份）。没同意、非交互、
-    认不出 shell 时只提示。已经加过（PATH 还没刷新）的不重复写。"""
-    key, label = "shell-path", "把装依赖的目录加进 PATH"
-    dirs = path_dirs_needed(ctx)
+    """命令所在的目录不在 PATH 里（装依赖的目录、drover 自己的入口目录，见 PATH_STEP_LABEL 上面的说明）：和装依赖共用一次
+    同意，往 shell 启动文件末尾加 drover 那一段（改之前备份）。没同意、非交互、认不出 shell 时只提示。已经加过（PATH 还没
+    刷新）的不重复写。只缺 drover 自己的入口目录时不算警告、不带提示（level ok、note 空）：非交互重跑不多出提示。"""
+    key, label = "shell-path", PATH_STEP_LABEL
+    deps = dep_dirs_needed(ctx)
+    own = off_path([BIN_DIR])
+    dirs = list(dict.fromkeys([*deps, *own]))
     if not dirs:
-        return Step(key, label, "PATH", "不用加（herdr、claude / codex 所在的目录都在 PATH 里）")
+        return Step(key, label, "PATH", "不用加（herdr、claude / codex、drover 所在的目录都在 PATH 里）")
     shown = "、".join(disp(d) for d in dirs)
     exports = "、".join(f'export PATH="{shell_dir(d)}:$PATH"' for d in dirs)
-    note = (f"{shown} 不在 PATH 里：新开的终端里找不到 herdr、claude / codex，drover 在 Herdr 里按名字调用它们也会报找不到。"
-            f"要自己加：把 {exports} 加进 shell 的启动文件，开一个新终端")
+    state, why = path_state(deps, own)
+    manual = f"{why}。要自己加：把 {exports} 加进 shell 的启动文件，开一个新终端"
+    level, note = ("warn", manual) if deps else ("ok", "")
     rc = shell_rc()
     if rc is None:
-        return Step(key, label, "PATH", f"{shown} 不在 PATH 里", level="warn", note=note,
+        return Step(key, label, "PATH", state, level=level, note=note,
                     action=f"只提示：认不出你的 shell（SHELL={os.environ.get('SHELL') or '没设'}）读哪个启动文件")
     try:
         current = read_if_exists(rc)
     except OSError as exc:
-        return Step(key, label, disp(rc), f"读不了：{exc}", level="warn", note=note, action="只提示")
+        return Step(key, label, disp(rc), f"读不了：{exc}", level=level, note=note, action="只提示")
     have = block_dirs(current)
     if all(d in have for d in dirs):
         ctx.path_dirs = have
@@ -1382,13 +1430,14 @@ def plan_shell_path(ctx: Ctx) -> Step:
     block = path_block(want)
     detail = (f"往 {disp(rc)} 末尾加一段带 drover 标记的 PATH，这几行：{' ⏎ '.join(block.splitlines())}"
               "（目录已在 PATH 里就不加；--uninstall 会删掉这一段）")
-    step = Step(key, label, disp(rc), f"{shown} 不在 PATH 里", level="warn", note=note, fs=rc,
+    step = Step(key, label, disp(rc), state, level=level, note=note, fs=rc,
                 backup=backup_if_exists(rc), backup_how="copy")
+    ctx.path_ask = path_ask(deps, own, detail)
     return plan_with_consent(
         ctx, step, f"PATH：{detail}",
         f"没自动加（不是交互终端，也没加 --install-deps）：重跑时加 --install-deps 会{detail}",
         (f"直接加（--install-deps）：{detail}", f"加之前问你一句（和要装的几样一起问），同意就加：{detail}"),
-        lambda: add_path_block(ctx, rc, want, note))
+        lambda: add_path_block(ctx, rc, want, manual))
 
 
 def plan_deps(ctx: Ctx) -> list:
@@ -1756,8 +1805,9 @@ def plan_codex_sandbox(ctx: Ctx) -> Step:
     state = f"sandbox_mode = {mode}" if mode else "没设 sandbox_mode（默认不是 danger-full-access）"
     return Step(key, label, disp(CODEX_CONFIG), state, action="只提示，不自动改", level="warn",
                 note="主会话和编排者要连 herdr 的 unix socket、写 ~/.drover 和 ~/.herdr、git 联网，workspace-write 沙箱下"
-                     "连不上 herdr（Operation not permitted）。要在 Codex 里跑主会话，把 config.toml 顶层设成 "
-                     "sandbox_mode = \"danger-full-access\"；编排者由 orch-start 自己带这个参数启动，不受影响。")
+                     f"连不上 herdr（Operation not permitted）。用 {START_SHORT} 开的 Codex 主会话、orch-start 起的编排者都自带 "
+                     f"-s danger-full-access，不受影响；不经 {START_SHORT}、自己敲 codex 开主会话的才要自己带：敲 "
+                     "codex -s danger-full-access，或者把 config.toml 顶层设成 sandbox_mode = \"danger-full-access\"。")
 
 
 # ---------------------------------------------------------------- 计划项：飞书 oncall（内置的 herdr-oncall 插件）
@@ -1875,7 +1925,7 @@ def oncall_plugins(ctx: Ctx) -> Optional[list]:
         return None
     if res.returncode != 0:
         ctx.oncall_list_error = (f"herdr plugin list 退出码 {res.returncode}：{(res.stderr or res.stdout).strip()[:200]}"
-                                 "（herdr 没在运行时，先在终端里运行 herdr）")
+                                 f"（herdr 没在运行时，装完后先在终端里运行 {START_CMD} 把它开起来，再重跑 install）")
         return None
     try:
         data = json.loads(res.stdout)
@@ -2000,7 +2050,8 @@ def plan_oncall_plugin(ctx: Ctx) -> Step:
                     action=f"装好 herdr 后：没装插件就执行 {install_text}")
     plugins = oncall_plugins(ctx)
     if plugins is None:
-        return Step(key, label, path, f"查不了：{ctx.oncall_list_error}", action="装好 / 打开 herdr 后重跑",
+        return Step(key, label, path, f"查不了：{ctx.oncall_list_error}",
+                    action=f"装好 herdr、装完后用 {START_CMD} 把它开起来，再重跑",
                     level="fail", note=f"查不了插件：{ctx.oncall_list_error}。{ONCALL_SKIP_HINT}")
     legacy = [p.get("plugin_id") for p in plugins if p.get("plugin_id") in ONCALL_LEGACY_IDS]
     legacy_note = (f"还装着旧的插件 id（{'、'.join(legacy)}）：新插件装好后会自己解除它们；没解除的话 herdr plugin uninstall "
@@ -2485,7 +2536,7 @@ def merged_state(ctx: Ctx, installed_commit: Optional[str]) -> dict:
     data = {
         "source": str(PKG_ROOT),
         "mode": ctx.mode,
-        "hosts": [h for h in HOSTS if h in set(old.get("hosts") or []) | set(ctx.hosts)],
+        "hosts": recorded_hosts(ctx),
         "workspaces": workspaces,
         "created": created,
         "added_rules": merge_recorded(old.get("added_rules"), ctx.dropped_rules, ctx.added_rules),
@@ -2583,7 +2634,7 @@ def plan_workspace_location(ctx: Ctx) -> Step:
 
 
 def build_plan(ctx: Ctx) -> list:
-    # 外部依赖放最前面，按这个顺序：（装依赖的目录不在 PATH 里时）把它加进 shell 配置 → herdr → 选定宿主缺的命令行 → 接飞书时的
+    # 外部依赖放最前面，按这个顺序：（命令所在的目录不在 PATH 里时）把它加进 shell 配置 → herdr → 选定宿主缺的命令行 → 接飞书时的
     # Node；再 drover 自己的各项，最后一项是安装记录；验收工具（uv / Python 3.11+ → crapper、dryer）放在整个计划的最后。缺 herdr /
     # Node 时先装（或问你），后面用到它们的项等它装完再跑。--check 不列 PATH、herdr 和宿主命令行（在"依赖"那一栏里）。
     steps = [] if ctx.checking else plan_deps(ctx)
@@ -2740,14 +2791,47 @@ def summarize(ctx: Ctx, steps: list, ok: bool) -> None:
         print("有失败项，按上面的结果处理后重跑（重跑是幂等的：装对的项会跳过，不会重复备份）。")
 
 
-def open_herdr_line(ctx: Ctx) -> str:
-    """"下一步"第 1 条：drover 刚把目录加进 shell 配置（或早就加过）的，当前这个终端的 PATH 还是旧的，要开个新终端；
-    没加的，herdr 不在 PATH 上时给完整路径。"""
-    if ctx.path_dirs:
-        rc = disp(ctx.path_block or shell_rc() or "")
-        return f"  1. 开一个新终端（让 PATH 生效：drover 把 {'、'.join(disp(d) for d in ctx.path_dirs)} 加进了 {rc}），运行 herdr"
-    off = herdr_off_path()
-    return f"  1. 打开 Herdr：终端里运行 {disp(off) if off else 'herdr'}" + ("（herdr 不在 PATH 里，先用完整路径）" if off else "")
+def recorded_hosts(ctx: Ctx) -> list:
+    """安装记录里的宿主：以前装过的加上这次的，按 HOSTS 的顺序。只有一个时启动命令直接起它；两个都有、又没带 --kind 时
+    启动命令先问起哪个，不替用户选。"""
+    return [h for h in HOSTS if h in set(ctx.state.get("hosts") or []) | set(ctx.hosts)]
+
+
+def manual_path(dirs: list) -> str:
+    fix = "、".join(f'export PATH="{shell_dir(d)}:$PATH"' for d in dirs)
+    return f"把 {fix} 写进 ~/.zshrc（bash 用 ~/.bashrc）"
+
+
+def start_blockers(ctx: Ctx) -> list:
+    """herdr、选定宿主的命令行装好了、但所在目录不在这个终端 PATH 上的那些目录：启动命令按名字调用它们，在这个终端里起不来。"""
+    found = [herdr_off_path(), *[host_cli_off_path(h) for h in ctx.hosts]]
+    return off_path([exe.parent for exe in found if exe])
+
+
+def path_added(ctx: Ctx, pending: list) -> str:
+    return f"drover 把 {'、'.join(disp(d) for d in pending)} 加进了 {disp(ctx.path_block or shell_rc() or '')}"
+
+
+def start_lines(ctx: Ctx) -> list:
+    """"下一步"第 1 条：在哪个终端里敲哪条启动命令，按这个终端的 PATH 和 drover 加进 shell 配置的目录（ctx.path_dirs，这次
+    加的或早就加过的；它们在这个终端里还没生效）定：
+    - herdr / 宿主命令行所在的目录不在这个终端的 PATH 上（start_blockers）。drover 加进了 shell 配置的，开一个新终端再敲；
+      没人管的，先自己加 PATH（~/.drover/bin 一起加）再开新终端。
+    - 都找得到：就在这个终端里敲。~/.drover/bin 不在 PATH 上时给完整路径，再说以后怎么直接敲短的。"""
+    pending = off_path(ctx.path_dirs)
+    blocked = start_blockers(ctx)
+    todo = [d for d in off_path([*blocked, BIN_DIR]) if d not in pending]  # 不在 PATH 上、shell 配置里也没有：得你自己加
+    if set(blocked) & set(todo):
+        return [f"  1. 开主会话：先{manual_path(todo)}、开一个新终端（drover 按名字调用 herdr、claude / codex，不在 PATH 里会报"
+                f"找不到），再运行 {START_SHORT}"]
+    cmd = START_CMD if todo else START_SHORT
+    own_todo = [f"     想直接敲 {START_SHORT}：{manual_path(todo)}，开一个新终端"] if todo else []
+    if blocked:
+        return [f"  1. 开主会话：开一个新终端（让 PATH 生效：{path_added(ctx, pending)}），运行 {cmd}", *own_todo]
+    if BIN_DIR not in pending:
+        return [f"  1. 开主会话：在终端里运行 {cmd}", *own_todo]
+    return [f"  1. 开主会话：在终端里运行 {START_CMD}（这个终端的 PATH 还没生效，先用完整路径；{path_added(ctx, pending)}，"
+            f"新开的终端里直接敲 {START_SHORT}）"]
 
 
 def desktop_lines() -> list:
@@ -2756,38 +2840,41 @@ def desktop_lines() -> list:
     return [f"     注意：{note}"] if note else []
 
 
-def manual_path_lines(ctx: Ctx) -> list:
-    """herdr / 宿主命令行装了、目录不在 PATH 上、drover 也没加进 shell 配置的：给手动加 PATH 的写法（去重，按出现顺序）。"""
-    exes = [herdr_off_path(), *[host_cli_off_path(h) for h in ctx.hosts]]
-    dirs = [d for d in dict.fromkeys(exe.parent for exe in exes if exe) if d not in ctx.path_dirs]
-    if not dirs:
-        return []
-    fix = "、".join(f'export PATH="{shell_dir(d)}:$PATH"' for d in dirs)
-    return [f"     再把 {fix} 写进 ~/.zshrc（bash 用 ~/.bashrc），开一个新终端：drover 在 Herdr 里按名字调用 herdr、"
-            "claude / codex，不在 PATH 里会报找不到"]
+def start_does_line(ctx: Ctx) -> str:
+    """"下一步"第 1 条下面：启动命令替你做什么（以前这几步要自己做：运行 herdr、过它的欢迎框和设置框、cd、启动 claude、选
+    信任框）。起哪个宿主：安装记录里只有一个就起它；两个都有时启动命令先问、选了才起（提问的措辞是它的，这里只写"照提示
+    选"），写出不想被问时怎么带 --kind。"""
+    hosts = recorded_hosts(ctx)
+    sandbox = "它替你带上 -s danger-full-access"
+    if len(hosts) > 1:
+        started = (f"问你这次主会话起 Claude Code 还是 Codex（照提示选，选了才起；不想被问就敲 {START_SHORT} --kind claude 或 "
+                   f"{START_SHORT} --kind codex）、在主工作台 {ctx.workspace} 起好你选的那个（选 Codex 时{sandbox}）")
+    else:
+        started = f"在主工作台 {ctx.workspace} 起好 {hosts[0]} 主会话" + (f"（{sandbox}）" if hosts == ["codex"] else "")
+    return (f"     它会把 Herdr 开起来、{started}、替你批掉"
+            "\"是否信任这个文件夹\"的框，再把这个终端接进 Herdr、停在主会话上；主会话已经开着就直接接进去"
+            + ("，不问" if len(hosts) > 1 else ""))
 
 
 def next_steps(ctx: Ctx) -> list:
-    """装好之后怎么开始用（新手照着做得下来）：drover 只能在 Herdr 的 pane 里用，主会话要在 Herdr 里开。第一次会碰到的几个框
-    也写上（herdr 的欢迎框、设置框，claude 的信任框）：只写现象和怎么按，不照抄界面上的字——它们随版本变。"""
-    lines = ["下一步（开始用 drover）：", open_herdr_line(ctx), *desktop_lines(), *manual_path_lines(ctx)]
-    lines.append("  2. 在 Herdr 里开主会话：herdr 第一次启动会先弹一个欢迎框（按回车）、再弹一个设置框（按 Esc 关掉），之后是它自动开的"
-                 f"一个 workspace，点一下 pane 就能输入，然后 cd {ctx.workspace}")
-    start = {"claude": "启动 claude，第一次按浏览器提示登录",
-             "codex": "用 Codex 的话先 codex login（浏览器登录），再 codex -s danger-full-access"}
-    lines.append(f"  3. {'；'.join(start[h] for h in ctx.hosts)}")
-    lines.append("  4. 第一次启动时会问\"是否信任这个文件夹\"：先看选中的是哪一项，不是 Yes 就按 ↓ 移过去再回车——直接回车可能选的是 No"
-                 "（claude 选了 No 会直接退出，重新启动再选一次）；MCP 之类的其他弹窗也点掉（以后起编排者才不会卡在这里）")
-    lines.append("  5. 离开时按 ctrl+b 再按 q：agent 接着跑，下次再运行 herdr 就回来了；herdr server stop 才是全部停掉")
-    lines.append("  6. python3 install.py --check（或 ./install.sh --check）检查安装状态和依赖")
+    """装好之后怎么开始用（新手照着做得下来）：敲一条启动命令就坐在主会话里。启动命令省不掉、要你自己做的几步也写上：第一次
+    登录、MCP 之类它不认的弹窗、怎么离开、下次怎么回来。只写现象和怎么做，不照抄界面上的字——它们随版本变。"""
+    lines = ["下一步（开始用 drover）：", *start_lines(ctx), *desktop_lines(), start_does_line(ctx)]
+    login = {"claude": "claude 第一次启动按浏览器提示登录",
+             "codex": "Codex 先 codex login（浏览器登录）再敲启动命令"}
+    lines.append(f"  2. 要你自己做的：{'；'.join(login[h] for h in recorded_hosts(ctx))}。MCP 之类的其他弹窗 drover 不认，"
+                 "接进去之后自己点掉（以后起编排者才不会卡在这里）")
+    lines.append(f"  3. 离开时按 ctrl+b 再按 q：agent 接着跑，下次回来还是敲 {START_SHORT}（不在 PATH 上就敲完整路径）；"
+                 "herdr server stop 才是全部停掉")
+    lines.append("  4. python3 install.py --check（或 ./install.sh --check）检查安装状态和依赖")
     if ctx.oncall and ctx.feishu == "paired":
-        lines.append("  7. 飞书已配对：离开电脑时主会话需要你会推到飞书（~/.drover/bin/drover oncall test 可以发一条试试）")
+        lines.append("  5. 飞书已配对：离开电脑时主会话需要你会推到飞书（~/.drover/bin/drover oncall test 可以发一条试试）")
     elif ctx.oncall and ctx.feishu != "unpaired":  # unpaired：汇总之后当场问要不要配对
-        lines.append(f"  7. 想离开电脑也能收到主会话的消息、在飞书里跟它说话：{PAIR_CMD} 扫码配对飞书"
+        lines.append(f"  5. 想离开电脑也能收到主会话的消息、在飞书里跟它说话：{PAIR_CMD} 扫码配对飞书"
                      "（Mac 桌面会弹二维码，没弹就用它给的链接），再 ~/.drover/bin/drover oncall test 发一条试试"
                      "（不配也行，macOS 上桌面面板照样提醒）")
     elif not ctx.oncall and oncall_choice(ctx) is None:  # 没选过（--no-oncall 过的不再提）
-        lines.append("  7. 飞书 oncall 没装（选装）：想离开电脑时在飞书里收主会话的提问、给它下命令，重跑 install 加 "
+        lines.append("  5. 飞书 oncall 没装（选装）：想离开电脑时在飞书里收主会话的提问、给它下命令，重跑 install 加 "
                      f"--oncall（要 Node {ONCALL_NODE_MIN}+，见 docs/oncall.md）")
     return lines
 
@@ -3394,7 +3481,7 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
 USAGE = ("python3 install.py [--host claude|codex|both] [--mode link|copy] [--workspace DIR] [--repo-dir DIR]... "
          "[--profile NAME|DIR] [--oncall|--no-oncall] [--install-deps] [--dry-run] [--check] [--uninstall] [--json]")
 
-EPILOG = """\
+EPILOG = f"""\
 一键安装：clone 之后在包根目录跑 ./install.sh [同样的参数]。它先检查 macOS / Linux 和 git、python3（3.9+），
   缺了就给出官方安装命令并停下；都在就把参数原样交给 install.py。
 
@@ -3426,7 +3513,12 @@ EPILOG = """\
                        ~/.bash_profile（或已有的 ~/.bash_login、~/.profile：终端 App 和 herdr 的 pane 在 macOS 上都起 login
                        shell），Linux 上是 ~/.bashrc（两边都是非 login 的交互 shell）；别的 shell 只提示。同一次运行里后面的安装
                        命令 PATH 里也带上这些目录，Codex 的安装脚本就不再往 profile 加它自己那段。--uninstall 只删这一段。
-                       没同意、非交互（含 drover update）不加，只提示
+                       没同意、非交互（含 drover update）不加，只提示。
+                       drover 自己的入口目录 ~/.drover/bin 不在 PATH 里时也加进同一段（同一次同意），新开的终端里就能直接敲
+                       {START_SHORT}。只缺它时不算提示：完整路径 {START_CMD} 照样能用，非交互重跑（drover update）的
+                       退出码不变、也不多出提示，--check 不查它，"下一步"里给完整路径和自己加 PATH 的写法。
+                       交互终端里这次要问的只有这一段（没有要装的）时，问的是"现在加吗"：写明往哪个文件加哪几行、加了以后
+                       怎样、不加会怎样
   herdr                drover 用的是命令行版 herdr（官网叫 Herdr TUI，命令 herdr），不是桌面版（Herdr app）：两个互不相通，
                        装了桌面版机器上也没有 herdr 命令。认出机器上有桌面版（或只有它的内核 herdr-core）时，计划里这一项的
                        现状、"下一步"、--check 的依赖栏会说明，照旧另装命令行版，不动桌面版。
@@ -3446,9 +3538,11 @@ EPILOG = """\
                        ~/.nvm，再 nvm install 22。本机有 node 但低于 18 时只提示升级（插件先用 PATH 上的 node，nvm 装的用不上）。
                        没装上照现在的规则：Node 这一项和插件那一项失败，其余照装，退出码 1
   git / python3        install.sh 检查并给出装法后停下（要管理员权限或弹系统框，不替你装）；--check 也会列出来。
-  装完之后：在 Herdr 里开主会话，"下一步"里有编号步骤（开一个新终端运行 herdr——是在终端里输入 herdr，不是打开桌面应用；
-  第一次启动先过它的欢迎框（回车）和设置框（Esc）→ cd 到主工作台 → 启动 claude / codex 并登录 → 信任框先看选中的是哪一项，
-  不是 Yes 就按 ↓ 再回车 → ctrl+b q 离开）。
+  装完之后：敲一条命令开主会话，"下一步"里有编号步骤（在终端里运行 {START_CMD}，~/.drover/bin 在 PATH 上的终端里
+  直接敲 {START_SHORT}——是在终端里敲这条命令，不是打开桌面应用。它把 Herdr 开起来、在主工作台起好 claude / codex 主会话
+  （两个都装了时先问你起哪个、选了才起，不想被问带 --kind claude 或 --kind codex）、批掉信任框、把终端接进去；主会话已经
+  开着就直接接进去。要你自己做的：第一次登录（claude 按浏览器提示，codex 先 codex login）、MCP 之类它不认的弹窗、
+  ctrl+b q 离开、下次回来敲同一条命令）。
 
 安装布局（link / copy 只有第一项不同）：
   ~/.drover/pkg                          包根目录。link：软链到这份 clone；copy：复制一份（排除 .git、__pycache__ 等）

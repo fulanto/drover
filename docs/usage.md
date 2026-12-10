@@ -4,20 +4,21 @@
 
 ## 开主会话
 
-主会话要开在命令行版 Herdr 的 pane 里（官网叫 Herdr TUI，在终端里输入 `herdr` 打开）。桌面版 Herdr（Herdr app）是另一个程序，drover 在它里面用不了：见[装的是桌面版 Herdr](troubleshooting.md#装的是桌面版-herdr)。第一次这样做（install 汇总的"下一步"也是这几步）：
-
-1. **打开 Herdr**：开一个新终端，输入 `herdr` 回车（是在终端里输入这个命令，不是打开桌面版 Herdr 那个应用）。install 在你同意后把 `~/.local/bin` 加进了 shell 配置（[最短路径](install.md#最短路径)），新开的终端里才生效，所以要新开一个。没让 install 加的（答了 n、非交互）：herdr 不在 PATH 里时用完整路径 `~/.local/bin/herdr`，并把 `export PATH="$HOME/.local/bin:$PATH"` 加进 `~/.zshrc`（bash 用 `~/.bashrc`）、再开一个新终端：drover 在 Herdr 里按名字调用 herdr、claude，不加会报找不到。
-2. **进主工作台**：herdr 第一次启动会先弹两个框：一个欢迎框，按回车；一个设置框，按 `Esc` 关掉（界面上的字随 herdr 版本变，认这两个框就行）。之后是它自动开的一个 workspace，点一下 pane 就能输入，然后 `cd <主工作台>`（install 时定的 `--workspace`，比如 `~/code`）。
-3. **启动 agent**：`claude`，第一次按浏览器提示登录；用 Codex 的话先 `codex login`（浏览器登录），再 `codex -s danger-full-access`（原因见[Codex 注意事项](#codex-注意事项)）。
-4. **过信任框，点掉弹窗**：第一次在主工作台启动会问"是否信任这个文件夹"。先看选中的是哪一项：不是 Yes 就按 `↓` 移过去再回车。直接回车可能选的是 No（claude 选了 No 会直接退出，重新启动再选一次）。MCP server 批准之类的其他框也点掉；以后起编排者才不会卡在这里（[启动卡在信任 / MCP 弹窗](troubleshooting.md#启动卡在信任--mcp-弹窗)）。
-5. **离开和回来**：按 `ctrl+b` 再按 `q` 离开，agent 照样在跑；下次再运行 `herdr` 就回来了。`herdr server stop` 才是全部停掉。
+主会话开在命令行版 Herdr 的 pane 里（官网叫 Herdr TUI，命令是 `herdr`）。桌面版 Herdr（Herdr app）是另一个程序，drover 在它里面用不了：见[装的是桌面版 Herdr](troubleshooting.md#装的是桌面版-herdr)。开主会话敲一条命令就行（install 汇总的"下一步"也是这几步）：
 
 ```bash
-herdr                          # 启动或接上 Herdr（不在 PATH 里：~/.local/bin/herdr）
-# 在命令行版 Herdr 的 pane 里：
-cd <主工作台>                   # install 时定的 --workspace，比如 ~/code
-claude                         # 或者：codex login，再 codex -s danger-full-access
+drover start                   # ~/.drover/bin 还不在 PATH 上的终端里：~/.drover/bin/drover start
+drover start --kind codex      # 两个宿主都装了、不想被问起哪个：直接指定（要 Claude Code 就 --kind claude）
 ```
+
+1. **敲启动命令**：在终端里运行 `drover start`（是在终端里敲这条命令，不是打开桌面版 Herdr 那个应用）。install 在你同意后把 `~/.drover/bin` 加进了 shell 配置（[最短路径](install.md#最短路径)），新开的终端里才生效。装完的那个终端里、或者没让 install 加的（答了 n、非交互），用完整路径 `~/.drover/bin/drover start`；想直接敲短的，把 `export PATH="$HOME/.drover/bin:$PATH"` 加进 `~/.zshrc`（bash 用 `~/.bashrc`）再开一个新终端。herdr、claude 装在 `~/.local/bin`、这个目录又不在 PATH 里时（install 的"下一步"会写明），先把它也加进 PATH、开一个新终端再敲：drover 按名字调用它们，不加会报找不到。
+2. **它替你做的**：Herdr 的后台没开就开起来；没有主会话就在主工作台（install 时定的 `--workspace`，比如 `~/code`）起一个，再把这个终端接进 Herdr 的界面、停在主会话上。已经有主会话就直接接进去，不起第二个。
+   - 起哪个宿主：只装了一个就起它，不问。Claude Code、Codex 两个都装了，要新起主会话时它先在终端里问你起哪个，照提示选了才起：没有默认项，也不记住上次选的，每次新起都问。不想被问就带 `--kind claude` 或 `--kind codex`。主会话已经开着、只是接回去的不问。已经在 Herdr 的 pane 里、又问不了的时候（输入或输出不是终端，比如 agent 在 pane 里替你跑这条命令）它报错、什么都不起，让你带上 `--kind claude` 或 `--kind codex` 再跑；不在 Herdr 里时这条命令本来就要在终端里直接敲，不是终端的带没带 `--kind` 都不起。起 Codex 时自动带 `-s danger-full-access`（原因见[Codex 注意事项](#codex-注意事项)）。
+   - 主工作台的"是否信任这个文件夹"框它替你批。
+   - herdr 第一次启动的欢迎框、设置框不再出现：这台机器还没有 herdr 配置文件时 drover 建一个把它们关掉，已有的配置不动。
+3. **要你自己做的**：第一次登录——`claude` 第一次启动按浏览器提示登录；Codex 先在终端里 `codex login`（浏览器登录）再敲启动命令。主会话里 MCP server 批准之类的其他弹窗 drover 不认，接进去之后自己点掉；以后起编排者才不会卡在这里（[启动卡在信任 / MCP 弹窗](troubleshooting.md#启动卡在信任--mcp-弹窗)）。
+4. **离开和回来**：按 `ctrl+b` 再按 `q` 离开，agent 照样在跑；下次回来还是敲 `drover start`。`herdr server stop` 才是全部停掉。
+5. **已经在 Herdr 里敲它**：不会再套一层，它告诉你现在就在 Herdr 里、主会话在哪；还没有主会话时照样起一个，并把焦点放过去。
 
 主会话会读到 `AGENTS.md` 里的路由规则，知道自己是"主会话"：负责路由、问答、审核和转达。它还会在 herdr 里把自己登记成 `drover`（Claude Code 由 SessionStart hook 在会话开始时登记，Codex 在你的第一条消息时登记），飞书 oncall 靠这个名字认出主会话。同一时间只能有一个主会话登记成 `drover`，再开第二个它会告诉你。
 
@@ -180,7 +181,7 @@ rollup 的状态：
 - **主会话和编排者要跑在 `danger-full-access`**。它们要连 Herdr 的 unix socket、写 `~/.drover`、git 联网；`workspace-write` 沙箱挡住 unix socket，herdr 命令会报 `Operation not permitted`。
 - **主会话在第一条消息时登记**：drover 不给 Codex 装 SessionStart hook（codex 的这个 hook 第一条消息时才跑，新 hook 还要手动信任，信任前所有 codex 会话启动都卡在 "Hooks need review" 上）。Codex 主会话按路由规则在你的第一条消息时跑 `drover main-register`，在这之前飞书里不引用发的消息找不到它。
   - Codex 编排者（主会话是 Codex 时默认就是，或者写了 `--orch codex`）由 `orch-start` 起，脚本自动带 `-s danger-full-access -a on-request`，不用你管。
-  - 主会话是你自己开的：用 `codex -s danger-full-access` 启动，或者把 `~/.codex/config.toml` 的 `sandbox_mode` 设成 `danger-full-access`。install 发现不是时只打印提示，不替你改。
+  - 主会话：用 `drover start` 开的自动带 `-s danger-full-access`。自己手动启动 codex 当主会话的，用 `codex -s danger-full-access`，或者把 `~/.codex/config.toml` 的 `sandbox_mode` 设成 `danger-full-access`。install 发现不是时只打印提示，不替你改。
 - **worker 用 `workspace-write`**（`-a on-request -s workspace-write`）。worker 只在自己的 worktree 和任务目录里写文件，不碰 herdr；联网或写沙箱外路径会弹审批，由编排者处理。`agent-start` 另外用 `--add-dir` 放行 heavy 的调度目录 `~/.drover/locks/heavy/`，worker 的测试、构建照样进全机调度（以前写不了，不排队直接跑，调度器也看不见）。沙箱里 `ps` 和内存压力读不到：这些命令的内存峰值只记单个进程的、被中断时只结束直接子进程，内存信号按不紧张；进程树的实测 CPU 也没有，调度按预留算它、但不超过整机实测（整机 CPU 用 host_processor_info 读，用 codex 内嵌的 seatbelt 基础策略实测读得到）。
 - **Codex 的后台命令退出时不会叫醒对话**，主会话用另一种挂法追踪编排者：
   - 会话刚开始的第一条消息，主会话先跑一次 `drover board --json`，`group` 是 `main` 的（看板最底下"主会话在处理"那一行）先处理：卡在确认框上的编排者先看屏幕批掉，主会话还没读过的完成、等你决定先审完转给你，再处理这条消息。读过没有由 drover 记（主会话用 `drover rollup` 读），`/new` 之后也不会重复转。
