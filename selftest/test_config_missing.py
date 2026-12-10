@@ -2,7 +2,7 @@
 
 - 不自动信任任何目录（TRUSTED_ROOT 为 None）：wt 遇到 herdr 要求信任仓库时一律报错、让先问用户；
 - 按名字找仓库只看当前目录（REPO_DIRS 为空）；
-- orch-start（编排者的工作目录就是主工作台）报错，error 里写"先跑 install.py"；
+- orch-start（编排者的工作目录就是主工作台）报错，error 里给出配上主工作台的命令（INSTALL_WORKSPACE）；
 - preflight 报出 config 的情况，但不因此失败。
 对照组（有 config.json）确认这几处照旧：信任主工作台下的仓库、按 workspace 起编排者、preflight 不带提示。
 """
@@ -16,6 +16,8 @@ import unittest
 from selftest_support import DroverTestCase
 
 TRUST_ERROR = {"code": "repository_not_trusted", "message": "fake herdr: repository is not trusted"}
+# 没配置主工作台时给的命令：装着的那份 install.py（~/.drover/pkg 三种安装方式下都指向它；发布包装的机器上没有 clone）
+INSTALL_WORKSPACE = "python3 ~/.drover/pkg/install.py --workspace <主工作台目录>"
 
 
 def fake_herdr_requiring_trust(calls: list):
@@ -59,7 +61,7 @@ class ConfigMissingTests(DroverTestCase):
         self.assertNotIn("Git-Repo", json.dumps(d.CONFIG))
         info = d.config_info()
         self.assertEqual((info["exists"], info["workspace"], info["repo_dirs"]), (False, None, []))
-        self.assertIn("先跑 install.py", info["warning"])
+        self.assertIn(INSTALL_WORKSPACE, info["warning"])
 
     def test_config_without_workspace_key(self) -> None:
         """config.json 在、但没有 workspace（比如只写了 profile）：同样不信任、不按名字找"""
@@ -72,32 +74,36 @@ class ConfigMissingTests(DroverTestCase):
         self.assertIn("没有配置主工作台", info["warning"])
 
     def test_repo_by_name_only_in_cwd(self) -> None:
-        """按名字找仓库只看当前目录：在别处报找不到（提示没配置 repo_dirs），在仓库的上一级能找到"""
+        """按名字找仓库只看当前目录：在别处报找不到（提示没配置 repo_dirs，给出配上主工作台的命令），在仓库的上一级能找到"""
         repo = self.work / "alpha"
         self.init_repo(repo, {"a.txt": "a\n"})
         out = self.drover_json("playbook", "--repo", "alpha", rc=1, cwd=self.tmp)
         self.assertFalse(out["ok"])
         self.assertIn("找不到仓库 alpha", out["error"])
         self.assertIn("按名字只在当前目录下找", out["error"])
+        self.assertIn(f"或者先配上主工作台：{INSTALL_WORKSPACE}", out["error"])
         out = self.drover_json("playbook", "--repo", "alpha", cwd=self.work)
         self.assertEqual(out["repos"][0]["path"], str(repo))
 
     def test_orch_start_requires_workspace(self) -> None:
-        """orch-start（含 --dry-run）报错：没有配置主工作台，先跑 install.py；不调 herdr、不建任务目录"""
+        """orch-start（含 --dry-run）报错：没有配置主工作台，给出配上的命令（装着的那份 install.py，不让人去 clone 里跑）；
+        不调 herdr、不建任务目录"""
         request = self.write_request()
         for extra in (["--dry-run"], []):
             out = self.drover_json("orch-start", "--slug", "cfg-t", "--name", "orch-cfg", "--request-file", request,
                                    *extra, rc=1)
             self.assertFalse(out["ok"])
             self.assertIn("没有配置主工作台", out["error"])
-            self.assertIn("先跑 install.py", out["error"])
+            self.assertIn(INSTALL_WORKSPACE, out["error"])
+            for gone in ("clone", "./install.sh"):
+                self.assertNotIn(gone, out["error"])
             self.assertIn(str(self.state / "config.json"), out["error"])
             self.assertEqual(out["config_file"], str(self.state / "config.json"))
         self.assertEqual(self.herdr_calls(), [])
         self.assertFalse((self.state / "cfg-t").exists())
 
     def test_preflight_reports_missing_config(self) -> None:
-        """preflight 照常 ok，config 里报出没有 config.json、没有主工作台，并提示先跑 install.py"""
+        """preflight 照常 ok，config 里报出没有 config.json、没有主工作台，并给出配上的命令"""
         self.env["HERDR_ENV"] = "1"
         out = self.drover_json("preflight")
         self.assertTrue(out["ok"])
@@ -107,7 +113,7 @@ class ConfigMissingTests(DroverTestCase):
         self.assertIsNone(cfg["workspace"])
         self.assertEqual(cfg["repo_dirs"], [])
         self.assertIn("没有配置主工作台", cfg["warning"])
-        self.assertIn("先跑 install.py", cfg["warning"])
+        self.assertIn(INSTALL_WORKSPACE, cfg["warning"])
 
     def test_wt_does_not_auto_trust(self) -> None:
         """herdr 要求信任仓库时不自动加 --trust-repository（哪个目录都不算可信），报错让先问用户"""

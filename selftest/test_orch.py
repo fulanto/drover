@@ -133,7 +133,7 @@ class OrchStartTests(DroverTestCase):
                 out = self.orch_start("t4", "--kind", "claude", rc=1)
                 self.assertIn(str(self.claude_command), out["error"])
                 self.assertIn("/drover 命令", out["error"])
-                self.assertIn("install.py --host claude", out["error"])
+                self.assertIn("先跑 python3 ~/.drover/pkg/install.py --host claude", out["error"])
         self.assertEqual(self.herdr_calls(), [])
         self.assertFalse((self.state / "t4").exists())
 
@@ -143,7 +143,7 @@ class OrchStartTests(DroverTestCase):
         out = self.orch_start("t5", "--kind", "codex", rc=1)
         self.assertIn(str(self.codex_skill), out["error"])
         self.assertIn("drover 技能", out["error"])
-        self.assertIn("install.py --host codex", out["error"])
+        self.assertIn("先跑 python3 ~/.drover/pkg/install.py --host codex", out["error"])
         self.assertEqual(self.herdr_calls(), [])
 
     def test_reuses_orch_workspace(self) -> None:

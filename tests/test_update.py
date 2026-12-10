@@ -33,6 +33,10 @@ GIT_ID = ["-c", "user.name=drover-test", "-c", "user.email=drover-test@example.i
 MARK = "UPD-MARK-7f3"
 MARK_LINE = f"\n- update 测试新加的一条规则 {MARK}\n"
 ENV_TEXT = "CHANNEL=feishu\nFEISHU_APP_SECRET=update-test-secret\n"
+# 安装命令（bin/drover 的 INSTALL_CMD，照抄入口脚本 install.sh 开头那一句），后面接 install.py 的参数
+INSTALL_CMD = "curl -fsSL https://github.com/fulanto/drover/releases/latest/download/install.sh | sh -s --"
+# 从 git clone 装的做法写在哪（README 的「安装」一节只讲安装命令）
+CLONE_INSTALL_DOC = "docs/development.md 的「从 git clone 安装（开发 drover 的人）」一节"
 
 
 def clean_git_env(home: Path) -> dict:
@@ -54,9 +58,10 @@ def dump(obj: dict) -> str:
 
 
 class UpdateTestBase(InstallTestBase):
-    # 更新通道（config.json 的 update_channel）。下面这些类测的是"拉上游、只快进、重跑 install"本身，按 main 通道跑（作者本机
-    # 的用法，行为和加通道之前一样）；UpdateReleaseTests 是 None：不写这个键，按默认的 release 通道（跟版本 tag）。
-    # 模板远端没打过版本 tag：这些类里输出、看板、watch --main 写的版本号都退回 7 位 sha（UpdateReleaseTests 的远端有 tag）。
+    # 更新通道（config.json 的 update_channel）。这份文件测的是 main 通道："拉上游、只快进、重跑 install"本身（作者本机
+    # 的用法，行为和加通道之前一样）；release 通道（默认：跟发布包）的用例在 tests/test_update_release.py。
+    # UpdateChannelTests 是 None：不写这个键，它的两个用例自己写。
+    # 模板远端没打过版本 tag：这些类里输出、看板、watch --main 写的版本号都退回 7 位 sha（UpdateChannelTests 的远端有 tag）。
     channel = "main"
 
     @classmethod
@@ -339,8 +344,10 @@ class UpdateCopyTests(UpdateTestBase):
         mtime = self.state.stat().st_mtime_ns
         p = self.update(rc=1)
         self.assertTrue(p.stdout.startswith("drover 没更新："), p.stdout)
-        for part in ("git clone", "/tmp/drover-update", "install.py --mode copy", "删掉"):
+        for part in ("git clone", "/tmp/drover-update", "install.py --mode copy", "删掉",
+                     f"见 ~/.drover/pkg/{CLONE_INSTALL_DOC}"):
             self.assertIn(part, p.stdout)
+        self.assertNotIn("README", p.stdout)
         out = self.update_json(rc=1)
         self.assertFalse(out["ok"])
         self.assertIn("--mode copy", out["error"])
@@ -395,10 +402,22 @@ class UpdateBlockedTests(UpdateTestBase):
         self.assertEqual(self.head(self.clone), head)
 
     def test_not_installed(self) -> None:
-        """没有安装记录也没有 ~/.drover/pkg：报没装过、指向 README 的「安装」一节"""
+        """没有安装记录也没有 ~/.drover/pkg：报没装过、直接给安装命令（没装过的机器上没有 README 可看）"""
         p = self.update(rc=1, cli=PKG / "bin" / "drover")
         self.assertIn("没装过 drover", p.stdout)
-        self.assertIn("README 的「安装」一节", p.stdout)
+        self.assertIn(INSTALL_CMD, p.stdout)
+        self.assertNotIn("README", p.stdout)
+
+    def test_link_clone_deleted_points_to_repo_doc(self) -> None:
+        """link 模式装完把 clone 删了（~/.drover/pkg 的软链断了）：退出码 1，说重新 clone 再装，做法指到 drover 仓库里的
+        docs/development.md 那一节——不带 ~/.drover/pkg 下的路径（软链断了，那里什么都没有），也不指 README"""
+        self.clone_install("--host", "claude")
+        shutil.rmtree(self.clone)
+        p = self.update(rc=1, cli=PKG / "bin" / "drover")
+        self.assertIn("不是 git 仓库（clone 挪了或删了）", p.stdout)
+        self.assertIn(f"删了：照 drover 仓库里的 {CLONE_INSTALL_DOC}重新 clone 再装", p.stdout)
+        for gone in ("pkg/docs", "README"):
+            self.assertNotIn(gone, p.stdout)
 
 
 # ---------------------------------------------------------------- --dry-run
@@ -804,13 +823,12 @@ class UpdateManualRecordTests(UpdateTestBase):
         self.assertEqual((version, notes), (new, [f"drover 已更新 {old[:7]}→{new[:7]}（{stamp}，手动）"]))
 
 
-# ---------------------------------------------------------------- 更新通道 release（默认）：只装发布的版本
+# ---------------------------------------------------------------- 更新通道：写了 main、写了不认识的值
 
 
-class UpdateReleaseTests(UpdateTestBase):
-    """config.json 里没有 update_channel 时按 release 走：fetch 上游时带上版本 tag，只快进到上游历史上最新的版本 tag（vX.Y.Z，
-    按数字比大小；带后缀的预发布版、别的分支上的 tag 不算），上游上没打 tag 的新提交不装；一个能用的版本 tag 都没有时不更新、
-    说清楚（no_release，走被挡住那条路）。本地分支停在 tag 上、落后上游是常态，不算落后；本地改动、分叉照旧被挡住。
+class UpdateChannelTests(UpdateTestBase):
+    """config.json 的 update_channel：写 main 的跟 git 上游最新（没打 tag 的提交照样装）；写了不认识的值报错、什么都不改。
+    没写时按 release 走（跟发布包，不碰 git），那一支的用例在 tests/test_update_release.py。
     远端和 GitHub 上一样：初始提交（seed）就是 v0.1.0。"""
     channel = None
 
@@ -826,143 +844,11 @@ class UpdateReleaseTests(UpdateTestBase):
         self.git(self.dev, "push", "-q", "origin", f"refs/tags/{tag}")
         return self.head(self.dev)
 
-    def side_release(self, tag: str) -> None:
-        """在别的分支（side，从 main 当前的提交分出去）上加一个提交、打 tag 推上去，再切回 main：这个 tag 不在 origin/main 的历史上。"""
-        self.git(self.dev, "switch", "-q", "-c", "side")
-        self.push_change("README.md", "\n侧分支上的改动\n", "side：别的分支", branch="side")
-        self.release(tag)
-        self.git(self.dev, "switch", "-q", "main")
-
     def record(self) -> dict:
         return json.loads(self.record_file.read_text()) if self.record_file.exists() else {}
 
     def tracking(self) -> str:
         return self.git(self.clone, "rev-parse", "origin/main")
-
-    def test_fast_forwards_to_latest_release_tag(self) -> None:
-        """选 tag：v0.9.0、v0.10.0（按数字比，v0.10.0 新）、之后没打 tag 的提交上的 v0.11.0-rc1（预发布版不算）、别的分支上的
-        v9.9.9（不在上游历史上）→ 装 v0.10.0。--dry-run 报目标 tag 和落后的提交，当前版本写版本号 v0.1.0；更新后 clone 停在 v0.10.0，
-        origin/main 是更新的提交；再跑是已是最新（不因为落后 origin/main 误报）；输出、看板第二行的两头都写版本号（v0.1.0→v0.10.0），
-        记录里照旧存完整 sha 和两头的 tag"""
-        self.clone_install("--host", "claude")
-        old = self.head(self.clone)
-        self.push_change("flow/routing.md", MARK_LINE, "routing：加一条规则")
-        self.release("v0.9.0")
-        self.push_change("README.md", "\n第 2 条\n", "readme：第 2 条")
-        v010 = self.release("v0.10.0")
-        self.side_release("v9.9.9")
-        latest = self.push_change("README.md", "\n还没发版\n", "readme：还没发版")
-        self.release("v0.11.0-rc1")
-
-        out = self.update_json("--dry-run")
-        self.assertTrue(out["ok"], dump(out))
-        self.assertEqual((out["channel"], out["release"], out["status"], out["behind"]), ("release", "v0.10.0", "behind", 2))
-        self.assertEqual((out["target_sha"], out["upstream_sha"]), (v010, latest))
-        self.assertEqual(out["upstream_commits"], {"count": 2, "titles": ["readme：第 2 条", "routing：加一条规则"]})
-        dry = self.update("--dry-run").stdout
-        self.assertIn("当前 v0.1.0，", dry)
-        self.assertIn("更新通道 release：跟上游上最新的版本 tag（v0.10.0）", dry)
-        self.assertIn("落后 2 个提交（到 v0.10.0）：", dry)
-        self.assertEqual(self.head(self.clone), old)
-
-        lines = self.update().stdout.splitlines()
-        self.assertEqual(lines[0], "drover 已更新：v0.1.0→v0.10.0（2 个新提交）")
-        self.assertEqual((self.head(self.clone), self.tracking()), (v010, latest))
-        self.assertIn(MARK, self.agents.read_text())
-        upd = self.record()["update"]
-        self.assertEqual((upd["from"], upd["to"], upd["from_tag"], upd["to_tag"], upd["count"]),
-                         (old, v010, "v0.1.0", "v0.10.0", 2))
-        d = self.load_cli(self.pkg_dir / "bin" / "drover")
-        stamp = time.strftime("%m-%d %H:%M", time.localtime(upd["at"]))
-        self.assertEqual(d.drover_board(time.time())[1], [f"drover 已更新 v0.1.0→v0.10.0（{stamp}，手动）"])
-
-        out = self.update_json()
-        self.assertTrue(out["ok"], dump(out))
-        self.assertEqual((out["status"], out["before"], out["after"], out["to_tag"]), ("up_to_date", v010, v010, "v0.10.0"))
-        self.assertEqual(self.update().stdout.splitlines()[0], "drover 已是最新（v0.10.0）")
-        self.assertEqual(self.head(self.clone), v010)
-
-    def test_auto_untagged_commits_not_installed(self) -> None:
-        """--auto：上游上没打 tag 的新提交不装（up_to_date，日志写当前版本号 v0.1.0；HEAD、AGENTS.md、安装记录都不动，没有 update
-        记录）；作者打了 tag 之后才装，记录的 from_tag / to_tag 是 v0.1.0 / v0.2.0，watch --main 报 updated(v0.1.0..v0.2.0) rules"""
-        self.clone_install("--host", "claude")
-        old, mtime = self.head(self.clone), self.state.stat().st_mtime_ns
-        new = self.push_change("flow/routing.md", MARK_LINE, "routing：还没发版")
-        p = self.update("--auto")
-        self.assertIn("up_to_date（v0.1.0，没有要装的新版本，没重跑 install）", p.stdout.splitlines()[0])
-        self.assertEqual((self.head(self.clone), self.tracking()), (old, new))
-        self.assertNotIn(MARK, self.agents.read_text())
-        self.assertEqual(self.state.stat().st_mtime_ns, mtime)
-        rec = self.record()
-        self.assertEqual(rec["result"], "up_to_date")
-        self.assertNotIn("update", rec)
-
-        self.release("v0.2.0")
-        p = self.update("--auto")
-        self.assertIn("drover 已更新：v0.1.0→v0.2.0（1 个新提交）", p.stdout.splitlines())
-        self.assertEqual(self.head(self.clone), new)
-        self.assertIn(MARK, self.agents.read_text())
-        rec = self.record()
-        self.assertEqual(rec["result"], "updated")
-        upd = rec["update"]
-        self.assertEqual((upd["from"], upd["to"], upd["from_tag"], upd["to_tag"], upd["count"], upd["announced"]),
-                         (old, new, "v0.1.0", "v0.2.0", 1, False))
-        d = self.load_cli()
-        self.assertEqual(d.drover_main_events(time.time()), ["updated(v0.1.0..v0.2.0) rules"])
-
-    def test_no_release_tag(self) -> None:
-        """一个能用的版本 tag 都没有（远端删了 v0.1.0；只有别的分支上的 v9.9.9）：no_release，不快进、不跑 install，说清楚
-        还没有发布的版本、要跟分支最新怎么配；--auto 记 blocked / no_release"""
-        self.git(self.dev, "push", "-q", "origin", ":refs/tags/v0.1.0")
-        self.side_release("v9.9.9")
-        self.clone_install("--host", "claude")
-        self.push_change("flow/routing.md", MARK_LINE, "routing：没有发版")
-        head, mtime, agents = self.head(self.clone), self.state.stat().st_mtime_ns, self.agents.read_text()
-        out = self.update_json(rc=1)
-        self.assertEqual((out["status"], out["release"], out["channel"]), ("no_release", None, "release"))
-        self.assertIn("origin/main 上还没有发布的版本", out["error"])
-        self.assertIn('"update_channel": "main"', out["error"])
-        self.assertNotIn("install", out)
-        self.assertIn("没重跑 install", self.update(rc=1).stdout.splitlines()[0])
-        self.update("--auto", rc=1)
-        rec = self.record()
-        self.assertEqual((rec["result"], rec["blocked_status"]), ("blocked", "no_release"))
-        self.assertIn("还没有发布的版本", rec["error"])
-        self.assertEqual((self.head(self.clone), self.state.stat().st_mtime_ns, self.agents.read_text()),
-                         (head, mtime, agents))
-
-    def test_dirty_diverged_blocked_and_ahead_kept(self) -> None:
-        """有已跟踪改动又落后 tag / 和 tag 分叉：照旧被挡住（blocked_status dirty / diverged，原因里说落后的是 v0.2.0），什么都不改。
-        clone 比最新的 tag 还新（以前跟过 main）：ahead，不回退，说比最新版本新几个提交"""
-        self.clone_install("--host", "claude")
-        self.push_change("flow/routing.md", MARK_LINE, "routing：加一条规则")
-        self.release("v0.2.0")
-        readme = self.clone / "README.md"
-        readme.write_text(readme.read_text() + "\n本地改动，没提交\n")
-        head, mtime, agents = self.head(self.clone), self.state.stat().st_mtime_ns, self.agents.read_text()
-        self.update("--auto", rc=1)
-        rec = self.record()
-        self.assertEqual((rec["result"], rec["blocked_status"]), ("blocked", "dirty"))
-        self.assertIn("又落后 v0.2.0 1 个提交", rec["error"])
-        self.assertEqual((self.head(self.clone), self.state.stat().st_mtime_ns, self.agents.read_text()),
-                         (head, mtime, agents))
-
-        self.git(self.clone, "commit", "-q", "-am", "本地提交，和 v0.2.0 分叉")
-        head = self.head(self.clone)
-        out = self.update_json(rc=1)
-        self.assertEqual(out["status"], "diverged")
-        self.assertIn("clone 和 v0.2.0 分叉了", out["error"])
-        self.assertEqual((self.head(self.clone), self.state.stat().st_mtime_ns), (head, mtime))
-
-        newest = self.push_change("README.md", "\n还没发版\n", "readme：还没发版")
-        self.git(self.clone, "fetch", "-q", "origin")
-        self.git(self.clone, "reset", "-q", "--hard", "origin/main")
-        out = self.update_json()
-        self.assertTrue(out["ok"], dump(out))
-        self.assertEqual((out["status"], out["ahead"], out["after"], out["to_tag"]), ("ahead", 1, newest, None))
-        first = self.update().stdout.splitlines()[0]
-        self.assertEqual(first, "drover 已是最新（v0.2.0+1）；本地比最新版本 v0.2.0 新 1 个提交，不回退")
-        self.assertEqual(self.head(self.clone), newest)
 
     def test_main_channel_follows_branch(self) -> None:
         """config.json 写 update_channel: main（作者本机）：和加通道之前一样跟上游最新，没打 tag 的提交照样装。fetch 多给一条有目的端

@@ -234,7 +234,10 @@ class PlaybookTests(PlaybookTestBase):
             self.assertFalse(out["ok"])
             self.assertIn(value, out["error"])
             self.assertIn("不存在", out["error"])
-            self.assertIn("install.py --profile", out["error"])
+            for cmd in ("`python3 ~/.drover/pkg/install.py --profile <名字|目录>`",
+                        "`python3 ~/.drover/pkg/install.py --profile none`"):
+                self.assertIn(cmd, out["error"])
+            self.assertNotIn("包目录", out["error"])
             self.assertIn("profile 写包里有的名字（example）", out["error"])  # 列出包里有的 profile
             self.assertFalse(out["profile"]["exists"])
             p = self.drover("playbook", "--repo", "alpha", "--text", rc=1)  # --text 也不能静默

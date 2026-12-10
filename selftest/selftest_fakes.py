@@ -23,7 +23,8 @@
   - pane list：返回固定的假 ID，state["pane_info"][pane] 里写的（cwd、workspace_id、agent）并进那一条；workspace list：
     state["workspaces"]（默认空列表）；status：server 在运行
   - server 没开（drover start 用）：state["server"] = "stopped" 时 status 报 not running，别的命令都报 server_not_running
-    （同真的 herdr）。裸 herdr（不带参数）每次往 state["attaches"] 记一条 {cwd, tty, size, started_server}：server 没开就
+    （同真的 herdr）。裸 herdr（不带参数）每次往 state["attaches"] 记一条 {cwd, tty, size, started_server}，往
+    state["launches"] 记一条 {exe（被执行的那个路径）, path（拿到的 PATH）}，两个列表一一对应：server 没开就
     把它开起来（state["on_server_start"] 并进 state：恢复出来的 workspace / pane / agent），然后像真的界面进程一样开着，
     到终端关掉才退出；state["server_start_fail"] 为真时开不起来、退出码 1。server 开着时打印一行 FAKE-HERDR-UI 就退出。
   - workspace create [--cwd D] [--label L] [--focus|--no-focus]：workspaces 里加一个（没给 label 用目录名），根 pane 是一个
@@ -144,6 +145,7 @@ def attach_ui():
     attach = {"cwd": os.getcwd(), "tty": tty, "size": list(os.get_terminal_size(sys.stdout.fileno())) if tty else None,
               "started_server": state.get("server", "running") != "running" and not state.get("server_start_fail")}
     state.setdefault("attaches", []).append(attach)
+    state.setdefault("launches", []).append({"exe": sys.argv[0], "path": os.environ.get("PATH", "")})
     if state.get("server", "running") == "running":
         save()
         print("FAKE-HERDR-UI focus=%s" % state.get("focus"))

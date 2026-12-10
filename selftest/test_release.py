@@ -323,7 +323,8 @@ class ManualReleaseTests(ReleaseCase):
         self.assertNotIn("session_id", self.record())
         out = self.release(rc=1)
         self.assertFalse(out["ok"])
-        for text in ("没有会话 ID", "herdr integration status", "herdr integration install codex"):
+        for text in ("没有会话 ID", "herdr integration status", "herdr integration install codex",
+                     "（或重跑 python3 ~/.drover/pkg/install.py）"):
             self.assertIn(text, out["error"])
         self.assertTrue(group_alive(spec["pgid"]))
         self.assertEqual(self.record()["state"], "running")

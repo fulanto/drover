@@ -20,6 +20,8 @@ import unittest
 from selftest_support import PKG, DroverTestCase
 
 PLUGIN = "com.codreamer.herdr.oncall"
+# 提示里让人重跑安装程序的写法：装着的那份（~/.drover/pkg 三种安装方式下都指向它；发布包装的机器上没有 clone）
+INSTALL_PY = "python3 ~/.drover/pkg/install.py"
 ACTIONS = {"pair": "pair-feishu", "unpair": "unpair-feishu", "test": "test", "on": "enable", "off": "disable"}
 ENV_SECRET = "envfile-secret-7f3a9c"
 STATUS_SECRET = "status-secret-2b8d41"
@@ -245,6 +247,7 @@ class OncallCliTests(DroverTestCase):
         self.set_plugin(version="0.5.0", source="github", status=None, actions=["toggle", "pair"])
         out = self.drover_json("oncall", "pair", rc=1)
         self.assertIn("没有 pair-feishu", out["error"])
+        self.assertIn(f"重跑 {INSTALL_PY} 更新", out["error"])
         self.assertFalse([c for c in self.herdr_calls() if c[:3] == ["plugin", "action", "invoke"]])
 
     def test_action_failure_reported(self) -> None:
@@ -254,7 +257,8 @@ class OncallCliTests(DroverTestCase):
         self.assertEqual(out["error"]["code"], "plugin_action_failed")
 
     def test_not_installed(self) -> None:
-        """没装插件：动作和 status 都 ok: false，提示重跑 install.py --oncall（飞书 oncall 是选装的）"""
+        """没装插件：动作和 status 都 ok: false，提示重跑装着的那份 install.py --oncall（飞书 oncall 是选装的），不让人去
+        clone 里跑"""
         state = self.herdr_state()
         state["plugins"] = []
         self.set_herdr_state(state)
@@ -262,7 +266,8 @@ class OncallCliTests(DroverTestCase):
             out = self.drover_json("oncall", action, rc=1)
             self.assertFalse(out["ok"])
             self.assertIn("没装飞书 oncall", out["error"])
-            self.assertIn("install.py --oncall", out["error"])
+            self.assertIn(f"重跑 {INSTALL_PY} --oncall", out["error"])
+            self.assertNotIn("clone", out["error"])
         self.assertFalse([c for c in self.herdr_calls() if c[:3] == ["plugin", "action", "invoke"]])
 
     # ---- status
@@ -302,15 +307,15 @@ class OncallCliTests(DroverTestCase):
         self.set_main(registered=False)
         out = self.drover_json("oncall", "status")
         hints = "\n".join(out["hints"])
-        for word in ("drover.env 不在", "main-register", "drover oncall on", f"herdr plugin enable {PLUGIN}",
-                     "drover oncall pair"):
+        for word in (f"drover.env 不在：插件按单独使用时的规则通知（不分角色），重跑 {INSTALL_PY} 补上", "main-register",
+                     "drover oncall on", f"herdr plugin enable {PLUGIN}", "drover oncall pair"):
             self.assertIn(word, hints)
         self.assertEqual((out["drover"]["drover_env"]["present"], out["drover"]["main_agent"]["registered"]),
                          (False, False))
         self.assertIs(out["drover"]["plugin"]["herdr_enabled"], False)
         self.write_drover_env("MAIN_AGENT_NAME=drover\n")
         out = self.drover_json("oncall", "status")
-        self.assertIn("刷新", "\n".join(out["hints"]))
+        self.assertIn(f"重跑 {INSTALL_PY} 刷新", "\n".join(out["hints"]))
         self.assertFalse(out["drover"]["drover_env"]["up_to_date"])
 
     def test_status_hints_owner_elsewhere(self) -> None:
@@ -356,7 +361,7 @@ class OncallCliTests(DroverTestCase):
         self.assertTrue(out["drover"]["drover_env"]["present"])
         self.set_plugin(version="0.6.6", source="github", status=None)
         out = self.drover_json("oncall", "status", rc=1)
-        self.assertIn("install.py", out["error"])
+        self.assertIn(f"重跑 {INSTALL_PY} 会更新它", out["error"])
 
     def test_status_script_failure(self) -> None:
         """status 脚本没给出 JSON：ok: false，带退出码说明"""

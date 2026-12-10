@@ -347,6 +347,7 @@ class RulesTests(AutoUpdateCase):
         """AGENTS.md 里没有区块、标记不成对：报错（JSON），退出码 1，不写 main-rules.json；没配主工作台：报错让先跑 install"""
         out = json.loads(self.rules(rc=1))
         self.assertIn("没有 drover 区块", out["error"])
+        self.assertIn("或重跑 python3 ~/.drover/pkg/install.py 补上", out["error"])
         self.agents_md.write_text(f"{BEGIN}\n只有开头\n")
         self.assertIn("没有 drover 区块", json.loads(self.rules(rc=1))["error"])
         self.assertFalse((self.state / "main-rules.json").exists())
@@ -633,6 +634,42 @@ class VersionLabelTests(AutoUpdateCase):
         for where, sha in ((str(self.work), c3), (str(repo), SHA_A), (None, c3)):
             self.assertEqual(d.version_label(where, sha), sha[:7], where)
         self.assertIsNone(d.version_label(str(repo), None))
+
+    @staticmethod
+    def write_release(root: Path, version: str, commit: str, history: list) -> Path:
+        """假的包目录（包形态：包根有 RELEASE.json，没有 .git）：history 是 [(版本号, 提交)]，新的在前。"""
+        root.mkdir(parents=True)
+        (root / "RELEASE.json").write_text(json.dumps({
+            "schema": 1, "version": version, "commit": commit,
+            "history": [{"version": v, "commit": c, "titles": []} for v, c in history]}))
+        return root
+
+    def test_release_package_versions(self) -> None:
+        """包形态：drover_version 读 RELEASE.json 的 commit，算版本号用的 git 仓库没有（drover_repo 是 None）；版本号查 history——
+        正好是哪个发布版本的提交就写版本号（同一个提交有几个取排在前面的），查不到写 7 位 sha，不去问 git（包目录外面套着别人的
+        git 仓库、那个提交上有 tag 也一样）；给了包目录看那个包（更新时旧代码拿它查新包的版本号），不给看跑着的这份；
+        release_tag_at、version_pair 同。history 里不成样子的项跳过"""
+        d = self.load_drover()
+        outer = self.tmp / "outer"
+        c1 = self.init_repo(outer, {"a.txt": "1\n"})
+        self.git(outer, "tag", "v9.9.9")
+        history = [("v0.2.0", SHA_B), ("v0.1.1", SHA_B), ("v0.1.0", SHA_A)]
+        old = self.write_release(outer / "releases" / "v0.1.0", "v0.1.0", SHA_A, history[2:])
+        new = self.write_release(outer / "releases" / "v0.2.0", "v0.2.0", SHA_B, history)
+        self.assertEqual((d.drover_version(new), d.drover_repo(new)), (SHA_B, None))
+        for where, sha, want in ((new, SHA_B, "v0.2.0"), (new, SHA_A, "v0.1.0"), (old, SHA_B, SHA_B[:7]),
+                                 (new, c1, c1[:7]), (new, None, None)):
+            self.assertEqual(d.version_label(str(where), sha), want, (where.name, sha))
+        self.assertEqual([d.release_tag_at(str(new), sha) for sha in (SHA_B, SHA_A, c1, None)],
+                         ["v0.2.0", "v0.1.0", None, None])
+        self.assertEqual(d.version_pair(str(new), SHA_A, SHA_B), ("v0.1.0", "v0.2.0"))
+        d.PKG_ROOT = old  # 跑着的是旧包
+        self.assertEqual((d.drover_version(), d.drover_repo()), (SHA_A, None))
+        self.assertEqual([d.version_label(d.drover_repo(), sha) for sha in (SHA_A, SHA_B)], ["v0.1.0", SHA_B[:7]])
+        self.assertEqual(d.release_tag_at(None, SHA_A), "v0.1.0")
+        (old / "RELEASE.json").write_text(json.dumps({"version": "v0.1.0", "commit": SHA_A, "history": [
+            "不是对象", {"version": "v0.0.9"}, {"version": "nightly", "commit": SHA_C}, {"version": "v0.0.8", "commit": SHA_B}]}))
+        self.assertEqual([d.version_label(None, sha) for sha in (SHA_A, SHA_B, SHA_C)], ["v0.1.0", "v0.0.8", SHA_C[:7]])
 
 
 # ---------------------------------------------------------------- 看板上的 drover 状态

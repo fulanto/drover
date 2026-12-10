@@ -42,7 +42,9 @@ def default_sigint() -> None:
     signal.signal(signal.SIGINT, signal.SIG_DFL)
 
 
-class StartTests(DroverTestCase):
+class StartCase(DroverTestCase):
+    """准备和执行 drover start 的公共部分（不带用例：test_herdr_bin.py 的"用自带的 herdr 起"也用它）。"""
+
     def setUp(self) -> None:
         super().setUp()
         self.assert_fake_herdr()
@@ -81,13 +83,15 @@ class StartTests(DroverTestCase):
     # ---- 执行
 
     def start(self, *args: str, env: Optional[dict] = None, timeout: float = 90, answers: tuple = (),
-              stdin: Optional[int] = None, when_asked: Optional[Callable] = None) -> tuple:
+              stdin: Optional[int] = None, when_asked: Optional[Callable] = None,
+              script: Optional[Path] = None) -> tuple:
         """在假终端里敲 drover start。屏幕上出现"按回车"就按一次回车；每出现一次"起哪个"的输入提示，照 answers 的顺序答
         一个（字节是敲进终端的，整数是发给进程的信号），答之前 herdr 被调过的命令记进 self.calls_when_asked、再调一次
-        when_asked（提问摆着的时候别处发生的事）。stdin 给了就是输入不接终端（输出照接）。返回 (退出码, 终端上的全部输出)。"""
+        when_asked（提问摆着的时候别处发生的事）。stdin 给了就是输入不接终端（输出照接）。script 给了就执行它（另一份
+        bin/drover，比如假发布包里的）。返回 (退出码, 终端上的全部输出)。"""
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
-        proc = subprocess.Popen([sys.executable, str(DROVER), "start", *args], env={**self.env, **(env or {})},
+        proc = subprocess.Popen([sys.executable, str(script or DROVER), "start", *args], env={**self.env, **(env or {})},
                                 cwd=str(self.tmp), stdin=slave if stdin is None else stdin, stdout=slave, stderr=slave,
                                 start_new_session=True, preexec_fn=default_sigint)
         os.close(slave)
@@ -187,6 +191,8 @@ class StartTests(DroverTestCase):
         """到现在为止每次 herdr agent start 敲进去的 pane。"""
         return [c[c.index("--pane") + 1] for c in self.calls("agent", "start")]
 
+
+class StartTests(StartCase):
     # ---- server 没开
 
     def test_server_stopped_starts_server_then_main_session(self) -> None:

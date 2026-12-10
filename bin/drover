@@ -58,8 +58,9 @@ JSON 对象，字段 ok 表示是否成功；失败时 error 字段说明原因�
                 顺带记下主会话载入时的规则（main-rules.json）、触发自动更新检查
   oncall        飞书 oncall（内置的 herdr-oncall 插件）：pair 发起配对并给出配对链接（--wait 等到配上再发测试消息），
                 unpair / test / on / off 交给插件执行，status 看插件、飞书配对和主会话登记状态
-  update        更新 drover 自己：fetch 并快进 clone（只快进）、按安装记录的模式和宿主重跑 install、--check，
-                打印几行结果和下一步；--dry-run 只 fetch 看要拉什么，--json 输出 JSON；
+  update        更新 drover 自己：默认（release 通道）查发布页、下最新的发布包、跑新包的 install（机器还是 git clone 装的
+                就换成发布包）；config.json 写 update_channel: main 的 fetch 并快进 clone（只快进）、按安装记录的模式和
+                宿主重跑 install。之后 --check，打印几行结果和下一步；--dry-run 只看要更新什么，--json 输出 JSON；
                 --auto 是后台的自动更新（主会话那边的 main-register、watch --main、board 到时间了起它，无人值守，
                 结果写 auto-update.json）
   rules         主会话读 drover 规则的改动（不用 /clear）：AGENTS.md 里的 drover 区块和主会话载入时的比，只给差别；
@@ -108,8 +109,13 @@ HOME = Path.home()
 # 状态目录放在 ~/.drover 而不是 ~/.claude：~/.claude 是 Claude Code 的配置目录，agent 往里写报告会被强制审批，规则放行不了。
 # 环境变量 DROVER_STATE_DIR 可以换成别的目录（config.json、任务记录、heavy 调度状态、基线缓存都跟着走）：自测和调试用临时目录，不碰真实状态。
 STATE_HOME = Path(os.environ.get("DROVER_STATE_DIR") or HOME / ".drover").expanduser()
-# drover 包的根目录（bin/drover 的上一级）：软链安装时解析到包的源码目录（clone），复制安装时是 ~/.drover/pkg。
+# drover 包的根目录（bin/drover 的上一级）：软链安装时解析到包的源码目录（clone），复制安装时是 ~/.drover/pkg，发布包是
+# ~/.drover/releases/<版本>。启动时解析一次：这个进程加载的就是这个目录里的代码。
 PKG_ROOT = Path(__file__).resolve().parent.parent
+# 启动这个进程的入口，不解析软链：装好以后是 ~/.drover/bin/drover（install.py 的 BIN_LINK），直接跑 clone 里的 bin/drover 时
+# 就是那个文件。更新以后入口指向的可能已经不是 PKG_ROOT（发布包每版一个目录，更新是把 ~/.drover/pkg 换个指向）：现在装着的
+# 是哪一份看 installed_code()；起后台命令（update --auto、upkeep、board --tab）也写入口，执行时才解析——旧版本的目录过两版会被删。
+ENTRY = Path(os.path.abspath(__file__))
 # 本机配置（install.py 写）：workspace 是主工作台目录（主会话和编排者的工作目录，也是可信仓库根目录），
 # repo_dirs 是按名字找仓库的目录，按顺序找（没写时就是 workspace，和 install.py 一致）。
 # 主工作台没有默认值：没有配置文件（没跑过 install.py）时不自动信任任何目录，按名字找仓库只看当前目录，
@@ -131,13 +137,16 @@ CONFIG = load_config()
 TRUSTED_ROOT = Path(CONFIG["workspace"]).expanduser() if CONFIG.get("workspace") else None
 REPO_DIRS = [Path(d).expanduser()
              for d in (CONFIG.get("repo_dirs") or ([CONFIG["workspace"]] if TRUSTED_ROOT else []))]
-NO_WORKSPACE_ERROR = (f"没有配置主工作台（{CONFIG_FILE} 的 workspace），先跑 install.py：在 drover 的 clone 里执行 "
-                      "./install.sh --workspace <主工作台目录>（你平时放各个仓库、开主会话的目录，不能是家目录）")
+# 装好以后重跑安装程序的写法，提示里要人重跑 install 的地方都用它：~/.drover/pkg 三种安装方式下都指向装着的那份。不写
+# "在 clone 里跑""在包目录里跑"：用发布包装的机器上没有 clone，当前目录里也没有 install.py、install.sh。
+INSTALL_PY_CMD = "python3 ~/.drover/pkg/install.py"
+NO_WORKSPACE_ERROR = (f"没有配置主工作台（{CONFIG_FILE} 的 workspace），先配上：{INSTALL_PY_CMD} --workspace <主工作台目录>"
+                      "（你平时放各个仓库、开主会话的目录，不能是家目录）")
 AGENT_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,59}$")
-# 状态目录下的固定目录（install.py 和本脚本建的，oncall-images 是飞书 oncall 插件按 drover.env 的 CHAT_IMAGE_DIR 存飞书图片的），
-# 任务 slug 不能和它们重名。
-RESERVED_SLUGS = ("pkg", "src", "bin", "backups", "baselines", "locks", "oncall-images", "tools")
+# 状态目录下的固定目录（install.py 和本脚本建的，oncall-images 是飞书 oncall 插件按 drover.env 的 CHAT_IMAGE_DIR 存飞书图片的，
+# releases 是发布包解开的各个版本、downloads 是下到一半的包），任务 slug 不能和它们重名。
+RESERVED_SLUGS = ("pkg", "src", "bin", "backups", "baselines", "locks", "oncall-images", "tools", "releases", "downloads")
 HERDR_WORKTREES = HOME / ".herdr" / "worktrees"
 # 安装后的 CLI 固定入口（install.py 的 BIN_LINK），写进任务书让 worker 执行的命令用它。写成字面的 ~ 路径：
 # 权限规则 Bash(~/.drover/bin/drover heavy:*)（install.py 加进全局，worker 也有）按命令文本的字面前缀匹配，
@@ -148,6 +157,9 @@ DROVER_CMD = "~/.drover/bin/drover"
 # 这个常量，子命令名只写在这里（install.py 不 import 本文件，那边另有一份同名常量）。和 DROVER_CMD 一样写完整路径：
 # ~/.drover/bin 不在 PATH 上的终端里也能照着敲。
 START_CMD = f"{DROVER_CMD} start"
+# 安装命令（入口脚本 install.sh 开头写的用法，照抄；后面接 install.py 的参数）：下最新的发布包来装，钉住版本的 herdr 跟着
+# 包走。提示里让人"重跑安装命令"的地方用 reinstall_cmd()。
+INSTALL_CMD = "curl -fsSL https://github.com/fulanto/drover/releases/latest/download/install.sh | sh -s --"
 # claude / codex 在新目录启动时的信任弹窗。
 TRUST_PROMPT_RE = re.compile(
     r"(?i)(do you trust|trust (the|this) (files|folder|directory|workspace|project)|trust the contents)"
@@ -534,9 +546,98 @@ def parse_herdr_error(text: str) -> Optional[dict]:
     return None
 
 
+# herdr 在哪（herdr_bin）。用户自己装的优先：PATH 上的，没有再看 herdr 官方安装脚本装到的目录（和 install.py 的 herdr_bin
+# 同一个顺序）。都没有才是发布包自带的那份：入口脚本 install.sh 把钉住版本的程序放在 HERDR_TOOLS/<版本>/herdr，正在用的
+# 那一版是软链 HERDR_LINK -> ../<版本>/herdr。软链由 install.py 在它不在时建；换指向只有 drover start 在确认后台没在跑、
+# 要起后台之前做（server_launch）——这样按名字敲到的 herdr 和跑着的后台总是同一版（版本不同、herdr 的编号协议又变了的
+# 话，控制命令会报 protocol_mismatch）。
+HERDR_TOOLS = STATE_HOME / "tools" / "herdr"
+HERDR_LINK = HERDR_TOOLS / "bin" / "herdr"
+# 钉的 herdr 版本号（RELEASE.json 的 herdr.version）要拼进路径，和 install.py 同一条规则：整串是数字开头，后面只有数字、
+# 英文字母和 . _ + -（没有路径分隔符，也就不会是 bin、..；用 fullmatch，末尾带换行的不认）。
+HERDR_VERSION_RE = re.compile(r"[0-9][0-9A-Za-z._+-]*")
+
+
+def is_program(path: Path) -> bool:
+    return path.is_file() and os.access(path, os.X_OK)
+
+
+def herdr_install_dirs() -> list:
+    """herdr 官方安装脚本装到的目录（install.py 的 herdr_fallback_dirs）：设了 HERDR_INSTALL_DIR 是它，再是 ~/.local/bin。"""
+    custom = os.environ.get("HERDR_INSTALL_DIR")
+    return [*([Path(custom).expanduser()] if custom else []), HOME / ".local" / "bin"]
+
+
+def herdr_bin() -> Optional[str]:
+    """herdr 在哪，顺序见上面的说明；都没有返回 None。软链要解析得到可执行文件才算（指向的版本目录没了不算）。每次现找、
+    不记：看板和追踪是长进程，用户后来自己装了 herdr 要认得到。"""
+    candidates = [*(d / "herdr" for d in herdr_install_dirs()), HERDR_LINK]
+    return shutil.which("herdr") or next((str(c) for c in candidates if is_program(c)), None)
+
+
+def herdr_argv(args: list) -> list:
+    """调 herdr 的命令行。哪都找不到时还是写名字：run() 报"找不到命令 herdr"，和以前一样。"""
+    return [herdr_bin() or "herdr", *args]
+
+
+def herdr_is_bundled() -> bool:
+    """drover 现在用的 herdr 是不是自带的那份（解析后落在 HERDR_TOOLS 里：经软链找到的，或者软链所在的目录就在 PATH 上）。"""
+    exe = herdr_bin()
+    return bool(exe) and is_under(exe, HERDR_TOOLS)
+
+
+def pinned_herdr() -> Optional[Path]:
+    """这一版 drover 钉的那份自带 herdr 的程序文件。不是发布包形态（git clone、copy 副本没有钉的版本）、文件不在是 None。"""
+    pin = release_info().get("herdr")
+    version = pin.get("version") if isinstance(pin, dict) else None
+    if not isinstance(version, str) or not HERDR_VERSION_RE.fullmatch(version):
+        return None
+    exe = HERDR_TOOLS / version / "herdr"
+    return exe if is_program(exe) else None
+
+
+def link_herdr(pinned: Path) -> None:
+    """把 HERDR_LINK 指到 pinned（相对软链 ../<版本>/herdr）；已经指着它就不动。先在旁边建好再改名，中途断了不留半截。"""
+    target = os.path.join("..", pinned.parent.name, pinned.name)
+    try:
+        if HERDR_LINK.is_symlink() and os.readlink(HERDR_LINK) == target:
+            return
+        HERDR_LINK.parent.mkdir(parents=True, exist_ok=True)
+        tmp = HERDR_LINK.with_name(f".{HERDR_LINK.name}.{os.getpid()}")
+        tmp.unlink(missing_ok=True)
+        os.symlink(target, tmp)
+        os.replace(tmp, HERDR_LINK)
+    except OSError as exc:
+        raise DroverError(f"自带的 herdr 用不上：软链 {home_path(HERDR_LINK)} 指不到 {home_path(pinned)}（{exc}）")
+
+
+def prune_herdr_versions(keep: Path) -> None:
+    """删掉 HERDR_TOOLS 下旧版本的 herdr：除了 keep 所在的版本目录和软链所在的 bin，别的真目录都删。软链、文件不动；
+    删不掉不算错，下次再删。只在软链已经换到 keep、确认后台没在跑之后调：这时没有进程在用旧版本。"""
+    kept = (keep.parent.name, HERDR_LINK.parent.name)
+    with contextlib.suppress(OSError):
+        for entry in sorted(HERDR_TOOLS.iterdir()):
+            if entry.is_dir() and not entry.is_symlink() and entry.name not in kept:
+                shutil.rmtree(entry, ignore_errors=True)
+
+
+def reinstall_cmd(hosts: list) -> str:
+    """重跑安装的那条命令：INSTALL_CMD 带上安装记录里的宿主（不带的话 install 按本机重新判断，update_host_args）。"""
+    return " ".join([INSTALL_CMD, *update_host_args(hosts)])
+
+
+def herdr_missing_fix() -> str:
+    """哪都找不到 herdr 时怎么办（半句，接在"先"后面）。发布包自带 herdr：重跑安装命令，入口脚本看到钉的那份不在会把它
+    取回来；git 形态的安装没带：去官方地址装，或者让 install.py 替你装。"""
+    if release_info():
+        hosts = installed_hosts(read_json_dict(INSTALL_STATE_FILE))
+        return f"重跑一遍 drover 的安装命令把自带的那份取回来（{reinstall_cmd(hosts)}）"
+    return f"照 {HERDR_INSTALL_URL} 装（或者重跑 drover 的 install.py 时加 --install-deps）"
+
+
 def herdr(args: list, *, timeout: Optional[float] = 120) -> tuple[bool, dict]:
     """调用 herdr。成功返回 (True, result)，失败返回 (False, error)，error 至少有 code 和 message。"""
-    p = run(["herdr", *args], timeout=timeout)
+    p = run(herdr_argv(args), timeout=timeout)
     if p.returncode == 0:
         try:
             body = json.loads(p.stdout)
@@ -562,13 +663,12 @@ def desktop_terminal() -> bool:
 
 
 def desktop_terminal_text() -> str:
-    """桌面版 Herdr 的终端里说的那句话：这是哪种终端、drover 要在哪用、怎么过去（敲启动命令，START_CMD）；没有 herdr 命令时
-    先说去哪装（install.py 的 plan_herdr：缺 herdr 时加了 --install-deps 才替你装）。一行、句末不带标点，嵌得进
-    "不是主会话（原因）"那样的句子。"""
+    """桌面版 Herdr 的终端里说的那句话：这是哪种终端、drover 要在哪用、怎么过去（敲启动命令，START_CMD）；哪都没有 herdr
+    时先说怎么弄来（herdr_missing_fix；自带的那份在、只是软链还没建不算没有：启动命令会建，ensure_herdr）。一行、句末不带
+    标点，嵌得进"不是主会话（原因）"那样的句子。"""
     enter = f"在这个终端里运行 {START_CMD}"
-    if not shutil.which("herdr"):
-        enter = (f"这台机器上还没有 herdr 命令，先照 {HERDR_INSTALL_URL} 装（或者重跑 drover 的 install.py 时加 "
-                 f"--install-deps），再{enter}")
+    if not (herdr_bin() or pinned_herdr()):
+        enter = f"这台机器上还没有 herdr 命令，先{herdr_missing_fix()}，再{enter}"
     where = f"（{home_path(TRUSTED_ROOT)}）" if TRUSTED_ROOT else ""
     return (f"这是桌面版 Herdr 的终端，drover 要在命令行版 Herdr（{HERDR_TUI_URL}）里用：{enter}，"
             f"它会打开命令行版 Herdr、在主工作台{where}起好主会话并把你带进去")
@@ -620,7 +720,8 @@ def resolve_repo(value: str) -> str:
                 return p.stdout.strip()
     if not REPO_DIRS:
         raise DroverError(f"找不到仓库 {value}：不是仓库路径（相对路径按当前目录算）；{CONFIG_FILE} 里没有配置 "
-                            "repo_dirs / workspace，按名字只在当前目录下找。写绝对路径，或者先跑 install.py 配好主工作台")
+                            f"repo_dirs / workspace，按名字只在当前目录下找。写绝对路径，或者先配上主工作台：{INSTALL_PY_CMD} "
+                            "--workspace <主工作台目录>")
     raise DroverError(f"找不到仓库 {value}：既不是仓库路径，也不在 {', '.join(map(str, REPO_DIRS))} 下"
                         f"（目录在 {CONFIG_FILE} 的 repo_dirs 里配）")
 
@@ -682,8 +783,8 @@ def profile_info() -> dict:
         info["error"] = (f"{CONFIG_FILE} 的 profile 是 {raw!r}，但目录 {path} 不存在：团队规则（迁移流程、推送前确认、"
                          "编码规范）会读不到。修法：profile 写包里有的名字（"
                          + ("、".join(available_profiles()) or f"{PROFILES_DIR} 下没有")
-                         + "）或团队 profile 目录的路径（在 drover 包目录里跑 `python3 install.py --profile <名字|目录>`，"
-                         "或直接编辑 config.json）；不用团队 profile 就去掉这个键（`python3 install.py --profile none`）。")
+                         + f"）或团队 profile 目录的路径（跑 `{INSTALL_PY_CMD} --profile <名字|目录>`，"
+                         f"或直接编辑 config.json）；不用团队 profile 就去掉这个键（`{INSTALL_PY_CMD} --profile none`）。")
     return info
 
 
@@ -866,7 +967,7 @@ def cmd_playbook_text(a: argparse.Namespace) -> int:
 def herdr_server_status() -> tuple[str, str]:
     """(herdr status 里 server 那一段 status 行的第一个词, 整段输出)：开着是 running，没开是 not（实测 herdr 0.9.5 写的是
     "status: not running"，退出码 0），认不出是 unknown。server 没开时只有这条命令不报错，别的都报 server_not_running。"""
-    p = run(["herdr", "status"], timeout=30)
+    p = run(herdr_argv(["status"]), timeout=30)
     m = re.search(r"^server:\s*\n\s+status:\s*(\S+)", p.stdout, re.M)
     return (m.group(1) if m else "unknown"), p.stdout
 
@@ -886,8 +987,8 @@ def cmd_preflight(a: argparse.Namespace) -> dict:
     if os.environ.get("HERDR_ENV") != "1":
         raise DroverError(outside_herdr(f"不在 Herdr 中（HERDR_ENV 不是 1），无法派发。在终端里运行 {START_CMD} 开主会话"
                                         "（已经开着的会直接接进去），在主会话里再派发。"))
-    if not shutil.which("herdr"):
-        raise DroverError("找不到 herdr 命令")
+    if not herdr_bin():
+        raise DroverError(f"找不到 herdr 命令：{herdr_missing_fix()}")
     server_status, output = herdr_server_status()
     if server_status != "running":
         raise DroverError("herdr server 没在运行", server_status=server_status, output=tail(output))
@@ -1212,7 +1313,7 @@ def wt_fetch_error(command: str, tries: int, stderr: str) -> str:
 
 def fetch_ref(repo: str, sync: dict, prefetched: dict, fail, ref: str, remote: str, remote_branch: str,
               missing_ok: bool = False, extra: tuple = ()) -> bool:
-    """fetch 一条远端分支（extra 是同一次 fetch 里顺带的 refspec，update 用它带上版本 tag，见 update_fetch_extra），结果记进
+    """fetch 一条远端分支（extra 是同一次 fetch 里顺带的 refspec，update 用它带上版本 tag，见 update_sync），结果记进
     sync["fetch"]。prefetched 里的不再 fetch；missing_ok 时远端没有这条分支返回 False；
     其他失败抛 DroverError，文案由 fail(命令, 尝试次数, stderr) 给（wt 和 update 要说各自的话）。"""
     if ref in prefetched:
@@ -1234,7 +1335,7 @@ def fetch_ref(repo: str, sync: dict, prefetched: dict, fail, ref: str, remote: s
 def fetch_upstream(repo: str, explicit: Optional[str], prefetched: dict, fail, extra=lambda up: ()) -> tuple:
     """fetch 主检出当前分支的上游（和显式 --base 的远端分支，同一条只 fetch 一次，prefetched 里的不再 fetch；extra(认出的上游)
     给跟着上游那次 fetch 顺带的 refspec），定出上游。返回 (sync, up, remotes, branch)：有上游时 sync 里有 upstream /
-    upstream_sha、status 还是 None（位置由调用方判断：fetch_source 和上游比，update 按通道定目标）；没有上游时 status 是
+    upstream_sha、status 还是 None（位置由调用方判断：fetch_source 和上游比，update_sync 也是、--dry-run 时不快进）；没有上游时 status 是
     detached / upstream_gone / no_upstream。fetch 失败的文案由 fail 给（见 fetch_ref）。调用方持有 repo_sync_lock。"""
     remotes = git_out(repo, "remote").split()
     branch = current_branch(repo)
@@ -1270,7 +1371,7 @@ def fetch_upstream(repo: str, explicit: Optional[str], prefetched: dict, fail, e
 
 def fetch_source(repo: str, explicit: Optional[str], prefetched: dict, fail) -> tuple:
     """fetch_upstream，再按 fast_forward_source 判断主检出相对上游的位置，落后就快进。返回 (sync, up, remotes, branch)。
-    sync_source（wt / integrate）用；update 用 fetch_upstream 再按更新通道自己定目标（update_sync）。调用方持有 repo_sync_lock。"""
+    sync_source（wt / integrate）用；update 的 main 通道用 fetch_upstream 再自己判断（update_sync）。调用方持有 repo_sync_lock。"""
     sync, up, remotes, branch = fetch_upstream(repo, explicit, prefetched, fail)
     if sync["upstream"]:
         fast_forward_source(repo, sync["upstream"], sync["upstream_sha"], sync)
@@ -2343,12 +2444,12 @@ def agent_status(name: str) -> Optional[str]:
 
 
 def agent_screen(name: str, lines: int = 40) -> str:
-    p = run(["herdr", "agent", "read", name, "--source", "visible", "--lines", str(lines)], timeout=30)
+    p = run(herdr_argv(["agent", "read", name, "--source", "visible", "--lines", str(lines)]), timeout=30)
     return p.stdout if p.returncode == 0 else ""
 
 
 def pane_output(pane: str, lines: int = 30) -> str:
-    p = run(["herdr", "pane", "read", pane, "--source", "recent", "--lines", str(lines)], timeout=30)
+    p = run(herdr_argv(["pane", "read", pane, "--source", "recent", "--lines", str(lines)]), timeout=30)
     return p.stdout if p.returncode == 0 else ""
 
 
@@ -3007,7 +3108,7 @@ def release_checks(name: str, rec: dict, agent: dict) -> tuple:
     if not session:
         raise DroverError(f"{name} 没有会话 ID（herdr 没报 agent_session，agent-start 也没记下），没有释放：放了只能按工作目录取"
                           f"最近一次会话续，会续到别的会话上。会话 ID 是 herdr 的状态 hook 报的：herdr integration status 里 "
-                          f"{kind} 应该是 current，不是就跑 herdr integration install {kind}（或重跑 install.py），之后新起的 "
+                          f"{kind} 应该是 current，不是就跑 herdr integration install {kind}（或重跑 {INSTALL_PY_CMD}），之后新起的 "
                           "agent 才有；codex 要跑完第一轮才报")
     status = release_status(name, agent, kind)
     if status not in ("done", "idle"):
@@ -3202,8 +3303,8 @@ UPKEEP_TICK_SECONDS = 60    # tick 离上次起后台维护满这么久才再起
 # tick 上次起后台维护的时间。不用这版之前的 locks/idle-release-tick.json：装着旧版 drover 的 watch / 看板还在每分钟写它。
 UPKEEP_TICK_FILE = STATE_HOME / "locks" / "upkeep-tick.json"
 UPKEEP_LOG = STATE_HOME / "upkeep.log"  # 后台维护的输出（每次一个 JSON：resume_sync、idle_release；超过 BACKGROUND_LOG_MAX 清空重写）
-# 后台进程跑的命令：这份 drover 自己。自测换成假的。
-UPKEEP_ARGV = [sys.executable, str(PKG_ROOT / "bin" / "drover"), "upkeep"]
+# 后台进程跑的命令：经入口跑现在装着的那份 drover（见 ENTRY）。自测换成假的。
+UPKEEP_ARGV = [sys.executable, str(ENTRY), "upkeep"]
 
 
 def idle_release_minutes() -> float:
@@ -3716,7 +3817,7 @@ def cmd_orch_start(a: argparse.Namespace) -> dict:
     host = ORCH_HOSTS[kind]
     if not host["entry"].is_file():
         raise DroverError(f"{kind} 编排者要用 {host['entry_label']}，但 {host['entry']} 不存在："
-                          f"先跑 drover 的 install.py --host {kind}")
+                          f"先跑 {INSTALL_PY_CMD} --host {kind}")
     if parent:
         skill_args = f"--orch {a.slug} --parent {parent} {a.args or ''}".strip()
         template = ORCH_SUB_KICKOFF
@@ -4397,8 +4498,9 @@ def cmd_main_register_hook(a: argparse.Namespace) -> int:
 
 # drover start：用户在普通终端里敲这一条，就坐到主会话里。以前这几步都靠文档教人手敲：输入 herdr、关掉首次启动的两个框、
 # cd 到主工作台、启动 claude / codex。做的事按顺序：
-#   1. 这台机器还没有 herdr 配置文件：建一个只写 onboarding = false 的（skip_herdr_onboarding）；
-#   2. herdr 的后台 server 没开：开起来（start_herdr_server）；
+#   1. 这台机器还没有 herdr 配置文件：建一个（skip_herdr_onboarding：关掉首次启动的两个框；用的是自带那份 herdr 时再
+#      关掉它的版本检查）；
+#   2. herdr 的后台 server 没开：开起来（start_herdr_server；用的是自带那份时先把软链换到这一版钉的版本，server_launch）；
 #   3. 找主会话（main_session_agent），没有就在主工作台起一个（launch_main_session）；起 claude 还是 codex 见 main_kind：
 #      两个都装了、没带 --kind 时问敲命令的人，程序不替他选；
 #   4. 把 herdr 的焦点放到主会话上（focus_main_session），把自己换成 herdr 接进界面。
@@ -4418,6 +4520,10 @@ def cmd_main_register_hook(a: argparse.Namespace) -> int:
 
 # herdr 第一次启动（配置文件里没写 onboarding）会先弹欢迎框、再弹设置框，实测只写这一行就都不弹。
 HERDR_FIRST_RUN_CONFIG = "onboarding = false\n"
+# 用自带那份 herdr 时多写的一段：关掉 herdr 后台查新版本和界面里的升级提示（herdr src/config/model.rs 的
+# update.version_check）。提示里教的 herdr update 会把钉住版本的那个文件原地换成最新版，而自带那份是跟着 drover 的发布包
+# 升级的。用户自己的 herdr 升不升级归他，不替他关。
+HERDR_PINNED_CONFIG = "\n[update]\nversion_check = false\n"
 # 等裸 herdr 把后台 server 起好的上限（秒）：herdr 自己等 15 秒（src/server/autodetect.rs 的 SERVER_READY_TIMEOUT），实测 0.3 秒内。
 HERDR_SERVER_WAIT = 20
 # 起 server 用的那个界面进程，假终端关掉后等它退出的上限（秒）：实测 0.3 秒内、退出码 0。
@@ -4445,13 +4551,38 @@ def herdr_config_file() -> Path:
 
 
 def skip_herdr_onboarding() -> None:
-    """还没有 herdr 配置文件时建一个只有 HERDR_FIRST_RUN_CONFIG 的：敲 drover start 的人不该先学怎么关 herdr 首次启动的
-    两个框。已经有配置文件（哪怕里面没写 onboarding）一个字都不动。建不了（目录不可写）不拦着启动，只是框照旧会弹。"""
+    """还没有 herdr 配置文件时建一个：HERDR_FIRST_RUN_CONFIG（敲 drover start 的人不该先学怎么关 herdr 首次启动的两个
+    框），用的是自带那份 herdr 时再加 HERDR_PINNED_CONFIG。已经有配置文件（哪怕里面没写这些）一个字都不动。建不了（目录
+    不可写）不拦着启动，只是框照旧会弹。"""
     path = herdr_config_file()
+    text = HERDR_FIRST_RUN_CONFIG + (HERDR_PINNED_CONFIG if herdr_is_bundled() else "")
     with contextlib.suppress(OSError):
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "x") as f:  # "x"：已经有了就不写（FileExistsError 是 OSError）
-            f.write(HERDR_FIRST_RUN_CONFIG)
+            f.write(text)
+
+
+def server_launch(stopped: bool) -> tuple:
+    """起后台用哪个程序、带什么环境：(程序, 环境)。stopped：herdr status 确认了后台没在跑；状态认不出时是 False——后台
+    可能其实开着，正用着软链指的那一版。用户自己的 herdr 原样用，环境不动。用的是自带那份时：
+    - 确认后台没在跑、这一版钉的那份在，就把软链换过去（link_herdr）、删掉旧版本（prune_herdr_versions）；状态认不出，
+      或者钉的那份不在（git 形态的安装没有钉的版本），就照软链现在指的，不换、不删。
+    - 程序用实际路径（…/<版本>/herdr），不经软链：herdr 给 pane 和插件的 HERDR_BIN_PATH 是起后台的那个路径，以后软链
+      换了指向，它指的还是跑着的那一版。
+    - PATH 末尾加上软链所在的目录：pane 继承后台的环境，在里面按名字敲 herdr 才找得到（流程文档、放行规则、herdr 的技能
+      都按名字敲）。加在末尾：用户以后自己装了 herdr，排在前面的是他那份。已经在 PATH 里就原样不动；不在时接在原来的
+      字符串后面，不重拼（空项也是 PATH 的一部分）。"""
+    if not herdr_is_bundled():
+        return herdr_bin() or "herdr", dict(os.environ)
+    pinned = pinned_herdr() if stopped else None
+    if pinned:
+        link_herdr(pinned)
+        prune_herdr_versions(pinned)
+    folder = str(HERDR_LINK.parent)
+    path = os.environ.get("PATH", "")
+    if folder not in path.split(os.pathsep):
+        path = f"{path}{os.pathsep}{folder}" if path else folder
+    return os.path.realpath(HERDR_LINK), {**os.environ, "PATH": path}
 
 
 def read_pty(fd: int, seen: bytearray) -> bool:
@@ -4480,9 +4611,10 @@ def reap(pid: int, wait: float) -> None:
     os.waitpid(pid, 0)
 
 
-def start_herdr_server() -> None:
+def start_herdr_server(stopped: bool) -> None:
     """herdr 的后台 server 没开时把它开起来：在一个假终端里跑一次裸 herdr（当前目录是主工作台、尺寸取真实终端的），等
-    herdr status 报 running 就关掉假终端，那个界面进程退出，server 留着。
+    herdr status 报 running 就关掉假终端，那个界面进程退出，server 留着。stopped 是调用者查到的状态：确认没在跑是 True，
+    认不出是 False（照样起，只是不换自带那份的版本，见 server_launch）。
     为什么不直接跑 herdr server：macOS 上裸 herdr 起 server 走的是另一条路——交给 launchd 的用户图形域（交不成才直接起），
     并切到按用户的系统服务上下文（herdr src/platform/mod.rs 的 launch_server_daemon_command、src/platform/macos/
     launchd_spawn.rs 开头的说明：从终端里直接起的进程留在终端 App 名下，终端 App 退出时 server 和所有 pane 一起被杀）；显式的
@@ -4490,14 +4622,16 @@ def start_herdr_server() -> None:
     用户以前就是敲裸 herdr 的，这里让 server 的来历和那时一样。裸 herdr 还会在没有恢复出任何 workspace 时，用当前目录建
     第一个 workspace（HERDR_STARTUP_CWD），主会话正好起在里面。
     为什么要假终端：裸 herdr 起完 server 接着就接界面，而主会话要在接界面之前起好、出了问题要能先说一句。实测假终端关掉后
-    界面进程退出码 0、server 不受影响。"""
+    界面进程退出码 0、server 不受影响。
+    起的是哪个程序、带什么环境见 server_launch（在分出子进程之前定：换软链出错要能报出来）。"""
+    exe, env = server_launch(stopped)
     size = os.get_terminal_size(sys.stdout.fileno())
     pid, fd = pty.fork()
     if pid == 0:
         try:
             fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", size.lines, size.columns, 0, 0))
             os.chdir(TRUSTED_ROOT)
-            os.execvp("herdr", ["herdr"])
+            os.execvpe(exe, ["herdr"], env)
         finally:
             os._exit(127)
     os.set_blocking(fd, False)
@@ -4744,8 +4878,18 @@ def start_preconditions() -> None:
         raise DroverError(NO_WORKSPACE_ERROR)
     if not TRUSTED_ROOT.is_dir():
         raise DroverError(f"主工作台 {home_path(TRUSTED_ROOT)}（{CONFIG_FILE} 的 workspace）不是一个目录")
-    if not shutil.which("herdr"):
-        raise DroverError(f"找不到 herdr 命令：先照 {HERDR_INSTALL_URL} 装命令行版 Herdr，再敲一次 {START_CMD}")
+    ensure_herdr()
+
+
+def ensure_herdr() -> None:
+    """drover start 要有一份 herdr 可用（herdr_bin）。哪都找不到、而这一版钉的那份自带的在：软链还没建或者断了（install 在
+    用户 PATH 上有自己的 herdr 时不建，后来他卸了），建起来。钉的那份也不在才报错。"""
+    if herdr_bin():
+        return
+    pinned = pinned_herdr()
+    if not pinned:
+        raise DroverError(f"找不到 herdr 命令：先{herdr_missing_fix()}，再敲一次 {START_CMD}")
+    link_herdr(pinned)
 
 
 def prepare_attach() -> None:
@@ -4754,9 +4898,10 @@ def prepare_attach() -> None:
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         raise DroverError(f"{START_CMD} 要把终端接进 herdr 的界面，得在终端里直接敲（现在的输入或输出不是终端）")
     skip_herdr_onboarding()
-    if herdr_server_status()[0] != "running":
+    status = herdr_server_status()[0]
+    if status != "running":
         print("herdr 的后台 server 没开，正在开……", flush=True)
-        start_herdr_server()
+        start_herdr_server(stopped=status == "not")
 
 
 def inside_herdr_text(main: dict) -> str:
@@ -4768,13 +4913,13 @@ def inside_herdr_text(main: dict) -> str:
 
 
 def attach_herdr(note: Optional[str]) -> None:
-    """把这个进程换成裸 herdr：接进界面，落在刚才聚焦的主会话上。note 是接进去之前要说的话：herdr 的界面一接上就占满
-    屏幕，所以说完等用户按回车。"""
+    """把这个进程换成裸 herdr：接进界面，落在刚才聚焦的主会话上。用的是 herdr_bin() 找到的那份（自带的是软链：和跑着的
+    后台同一版）。note 是接进去之前要说的话：herdr 的界面一接上就占满屏幕，所以说完等用户按回车。"""
     if note:
         print(f"{note}。\n按回车进去。", flush=True)
         sys.stdin.readline()
     try:
-        os.execvp("herdr", ["herdr"])
+        os.execvp(herdr_bin() or "herdr", ["herdr"])
     except OSError as exc:
         raise DroverError(f"接不进 herdr 的界面（{exc}）：在终端里敲 herdr 试试")
 
@@ -4852,7 +4997,7 @@ def oncall_plugin() -> Optional[dict]:
 def require_oncall_plugin() -> dict:
     plugin = oncall_plugin()
     if plugin is None:
-        raise DroverError("没装飞书 oncall（herdr-oncall 插件，选装）：在 drover 的 clone 里重跑 python3 install.py --oncall，"
+        raise DroverError(f"没装飞书 oncall（herdr-oncall 插件，选装）：重跑 {INSTALL_PY_CMD} --oncall，"
                           "它会从 GitHub 装好插件",
                           plugin_id=ONCALL_PLUGIN_ID)
     return plugin
@@ -4860,7 +5005,7 @@ def require_oncall_plugin() -> dict:
 
 def oncall_env_view() -> dict:
     """drover.env 在不在、内容是不是 drover 现在要写的。插件装着时 config-dir 目录本来就在（这条命令会建目录）。"""
-    p = run(["herdr", "plugin", "config-dir", ONCALL_PLUGIN_ID], timeout=30)
+    p = run(herdr_argv(["plugin", "config-dir", ONCALL_PLUGIN_ID]), timeout=30)
     folder = p.stdout.strip() if p.returncode == 0 else ""
     if not folder:
         return {"path": None, "present": False, "error": tail(p.stderr or p.stdout, 300)}
@@ -4901,14 +5046,14 @@ def oncall_hints(plugin: dict, view: dict, status: Optional[dict]) -> list:
     if not view["plugin"]["version_ok"]:
         hints.append(f"插件版本 {plugin.get('version')} 低于 {ONCALL_MIN_VERSION}，还没有按角色通知：" +
                      (f"本地链接的插件，到 {plugin.get('plugin_root')} 里 git pull" if source == "local"
-                      else "重跑 python3 install.py 会更新它"))
+                      else f"重跑 {INSTALL_PY_CMD} 会更新它"))
     if plugin.get("enabled") is False:
         hints.append(f"插件在 herdr 里被禁用了：herdr plugin enable {ONCALL_PLUGIN_ID}")
     env = view["drover_env"]
     if not env.get("present"):
-        hints.append("drover.env 不在：插件按单独使用时的规则通知（不分角色），重跑 python3 install.py 补上")
+        hints.append(f"drover.env 不在：插件按单独使用时的规则通知（不分角色），重跑 {INSTALL_PY_CMD} 补上")
     elif not env.get("up_to_date"):
-        hints.append("drover.env 和这版 drover 要写的不一样：重跑 python3 install.py 刷新")
+        hints.append(f"drover.env 和这版 drover 要写的不一样：重跑 {INSTALL_PY_CMD} 刷新")
     if view["main_agent"].get("registered") is False:
         hints.append("主会话还没登记（herdr 里没有叫 drover 的 agent）：在主会话里跑 ~/.drover/bin/drover main-register")
     if status:
@@ -4923,15 +5068,24 @@ def oncall_hints(plugin: dict, view: dict, status: Optional[dict]) -> list:
     return hints
 
 
+def run_plugin_script(root: str, script: str, *args: str) -> subprocess.CompletedProcess:
+    """跑飞书插件（目录 root）的一个脚本，Node 由插件自带的 bin/run-node.sh 找。插件按 HERDR_BIN_PATH 找 herdr、没有才按
+    名字（herdr-oncall 的 src/lib/paths.mjs）：herdr 给 pane 设了这个变量，drover 在别处跑（普通终端、后台）时环境里没有，
+    带上 herdr_bin() 找到的那份——只有自带那份的机器上按名字找不到。"""
+    exe = None if os.environ.get("HERDR_BIN_PATH") else herdr_bin()
+    return run(["/bin/bash", str(Path(root) / "bin" / "run-node.sh"), script, *args], cwd=root, timeout=30,
+               env={"HERDR_BIN_PATH": exe} if exe else None)
+
+
 def run_status_script(plugin: dict) -> tuple[Optional[dict], Optional[str]]:
     """跑插件的 status 脚本（contract 第 5 节）。返回 (status JSON, 出错原因)；太旧没有脚本时原因里说怎么办。"""
     root = plugin.get("plugin_root") or ""
     source = (plugin.get("source") or {}).get("kind")
     if not root or not (Path(root) / ONCALL_STATUS_SCRIPT).is_file():
-        how = (f"本地链接的插件，到 {root} 里 git pull" if source == "local" else "重跑 python3 install.py 会更新它")
+        how = (f"本地链接的插件，到 {root} 里 git pull" if source == "local" else f"重跑 {INSTALL_PY_CMD} 会更新它")
         return None, (f"插件 {plugin.get('version')} 太旧，没有 status 脚本（{ONCALL_STATUS_SCRIPT}，"
                       f"{ONCALL_MIN_VERSION} 起才有）：{how}")
-    p = run(["/bin/bash", str(Path(root) / "bin" / "run-node.sh"), ONCALL_STATUS_SCRIPT], cwd=root, timeout=30)
+    p = run_plugin_script(root, ONCALL_STATUS_SCRIPT)
     lines = [line for line in (p.stdout or "").splitlines() if line.strip()]
     status = None
     if p.returncode == 0 and lines:
@@ -5087,7 +5241,7 @@ def cmd_oncall(a: argparse.Namespace) -> dict:
     action_id = ONCALL_ACTIONS[a.action]
     known = {x.get("id") for x in plugin.get("actions") or [] if isinstance(x, dict)}
     if known and action_id not in known:
-        raise DroverError(f"插件 {plugin.get('version')} 里没有 {action_id} 这个动作：版本太旧，重跑 python3 install.py 更新",
+        raise DroverError(f"插件 {plugin.get('version')} 里没有 {action_id} 这个动作：版本太旧，重跑 {INSTALL_PY_CMD} 更新",
                           plugin_actions=sorted(known))
     if a.action == "pair":
         return oncall_pair(plugin, a.wait)
@@ -5650,7 +5804,7 @@ RUNNING_CMD_RE = re.compile(r"(?im)(Running…|Running\.\.\.|Waiting for backgro
 
 def output_fingerprint(name: str) -> tuple[Optional[str], bool]:
     """agent 最近输出的指纹和"是否正在跑命令"；读不到返回 (None, False)。"""
-    p = run(["herdr", "agent", "read", name, "--source", "recent-unwrapped", "--lines", "80"], timeout=30)
+    p = run(herdr_argv(["agent", "read", name, "--source", "recent-unwrapped", "--lines", "80"]), timeout=30)
     if p.returncode != 0:
         return None, False
     lines = p.stdout.splitlines()
@@ -5875,13 +6029,15 @@ watch 起来之后新起的也算），写了名字只盯这些；子编排者�
                           {BACKGROUND_WAIT_MAX_SECONDS // 60} 分钟上限：停满 --idle-minutes 报一次（看板、时间线同一个判定），停的这一段变了重新计时
   herdr unreachable       herdr 连不上（--until-event 时退出码 1）
 drover 自己的事，名字位置写 drover（EVENT drover <事件> @<时间>），同样每件只报一次、重挂不重报：
-  updated(<旧>..<新>)[ rules]  自动更新装上了新版本（两边是版本号：正好在版本 tag 上是 tag，tag 之后 N 个提交是 vX.Y.Z+N，
-                          历史上没有版本 tag 时是 7 位 sha；还没报过的几次
+  updated(<旧>..<新>)[ rules]  自动更新装上了新版本（两边是版本号：发布包是发布的版本号 vX.Y.Z；git clone 正好在版本 tag 上
+                          是 tag，tag 之后 N 个提交是 vX.Y.Z+N，历史上没有版本 tag 时是 7 位 sha；还没报过的几次
                           并成一次）；带 rules 的是 AGENTS.md 里的 drover 规则也变了，跑 drover rules 读入改动。
                           报过记在 ~/.drover/auto-update.json 的 announced
-  update-blocked          自动更新被挡住（clone 有本地改动、分叉、没上游、上游还没有发布的版本……什么都没改）或失败：
+  update-blocked          自动更新被挡住（发布页上还没有发布的版本；git clone 换不成发布包：有本地改动、不在发布的版本上；
+                          main 通道的 clone 有本地改动、分叉、没上游……什么都没改）或失败：
                           同一个原因只报一次，原因看 drover board 的"drover 自动更新暂停"那一行
-  update-unreachable(24h) 自动更新连续 24 小时连不上远端（离线、代理没开时很常见，所以只在满 24 小时时报一次）
+  update-unreachable(24h) 自动更新连续 24 小时连不上发布页（main 通道是 git 远端；离线、代理没开时很常见，所以只在满 24 小时时
+                          报一次）
   session-restarted       主会话重开了：~/.drover/main-session.json（main-register --hook 写）的 session_id 变了、
                           source 是 clear / startup（compact、resume 不算）。/clear 之前挂着的 watch 会活到 /clear 之后，
                           它报这一行（--until-event 时退出）就叫醒了新对话
@@ -5999,7 +6155,7 @@ def worktree_fingerprint(path: str) -> Optional[str]:
 def list_agents() -> Optional[list]:
     """herdr agent list 的 agents；herdr 连不上（退出码非 0、输出不是 JSON、找不到 herdr）时返回 None。watch、board 共用。"""
     try:
-        p = subprocess.run(["herdr", "agent", "list"], capture_output=True, text=True)
+        p = subprocess.run(herdr_argv(["agent", "list"]), capture_output=True, text=True)
     except OSError:
         return None
     if p.returncode != 0:
@@ -6382,8 +6538,8 @@ def watch_main(a: argparse.Namespace) -> int:
     所以进程在中间被杀、送不进去，这件事都还在；送不进去每轮接着试，第一轮就不行（起的时候就叫醒不了，要让起它的那一轮当场
     知道）、带 --until-event、或者连着 MAIN_WAKE_RETRY_SECONDS 都不行，就输出 WAKE-UNAVAILABLE 退出（MAIN_WAKE_EXIT）。
     起它的进程不在了（主会话退出时没带走它）也退出：不留一个没人管、还在往主会话送话的进程。
-    带 --wake 的一挂就是几天，自动更新以后它还是启动时加载的旧代码：同看板的 --live，每轮拿启动时的版本和磁盘上的比，
-    不一样就 board_reexec 换成新代码（进程号不变；exec 时 MAIN_WAKE_LOCK 放开，新代码起来重新拿）；没换成说一次原因，接着跑。"""
+    带 --wake 的一挂就是几天，自动更新以后它还是启动时加载的旧代码：同看板的 --live，每轮问装着的还是不是启动时加载的那一份
+    （newer_code），不是就 board_reexec 换成新代码（进程号不变；exec 时 MAIN_WAKE_LOCK 放开，新代码起来重新拿）；没换成说一次原因，接着跑。"""
     idle_seconds = a.idle_minutes * 60
     cache: dict = {}
     started = time.time()
@@ -6400,8 +6556,7 @@ def watch_main(a: argparse.Namespace) -> int:
         if a.wake and os.getppid() != parent:
             print("WAKE stopped：起这条命令的进程不在了", flush=True)
             return 0
-        current = drover_version() if loaded else None
-        if current and current != loaded:
+        if a.wake and newer_code(loaded):
             reason = board_reexec(None, "watch")  # 换成了就不回来了
             if reason != stuck:
                 print(f"WAKE 没换成新代码：{reason}；接着用旧代码，下一轮再试", flush=True)
@@ -6665,8 +6820,9 @@ BOARD_DESCRIPTION = f"""\
             换编排者时 herdr tab close 它；旧的 orch.json 没有是 null）；deliverables 只解析旧 rollup 的"## 交付"（没有是 []）
 能一键收尾（--json 的 wrapup_ready）：完成、主会话读过这一版、rollup 的"收尾："是可以（没写这一行时完成就算可以）、编排者还开着；
 点过的也算（主会话收到看板送的口令时拿它核对），K 是其中还没点过的。
-第一行末尾是 drover 自己的版本号（· drover v0.3.0，--plain 不写）：正好在版本 tag 上是 tag，tag 之后 N 个提交是 v0.3.0+N
-（跟 main 通道时常见），历史上没有版本 tag、算不出来时是 7 位 sha；copy 模式在 clone 里算。下面按需多几行 drover 自己的状态：
+第一行末尾是 drover 自己的版本号（· drover v0.3.0，--plain 不写）：发布包是发布的版本号（取包里的清单）；git clone 正好在
+版本 tag 上是 tag，tag 之后 N 个提交是 v0.3.0+N（跟 main 通道时常见），历史上没有版本 tag、算不出来时是 7 位 sha，copy 模式
+在 clone 里算。下面按需多几行 drover 自己的状态：
 最近 24 小时更新过的「drover 已自动更新 <旧>→<新>（MM-DD HH:MM）」（手动 drover update 换了版本的写「drover 已更新 <旧>→<新>
 （MM-DD HH:MM，手动）」；两头也是版本号）；
 自动更新被挡住或失败的「drover 自动更新暂停：<原因>」。
@@ -6691,9 +6847,10 @@ BOARD_DESCRIPTION = f"""\
 {MAIN_WATCH_STALE_MINUTES} 分钟以上，就把"{BOARD_NUDGE_TEXT}"交给 herdr-oncall 的 {ONCALL_SEND_SCRIPT} 送进主会话（它加"[看板] "，主会话按
 routing.md 接上），看板上留一行「主会话的追踪停了 N 分钟，已送"{BOARD_NUDGE_TEXT}"」（没送成写原因）；同一段断档只送一次，记在
 {BOARD_NUDGE_FILE.name}；没有心跳文件（没跑过 watch --main）不送。
---live 自己换代码：启动时记下这份代码的版本，每一轮和磁盘上装着的比（link 模式 clone 的 HEAD，copy 模式副本标记 .drover-copy
-里的 commit），两边都取得到、又不一样就先试跑新代码（board --help），过了恢复终端、带原来的参数重新执行自己（进程号不变，
-tab 名、记录照旧）；没换成（新代码跑不起来、exec 报错）在看板上留一行原因，接着用旧代码，下一轮再试。
+--live 自己换代码：启动时记下这份代码的版本，每一轮和磁盘上装着的比（发布包取 RELEASE.json 里的 commit，link 模式 clone 的
+HEAD，copy 模式副本标记 .drover-copy 里的 commit），两边都取得到、又不一样就先试跑新代码（board --help），过了恢复终端、带
+原来的参数重新执行自己（进程号不变，tab 名、记录照旧）；没换成（新代码跑不起来、exec 报错）在看板上留一行原因，接着用旧
+代码，下一轮再试。
 --live 跑在看板 tab 里时每一轮写心跳 {BOARD_LIVE_FILE}（pid、pane_id、version、at）。--tab 复用 tab 时看它：没有心跳（旧版本的
 --live 不写心跳、也不会自己换代码）、不是这个 pane 的、版本和装着的不一样、超过 {BOARD_LIVE_STALE} 秒没更新，就算旧的，
 herdr pane send-keys <pane> ctrl+c 再 herdr pane run <pane> 重启成现在的代码（restarted: true、restart_reason）。"""
@@ -7328,7 +7485,8 @@ def board_live(a: argparse.Namespace) -> int:
     不重读，松开以后到时间了再刷新。
     插件回的提示在看板上显示 BOARD_NOTICE_SECONDS 秒。退出时（Ctrl-C、异常、--iterations 到了）一定恢复终端（mouse_off）。
     换代码（自动更新以后看板 tab 里的 --live 还在用启动时加载的旧代码画表，第一行的版本号却是
-    现读的新版本，看不出来）：启动时记下这份代码的版本（drover_version），每一轮和磁盘上的比，两边都取得到、又不一样就
+    现读的新版本，看不出来）：启动时记下这份代码的版本（drover_version），每一轮问装着的还是不是这一份（newer_code：入口现解析，
+    包目录变了，或者目录没变、两边版本都取得到又不一样），不是就
     board_reexec 换成新代码（进程号不变）；没换成在看板上留一行原因，接着用旧代码跑，下一轮再试。在看板 tab 里时每轮写心跳
     （board_heartbeat），board --tab 靠它认出不会自己换代码的旧看板。"""
     rounds, reregistered = 0, None
@@ -7339,12 +7497,11 @@ def board_live(a: argparse.Namespace) -> int:
     loaded = drover_version()  # 这个进程跑的代码的版本
     try:
         while True:
-            stuck = ""  # 磁盘上有新代码、这一轮没换成的原因
-            current = drover_version()
-            if loaded and current and current != loaded:
+            stuck = ""  # 装着的已经不是这份代码、这一轮没换成的原因
+            swap = newer_code(loaded)
+            if swap:
                 reason = board_reexec(saved)  # 换成了就不回来了
-                new, old = version_pair(drover_repo(), current, loaded)
-                stuck = f"drover 看板没换成新代码 {new}：{reason}；接着用 {old}，下一轮再试"
+                stuck = f"drover 看板没换成新代码 {swap[0]}：{reason}；接着用 {swap[1]}，下一轮再试"
             auto_update_tick()
             upkeep_tick()
             now = time.time()
@@ -7428,7 +7585,8 @@ def board_reexec(saved: Optional[list], probe: str = "board") -> str:
     """--live 换成磁盘上的新代码：先试跑新代码（board --help：能加载、参数建得起来；语法错误之类在这一步发现，看板不会没了），
     过了再恢复终端（同退出时：关鼠标上报、终端属性改回去），os.execv 带原来的参数重新执行自己——进程号不变，herdr 的 pane 不觉得
     它退出了，看板 tab 的记录、tab 名照旧，新进程第一轮照常认出看板 tab、重新开鼠标。命令是同一个解释器加 sys.argv：sys.argv[0]
-    是启动时的入口（BOARD_LIVE_CMD 的 ~/.drover/bin/drover），exec 时现解析软链，link、copy 两种安装拿到的都是现在装着的那份。
+    是启动时的入口（BOARD_LIVE_CMD 的 ~/.drover/bin/drover），exec 时现解析软链，link、copy、发布包三种安装拿到的都是现在装着的
+    那份（发布包换版本是 ~/.drover/pkg 换了指向，什么时候该换见 newer_code）。
     换成了不返回；没换成返回原因（os.execv 报错时鼠标重新打开），接着用旧代码跑。saved 是开鼠标之前的终端属性，没开是 None。
     probe 是试跑哪个子命令的 --help：watch --main --wake 也这样换代码（saved 传 None，试跑 watch）。"""
     argv = [sys.executable, *sys.argv]
@@ -7675,7 +7833,7 @@ def board_tab(a: argparse.Namespace) -> dict:
 BOARD_TAB_LOCK = STATE_HOME / "locks" / "board-tab.lock"
 BOARD_TAB_LOCK_WAIT = float(os.environ.get("DROVER_BOARD_TAB_LOCK_WAIT") or 60)  # 秒：一条 board --tab 平时不到 1 秒
 BOARD_TAB_LOG = STATE_HOME / "board-tab.log"  # 后台那条的输出：每次先一行"# 时间 …"（hook 写的），再是它的 JSON 结果
-BOARD_TAB_ARGV = [sys.executable, str(PKG_ROOT / "bin" / "drover"), "board", "--tab"]
+BOARD_TAB_ARGV = [sys.executable, str(ENTRY), "board", "--tab"]  # 经入口跑现在装着的那份（见 ENTRY）
 
 
 def board_tab_locked(a: argparse.Namespace) -> dict:
@@ -7877,8 +8035,7 @@ def oncall_send_main(text: str) -> tuple[Optional[bool], str]:
     if not root:
         return None, BOARD_NO_PLUGIN
     try:
-        p = run(["/bin/bash", str(Path(root) / "bin" / "run-node.sh"), ONCALL_SEND_SCRIPT, "--source", "board",
-                 "--text", text], cwd=root, timeout=30)
+        p = run_plugin_script(root, ONCALL_SEND_SCRIPT, "--source", "board", "--text", text)
     except DroverError as exc:
         return False, exc.message
     lines = [line for line in (p.stdout or "").splitlines() if line.strip()]
@@ -10316,7 +10473,7 @@ def cmd_collect(a: argparse.Namespace) -> dict:
     """复审结束后：保存复审输出原文 → 关闭复审 pane。关了 pane 屏幕内容就没了，所以必须先存档。"""
     check_agent_name(a.name)
     check_slug(a.slug)
-    p = run(["herdr", "agent", "read", a.name, "--source", "recent-unwrapped", "--lines", str(a.lines)], timeout=60)
+    p = run(herdr_argv(["agent", "read", a.name, "--source", "recent-unwrapped", "--lines", str(a.lines)]), timeout=60)
     if p.returncode != 0:
         raise DroverError(f"读取 {a.name} 的输出失败，pane 没有关", error=parse_herdr_error(p.stderr) or tail(p.stderr))
     text = p.stdout.rstrip()
@@ -13474,14 +13631,31 @@ def cmd_cleanup(a: argparse.Namespace) -> dict:
 
 # ---------------------------------------------------------------- update：一条命令更新 drover
 # 以前更新要按 docs/install.md 自己跑 git pull、重跑 install（copy 模式还得带 --mode copy）、--check，再自己判断要不要让主会话
-# 重读 AGENTS.md，步骤多、容易漏。update 把这几步收成一条：fetch + 只快进 clone → 每次都重跑 clone 里的新 install.py
-# （幂等，顺带修好以前只 pull 没重跑 install 留下的过期区块）→ 跑装好那份的 --check → 一两句话说结果和下一步。
-# 快进到哪按更新通道（config.json 的 update_channel，见 update_sync）：release（默认，没写也是它）跟发布的
-# 版本——上游历史上最新的版本 tag，上游上没打 tag 的新提交不装；main 跟上游最新（作者本机开发 drover 用：推完就装）。
+# 重读 AGENTS.md，步骤多、容易漏。update 把这几步收成一条：拿到新版本 → 跑新版本的 install.py（幂等，顺带修好以前只 pull
+# 没重跑 install 留下的过期区块）→ 跑装好那份的 --check → 一两句话说结果和下一步。
+# 新版本从哪来按更新通道（config.json 的 update_channel，见 update_run）：release（默认，没写也是它）跟发布包——发布页上
+# 最新的版本，查最新版、下包经入口脚本，不碰 git（update_release；机器还是 git clone 装的，这一支把它换成发布包）；
+# main 跟 git——fetch + 只快进 clone 到上游最新（update_git；作者本机开发 drover 用：推完就装）。
 
 INSTALL_STATE_FILE = STATE_HOME / "drover-install.json"  # install.py 的 STATE_FILE（安装记录：source、mode、hosts）
 INSTALL_PKG = STATE_HOME / "pkg"                         # install.py 的 INSTALL_ROOT：link 是软链到 clone，copy 是副本
 COPY_MARKER = ".drover-copy"                             # copy 副本根目录的标记（install.py 的 COPY_MARKER，里面记了 source、commit）
+# 发布包根目录的清单（打包时生成，不进仓库）：version、commit（这一版的版本号和提交）、history（main 上所有发布过的版本，新的
+# 在前，每项 version、commit、titles）。包根有它就是包形态：没有 .git，版本、版本号都从它来（release_info）。
+RELEASE_FILE = "RELEASE.json"
+RELEASES_DIR = STATE_HOME / "releases"                   # 发布包每版一个目录 releases/<版本>，~/.drover/pkg 软链指向装着的那一版
+# release 通道查最新版、下包都经跑着的这份包里的入口脚本（release_entry）：sh <包目录>/install.sh --print-latest /
+# --fetch --version <版本>。它认 DROVER_FETCH_TRIES（每个文件最多下几次）、DROVER_FETCH_MAX_TIME（每个文件每次下载限多少秒），
+# 这里给默认值（release_net_env；用户自己设了的不覆盖）：手动 3 次、无人值守的自动更新 1 次，都是 300 秒——打在一起的包约
+# 10 MB，慢线上 60 秒下不完；断了的连接靠入口脚本的"卡住就断开"收，不靠这个上限。
+RELEASE_ENTRY = "install.sh"
+RELEASE_FETCH_TRIES = 3
+RELEASE_FETCH_MAX_TIME = 300
+# 一次 --fetch 最多下几个文件，只用来算子进程总超时（release_entry）：VERSION、校验清单 SHA256SUMS、一个包（herdr 在全包里，
+# 不单独下）；包的校验值不对时入口脚本删掉重下一次，也算一个。
+RELEASE_FETCH_FILES = 4
+RELEASE_ENTRY_SPARE = 120  # 秒：子进程总超时在"文件数 × 次数 × 限时"之外留给校验、解包的
+RELEASE_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 UPDATE_INSTALL_TIMEOUT = 900  # 秒：install 装 / 更新飞书插件最多要 600 秒
 UPDATE_CHECK_TIMEOUT = 300
 UPDATE_SHOW_COMMITS = 5
@@ -13489,16 +13663,17 @@ UPDATE_SHOW_COMMITS = 5
 UPDATE_WATCH_FILES = ("flow/routing.md", "install.py", "flow/dispatch.md")
 UPDATE_CMD = f"{DROVER_CMD} update"
 UPDATE_TMP_CLONE = "/tmp/drover-update"
+# 从 git clone 装 drover 的做法写在哪（包里的相对路径和小节名）：README 的「安装」一节只讲安装命令，不讲 git clone。
+CLONE_INSTALL_DOC = "docs/development.md 的「从 git clone 安装（开发 drover 的人）」一节"
 UPDATE_CHANNELS = ("release", "main")  # 第一个是默认
-# 版本 tag 只认 vX.Y.Z（三段数字），按数字比大小（v0.10.0 比 v0.9.0 新）；带后缀的预发布版（v1.0.0-rc1）不算发布。
+# 版本号（发布包的 version、git 的版本 tag）只认 vX.Y.Z（三段数字），按数字比大小（v0.10.0 比 v0.9.0 新）；带后缀的
+# 预发布版（v1.0.0-rc1）不算发布。
 RELEASE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
-# release 通道跟上游那次 fetch 一起拿版本 tag。只 fetch 分支时 git 不带 tag（命令行上的 refspec 没有目标时不自动跟 tag）；
-# 带 "+"：远端挪过的 tag 照着更新，不带时 git 拒绝覆盖本地的（would clobber existing tag），整次 fetch 退出码 1，就被当成
-# 连不上了（git 2.51 实测）。远端没有这条分支时照样报 couldn't find remote ref（fetch_ref 的 missing_ok 照旧认得）。
-RELEASE_TAG_REFSPEC = "+refs/tags/v*:refs/tags/v*"
-# main 通道跟上游那次 fetch 多给一条有目标的分支 refspec（写的就是上游那条远端跟踪分支）：命令行上有一条 refspec 带目标，git 就按
+# main 通道跟上游那次 fetch 多给一条有目标的分支 refspec（写的就是上游那条远端跟踪分支）：只 fetch 分支时 git 不带 tag
+# （命令行上的 refspec 没有目标时不自动跟 tag）；命令行上有一条 refspec 带目标，git 就按
 # 默认规则自动跟进 tag——指向这次拿到的（或本地已有的）提交、本地还没有的 tag 一起拿回来，远端新打的版本 tag 进了 clone，版本号
-# （version_label）才算得对；本地已有的同名 tag 不动（作者本地改过、还没推的不会被盖掉），退出码 0（git 2.51 实测）。
+# （version_label）才算得对；本地已有的同名 tag 不动（作者本地改过、还没推的不会被盖掉），退出码 0（git 2.51 实测）。不用带 +
+# 的 tag refspec 强制同步：它会盖掉作者本地改过、还没推的 tag。
 # {branch} / {ref} 是 fetch_upstream 认出的上游分支名和远端跟踪分支（如 main、origin/main）。
 MAIN_TRACK_REFSPEC = "+refs/heads/{branch}:refs/remotes/{ref}"
 
@@ -13525,20 +13700,56 @@ def installed_hosts(state: dict) -> list:
     return [h for h in HOST_KINDS if h in (state.get("hosts") or [])]
 
 
+def release_info(root: Any = None) -> dict:
+    """root 这份 drover 包根的 RELEASE.json（root 不给就是跑着的这份，PKG_ROOT）；不是包形态（git clone、copy 副本）、读不了
+    返回 {}。是不是包形态只在这里判。"""
+    return read_json_dict(Path(root or PKG_ROOT) / RELEASE_FILE)
+
+
+def release_item(item: Any) -> Optional[tuple]:
+    """清单里的一项（这一版自己，或 history 的一项）→ (提交, 版本号)；不成样子（不是对象、版本号不是 vX.Y.Z、没有提交）返回 None。"""
+    if not isinstance(item, dict):
+        return None
+    version, commit = item.get("version"), item.get("commit")
+    ok = isinstance(version, str) and RELEASE_TAG_RE.match(version) and isinstance(commit, str) and commit
+    return (commit, version) if ok else None
+
+
+def release_versions(repo: Optional[str]) -> Optional[dict]:
+    """没有 git 时版本号从哪来：{提交 sha: 版本号}，取自包目录 repo 的 RELEASE.json（这一版自己和 history；同一个提交有几个
+    版本取排在前面的、新的；不成样子的项跳过）。repo 不给就是跑着的这份，它不是包形态时是空的（没有 git
+    可问，也没有清单）。返回 None：repo 给了、不是包目录——那是 git 仓库，版本号去问 git。"""
+    info = release_info(repo)
+    if not info:
+        return None if repo else {}
+    history = info.get("history")
+    versions: dict = {}
+    for commit, version in filter(None, map(release_item, [info, *(history if isinstance(history, list) else [])])):
+        versions.setdefault(commit, version)
+    return versions
+
+
 def update_target() -> dict:
-    """从安装记录找 clone、模式、宿主。mode 用记录里的，没有就按 .drover-copy 标记推断（同 install.py --check）；
+    """从安装记录找 clone、模式、宿主。装着的是发布包（~/.drover/pkg 指向的目录里有 RELEASE.json，release_info）：mode 是
+    release，没有 clone。别的：mode 用记录里的，没有就按 .drover-copy 标记推断（同 install.py --check）；
     clone：link 取 ~/.drover/pkg 软链实际指向的目录，copy 取记录里的 source，没有再看 .drover-copy 里的 source。"""
     state = read_json_dict(INSTALL_STATE_FILE)
-    marker = read_json_dict(INSTALL_PKG / COPY_MARKER)
     if not state and not (INSTALL_PKG.exists() or INSTALL_PKG.is_symlink()):
         raise DroverError(f"没装过 drover（没有安装记录 {home_path(INSTALL_STATE_FILE)}，也没有 {home_path(INSTALL_PKG)}），"
-                          "按 README 的「安装」一节安装")
+                          f"用安装命令装：{INSTALL_CMD}")
+    hosts = installed_hosts(state)
+    if release_info(INSTALL_PKG):
+        return {"clone": None, "mode": "release", "hosts": hosts}
+    mode, clone = installed_clone(state)
+    return {"clone": clone, "mode": mode, "hosts": hosts}
+
+
+def installed_clone(state: dict) -> tuple:
+    """跟 git 的安装（link / copy）：(模式, clone)，取法见 update_target。"""
     mode = state.get("mode") or ("copy" if (INSTALL_PKG / COPY_MARKER).is_file() else "link")
     if mode == "link":
-        clone = os.path.realpath(INSTALL_PKG) if INSTALL_PKG.is_symlink() else state.get("source")
-    else:
-        clone = state.get("source") or marker.get("source")
-    return {"clone": clone, "mode": mode, "hosts": installed_hosts(state)}
+        return mode, os.path.realpath(INSTALL_PKG) if INSTALL_PKG.is_symlink() else state.get("source")
+    return mode, state.get("source") or read_json_dict(INSTALL_PKG / COPY_MARKER).get("source")
 
 
 def update_host_args(hosts: list) -> list:
@@ -13554,11 +13765,12 @@ def update_clone_problem(clone: Optional[str], mode: str, hosts: list) -> Option
             return None
     if mode == "link" and clone:
         return (f"{home_path(INSTALL_PKG)} 指向的 {home_path(clone)} 不是 git 仓库（clone 挪了或删了），没法自动更新。"
-                "clone 挪了：在新位置里跑 python3 install.py（link 模式会改指过去）；删了：按 README 的「安装」一节重新 clone 再装")
+                f"clone 挪了：在新位置里跑 python3 install.py（link 模式会改指过去）；删了：照 drover 仓库里的 {CLONE_INSTALL_DOC}"
+                "重新 clone 再装")
     where = f"{home_path(clone)} 不是 git 仓库" if clone else "安装记录和 .drover-copy 里都没记 clone 在哪"
     install_cmd = shlex.join(["python3", f"{UPDATE_TMP_CLONE}/install.py", "--mode", "copy", *update_host_args(hosts)])
     return (f"找不到 drover 的 clone（{where}，copy 模式多半是装完把 clone 删了），没法自动更新。手动更新："
-            f"git clone <drover 仓库地址，见 {home_path(INSTALL_PKG / 'README.md')} 的「安装」一节> {UPDATE_TMP_CLONE}，"
+            f"git clone <drover 仓库地址，见 {home_path(INSTALL_PKG)}/{CLONE_INSTALL_DOC}> {UPDATE_TMP_CLONE}，"
             f"再 {install_cmd}，跑完删掉 {UPDATE_TMP_CLONE}")
 
 
@@ -13573,7 +13785,7 @@ def update_channel() -> str:
     channel = CONFIG.get("update_channel") or UPDATE_CHANNELS[0]
     if channel not in UPDATE_CHANNELS:
         raise DroverError(f'{home_path(CONFIG_FILE)} 里的 "update_channel" 是 {json.dumps(channel, ensure_ascii=False)}，'
-                          "只能是 release（跟发布的版本 tag，默认）或 main（跟分支最新），什么都没改。"
+                          "只能是 release（跟发布的版本：装发布包，默认）或 main（跟 git 分支最新），什么都没改。"
                           f"改好后重跑 {UPDATE_CMD}")
     return channel
 
@@ -13592,16 +13804,12 @@ def release_tags(repo: str, *filters: str) -> list:
     return tags
 
 
-def latest_release(repo: str, upstream: str) -> Optional[tuple]:
-    """上游历史上最新的版本 tag：(tag 名, 提交 sha)，一个都没有返回 None。不在上游历史上的 tag（别的分支上打的）不算：
-    快进到它，本地分支就和上游分叉了，之后哪个通道都会被挡住。"""
-    tags = release_tags(repo, f"--merged={upstream}")
-    return max(tags)[1:] if tags else None
-
-
-def release_tag_at(repo: str, sha: Optional[str]) -> Optional[str]:
+def release_tag_at(repo: Optional[str], sha: Optional[str]) -> Optional[str]:
     """正好指向 sha 这个提交的版本 tag（有几个取最新的），记进更新记录的 from_tag / to_tag；没有、算不出来（clone 不是 git 仓库）
-    返回 None。给人看的版本号用 version_label。"""
+    返回 None。没有 git 时（repo 是包目录，不给就是跑着的这份）查 RELEASE.json（release_versions）。给人看的版本号用 version_label。"""
+    released = release_versions(repo)
+    if released is not None:
+        return released.get(sha)
     with contextlib.suppress(DroverError):
         tags = [(version, name) for version, name, commit in release_tags(repo) if sha and commit == sha]
         return max(tags)[1] if tags else None
@@ -13610,13 +13818,19 @@ def release_tag_at(repo: str, sha: Optional[str]) -> Optional[str]:
 
 def version_label(repo: Optional[str], sha: Any) -> Optional[str]:
     """提交 → 给人看的 drover 版本号（看板、update、rules、watch --main 都用它）：正好在版本 tag 上写 tag（有几个取最新的，如
-    v0.3.0）；在 tag 之后 N 个提交写 v0.3.0+N，基准是这个提交历史上最新的版本 tag（release_tags：和 release 通道认的版本是同一套），
+    v0.3.0）；在 tag 之后 N 个提交写 v0.3.0+N，基准是这个提交历史上最新的版本 tag（release_tags：和发布包认的版本号是同一套），
     N = git rev-list --count <tag>..<提交>；历史上一个版本 tag 都没有、算不出来（repo 不是 git 仓库、里面没有这个提交）退回 7 位
-    sha。sha 是存着的完整 sha，显示时现算；没有 sha 返回 None。"""
+    sha。sha 是存着的完整 sha，显示时现算；没有 sha 返回 None。
+    没有 git 时（repo 是包目录，不给就是跑着的这份）查 RELEASE.json（release_versions）：正好是哪个发布版本的提交写版本号，
+    查不到退回 7 位 sha。包目录不去问 git：它外面要是套着别的 git 仓库，问到的是那个仓库的 tag。更新时跑的是旧包的代码，
+    新版本只在新包的清单里，查新版本号要给新包的目录。"""
     if not (isinstance(sha, str) and sha):
         return None
+    released = release_versions(repo)
+    if released is not None:
+        return released.get(sha, sha[:7])
     with contextlib.suppress(DroverError):
-        tags = release_tags(repo, f"--merged={sha}") if repo else []
+        tags = release_tags(repo, f"--merged={sha}")
         if tags:  # 正好指向这个提交的优先（几个取最新的），没有就取历史上最新的
             _, name, commit = max(tags, key=lambda t: (t[2] == sha, t[0]))
             n = commit_count(repo, f"{commit}..{sha}")
@@ -13633,46 +13847,33 @@ def version_pair(repo: Optional[str], a: Any, b: Any) -> tuple:
     return la, lb
 
 
-def update_fetch_extra(channel: str, up: dict) -> tuple:
-    """update 跟上游那次 fetch 顺带的 refspec（fetch_upstream 的 extra）：release 通道强制同步版本 tag（RELEASE_TAG_REFSPEC）；
-    main 通道给一条有目标的分支 refspec，让 git 自动跟进历史上的新 tag，不强制（MAIN_TRACK_REFSPEC：带 + 的 tag refspec 会盖掉
-    作者本地改过、还没推的 tag）。wt / integrate 的同步（fetch_source）不带。"""
-    return (RELEASE_TAG_REFSPEC,) if channel == "release" else (MAIN_TRACK_REFSPEC.format(**up),)
-
-
-def update_sync(clone: str, channel: str, merge: bool) -> dict:
-    """fetch clone 当前分支的上游（顺带 tag，见 update_fetch_extra），按通道定目标（sync 的 target / target_sha）：main 是
-    上游，release 是上游历史上最新的版本 tag（tag 名也记进 release）；再按 fast_forward_source 判断 clone 相对目标的位置，
-    merge 时落后就快进。release 通道只和 tag 比、不和上游比：clone 停在 tag 上、落后上游是常态，不算落后；比最新的 tag 还新
-    （以前跟过 main）算 ahead，不回退。上游上还没有版本 tag 时 status 是 no_release，什么都不改。调用方持有 repo_sync_lock。"""
-    release = channel == "release"
-    sync = fetch_upstream(clone, None, {}, update_fetch_error, extra=lambda up: update_fetch_extra(channel, up))[0]
-    sync["channel"] = channel
+def update_sync(clone: str, merge: bool) -> dict:
+    """main 通道：fetch clone 当前分支的上游（顺带跟进历史上的新 tag，见 MAIN_TRACK_REFSPEC；wt / integrate 的同步
+    fetch_source 不带），目标就是上游（sync 的 target / target_sha）；再按 fast_forward_source 判断 clone 相对上游的位置，
+    merge 时落后就快进。调用方持有 repo_sync_lock。"""
+    sync = fetch_upstream(clone, None, {}, update_fetch_error, extra=lambda up: (MAIN_TRACK_REFSPEC.format(**up),))[0]
+    sync["channel"] = "main"
     upstream = sync["upstream"]
     if not upstream:  # detached / no_upstream / upstream_gone：fetch_upstream 已经记了
         return sync
-    target = (upstream, sync["upstream_sha"])
-    if release:
-        target = latest_release(clone, upstream)
-        sync["release"] = target[0] if target else None
-        if not target:
-            sync.update(status="no_release", reason=f"{upstream} 上还没有发布的版本（vX.Y.Z 的 tag）")
-            return sync
-    sync["target"], sync["target_sha"] = target
-    fast_forward_source(clone, *target, sync, merge=merge)
+    sync["target"], sync["target_sha"] = upstream, sync["upstream_sha"]
+    fast_forward_source(clone, upstream, sync["upstream_sha"], sync, merge=merge)
     return sync
 
 
+def some_files(files: list) -> str:
+    """给人看的文件清单：最多列 3 个，多的写"等"。"""
+    return "、".join(files[:3]) + (" 等" if len(files) > 3 else "")
+
+
 def update_blocked_reason(clone: str, sync: dict) -> str:
-    """fetch 之后不能快进的原因和该怎么办（update_sync 的 status，见 fast_forward_source）。"""
+    """main 通道 fetch 之后不能快进的原因和该怎么办（update_sync 的 status，见 fast_forward_source）。"""
     status, c = sync["status"], home_path(clone)
-    up = sync.get("target") or sync.get("upstream")  # 落后谁：release 通道是版本 tag，main 通道是上游
+    up = sync.get("upstream")
     behind, again = sync.get("behind", 0), f"再跑 {UPDATE_CMD}"
     if status == "dirty":
-        files = sync.get("dirty_files") or []
-        shown = "、".join(files[:3]) + (" 等" if len(files) > 3 else "")
-        return (f"clone 里有已跟踪文件的本地改动（{shown}），又落后 {up} {behind} 个提交，没快进。"
-                f"先提交或 stash 本地改动（git -C {c} stash），{again}")
+        return (f"clone 里有已跟踪文件的本地改动（{some_files(sync.get('dirty_files') or [])}），又落后 {up} {behind} 个提交，"
+                f"没快进。先提交或 stash 本地改动（git -C {c} stash），{again}")
     if status == "diverged":
         return (f"clone 和 {up} 分叉了（本地多 {sync.get('ahead', 0)} 个提交、落后 {behind} 个），没快进。"
                 f"先 git -C {c} pull --rebase（或丢掉本地提交），{again}")
@@ -13685,9 +13886,6 @@ def update_blocked_reason(clone: str, sync: dict) -> str:
         return f"clone 是 detached HEAD（不在分支上），不知道该更新到哪。先切回分支（如 git -C {c} switch main），{again}"
     if status == "upstream_gone":
         return f"{sync.get('reason')}。先切到远端还在的分支（如 git -C {c} switch main），{again}"
-    if status == "no_release":
-        return (f"{sync.get('reason')}，更新通道 release 没有可装的版本，什么都没改。作者发版（推 vX.Y.Z 的 tag）后就能装；"
-                f'要跟分支最新，在 {home_path(CONFIG_FILE)} 里写 "update_channel": "main"，{again}')
     return (f"{sync.get('reason')}，不知道从哪拉新代码。先给分支配上游（git -C {c} branch -u origin/<分支>）"
             f"或切到 main，{again}")
 
@@ -13774,7 +13972,7 @@ def update_next_steps(install: dict, changed_files: list) -> list:
 
 
 def update_dry_run(res: dict, sync: dict, clone: str) -> dict:
-    """只 fetch 了（不快进、不跑 install、不写文件）：报落后目标（update_sync 定的）几个提交、能不能快进、关键文件变没变。"""
+    """main 通道只 fetch 了（不快进、不跑 install、不写文件）：报落后上游几个提交、能不能快进、关键文件变没变。"""
     status, up_sha = sync["status"], sync.get("target_sha")
     res["behind"] = sync.get("behind", 0)
     res["ahead"] = sync.get("ahead", 0)
@@ -13799,23 +13997,349 @@ def update_dry_run(res: dict, sync: dict, clone: str) -> dict:
 
 
 def auto_install_done(a: argparse.Namespace, before: str, after: str) -> bool:
-    """自动更新这次不用跑 install：没有新提交、这一版也装好了（安装记录的 installed_commit 就是 clone 的 HEAD，install.py 在
+    """自动更新这次不用跑 install：没有新提交、这一版也装好了（安装记录的 installed_commit 就是装着的提交——clone 的 HEAD、
+    发布包清单里的 commit，install.py 在
     drover 自己的各项都装好时才记）。每 30 分钟白跑一次 install 会去动 settings.json、AGENTS.md，插件没装时还会从 GitHub 装。
     以前只看"有没有新提交"：快进以后 install 失败（或进程被杀），下一次检查就不再装，AGENTS.md 的区块、hook 一直是旧的。
     手动 update 每次都重跑 install。"""
     return a.auto and before == after and read_json_dict(INSTALL_STATE_FILE).get("installed_commit") == after
 
 
+# ---- release 通道：跟发布包，不碰 git 的远端。查最新版、下包交给入口脚本，装是跑新包的 install.py（~/.drover/pkg 换指向在它里面）。
+# 结果沿用 git 那一支的形状（sync、before、after、status、install、check、new_commits、changed_files），自动更新怎么记
+# （auto_update_result、auto_update_apply、record_install_run、merged_update）就不用分两套：
+#   入口脚本退出码 4（连不上、下载失败）、超时   报错带 source_sync → unreachable
+#   退出码 3（发布页上还没有 VERSION）            status no_release，没有 after → blocked
+#   别的退出码、VERSION / 包目录没通过检查        报错不带 source_sync → failed
+#   最新的就是装着的（up_to_date）、比装着的旧（ahead，不回退）  after == before → up_to_date；手动照旧重跑装着那版的 install
+#   有新版本（behind）                           下包、跑新包的 install：~/.drover/pkg 换到了新包 → after 是新版本的提交，updated；
+#                                                install 在换指向之前就失败 → after == before、不记 update（install_failed）；
+#                                                install 报成功却没换过去 → 报错 → failed
+# before / after 是装着的版本（~/.drover/pkg 指向的那一份），不是"发布页上的"：install 没换成时两头相等，和 copy 模式
+# "clone 快进了、副本没换"时按副本算是一个道理。
+# 机器还是 git clone 装的（老用户：旧代码跟版本 tag 快进到了带这段代码的版本）：这一支把它换成发布包（clone_position）。
+#   clone 比最新发布的版本新（ahead，以前跟过 main）  不回退、不换，照旧重跑 clone 里的 install
+#   clone 里有已跟踪文件的改动（dirty）            下载前挡住，没有 after → blocked
+#   别的（to_package）                           下最新版本的包；装着的提交不在包的清单里（not_release：不是发布过的版本）→
+#                                                不跑 install，blocked，下好的目录留着（入口脚本下次直接用，不重下）；在 →
+#                                                跑包里的 install。版本一样、只换了形态：after == before → up_to_date，不记
+#                                                update，第一行接一句"安装换成了发布包"；连版本一起换了 → updated
+
+def release_net_env(auto: bool) -> None:
+    """入口脚本联网的设置，放进这个进程的环境（入口脚本和之后新包的 install 都继承）：每个文件最多下几次、每次限多少秒
+    （见 RELEASE_ENTRY 的说明；用户自己设了的不覆盖）；config.json 写了 release_base 而环境变量没设 DROVER_RELEASE_BASE 时
+    用它（入口脚本不读 config.json）。"""
+    os.environ.setdefault("DROVER_FETCH_TRIES", "1" if auto else str(RELEASE_FETCH_TRIES))
+    os.environ.setdefault("DROVER_FETCH_MAX_TIME", str(RELEASE_FETCH_MAX_TIME))
+    base = CONFIG.get("release_base")
+    if isinstance(base, str) and base and not os.environ.get("DROVER_RELEASE_BASE"):
+        os.environ["DROVER_RELEASE_BASE"] = base
+
+
+def release_entry(args: list, files: int) -> tuple:
+    """跑入口脚本 sh <跑着的这份包>/install.sh <args>，返回 (退出码, 标准输出, 给人看的原因：标准错误最后一个非空行)。
+    退出码：0 成功；3 发布页上还没有 VERSION；4 连不上或下载失败；别的都是失败（2 参数错、5 校验值不对、6 解包失败或包里的
+    版本对不上、1 其他）。files 是这次最多下几个文件，总超时 = 文件数 × 次数 × 每次限时 + RELEASE_ENTRY_SPARE，到点还没完
+    按连不上算（4）；sh 没跑起来按其他算（1）。"""
+    cmd = ["sh", str(PKG_ROOT / RELEASE_ENTRY), *args]
+    tries = as_float(os.environ.get("DROVER_FETCH_TRIES")) or RELEASE_FETCH_TRIES
+    each = as_float(os.environ.get("DROVER_FETCH_MAX_TIME")) or RELEASE_FETCH_MAX_TIME
+    timeout = files * tries * each + RELEASE_ENTRY_SPARE
+    try:
+        p = capture_run(cmd, timeout=timeout, input="")
+    except subprocess.TimeoutExpired:
+        return 4, "", f"{shlex.join(cmd)} 超时（{timeout:g} 秒）"
+    except OSError as exc:
+        return 1, "", f"{shlex.join(cmd)} 没跑起来：{exc}"
+    return p.returncode, p.stdout or "", tail(last_line(p.stderr), 300)
+
+
+def last_line(text: Optional[str]) -> str:
+    """text 的最后一个非空行（去掉两头空白），没有是空串。"""
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
+def release_entry_error(what: str, code: int, why: str) -> DroverError:
+    """入口脚本没成功时抛的错（what 是在做什么）。连不上的带 source_sync：自动更新按它记 unreachable（auto_update_result），
+    别的记 failed。"""
+    said = f"入口脚本的报错：{why.rstrip('。. ')}。" if why else ""
+    again = f"处理好后重跑 {UPDATE_CMD}"
+    if code == 4:
+        return DroverError(f"{what}失败：连不上发布页（网络、代理），什么都没改。{said}{again}",
+                           source_sync={"channel": "release", "status": "unreachable", "reason": why})
+    return DroverError(f"{what}失败（入口脚本退出码 {code}），什么都没改。{said}{again}")
+
+
+def release_latest() -> Optional[tuple]:
+    """发布页上最新的版本：(版本号, 提交)，取自入口脚本 --print-latest 打出的 VERSION（一行一个 键=值）：只取 version=vX.Y.Z
+    和 commit=<40 位 sha>，别的键（herdr=<钉的 herdr 版本>，以后可能再加）、不是 键=值 的行都跳过；发布页上还没有 VERSION
+    返回 None。这两个值之后要拼进路径和命令行，不成样子的不用，报错。"""
+    code, out, why = release_entry(["--print-latest"], 1)
+    if code == 3:
+        return None
+    if code != 0:
+        raise release_entry_error("查最新版本", code, why)
+    fields = dict(line.strip().split("=", 1) for line in out.splitlines() if "=" in line)
+    version, commit = fields.get("version", ""), fields.get("commit", "")
+    if not (RELEASE_TAG_RE.fullmatch(version) and RELEASE_COMMIT_RE.fullmatch(commit)):
+        raise DroverError("发布页上的 VERSION 不成样子（要有 version=vX.Y.Z 和 commit=<40 位 sha> 这两行），什么都没改。"
+                          f"拿到的是：{tail(' / '.join(out.split()), 200) or '空的'}")
+    return version, commit
+
+
+def release_fetch(version: str, commit: str) -> Path:
+    """下载、校验、解开 version 这一版（入口脚本 --fetch，已经有完整的目录它直接用），返回包目录。入口脚本给的目录先检查再用：
+    要正好是 <状态目录>/releases/<版本>，里面 RELEASE.json 的版本号、提交和发布页的 VERSION 一致，才会去跑它的 install.py。"""
+    code, out, why = release_entry(["--fetch", "--version", version], RELEASE_FETCH_FILES)
+    if code != 0:
+        raise release_entry_error(f"下载 {version} ", code, why)
+    given, want = last_line(out), RELEASES_DIR / version
+    if not given or os.path.realpath(given) != os.path.realpath(want):
+        raise DroverError(f"下载 {version} 之后入口脚本给的目录不对（要 {home_path(want)}，给的是 {tail(given, 200) or '空的'}），"
+                          "没装，什么都没换")
+    info = release_info(want)
+    if (info.get("version"), info.get("commit")) != (version, commit):
+        raise DroverError(f"{home_path(want)} 里的 {RELEASE_FILE} 和发布页对不上（发布页是 {version} {commit[:7]}，包里是 "
+                          f"{info.get('version')} {short_sha(info.get('commit'))}），没装，什么都没换")
+    return Path(os.path.realpath(want))
+
+
+def release_position(target: dict, installed: Path, before: Optional[str], latest: Optional[tuple]) -> dict:
+    """装着的这份（installed，提交 before；target 是 update_target 认出的形态）相对发布页上最新版本的位置，不下载就能判断的：
+    no_release 发布页上还没有版本；别的看装着的是发布包（package_position）还是 git clone（clone_position）。"""
+    sync: dict = {"channel": "release", "before": before, "release": None, "target_sha": None, "status": "no_release",
+                  "reason": "发布页上还没有发布的版本"}
+    if latest is None:
+        return sync
+    version, commit = latest
+    if target["mode"] == "release":
+        status, reason = package_position(installed, before, version, commit)
+    else:
+        status, reason = clone_position(target["clone"], before, version, commit)
+    sync.update(release=version, target_sha=commit, status=status, reason=reason)
+    return sync
+
+
+def package_position(installed: Path, before: Optional[str], version: str, commit: str) -> tuple:
+    """装着的是发布包：(status, 说明)。up_to_date 最新的就是装着的；ahead 最新的比装着的旧（按版本号比），不回退；
+    behind 有要装的。"""
+    mine = release_info(installed).get("version")
+    if before == commit:
+        return "up_to_date", f"装着的已是最新的 {version}"
+    if version_tuple(mine) > version_tuple(version):
+        return "ahead", f"装着的 {mine} 比发布页上最新的 {version} 新"
+    return "behind", f"发布页上最新的是 {version}"
+
+
+def clone_position(clone: Optional[str], before: Optional[str], version: str, commit: str) -> tuple:
+    """装着的还是 git clone（老用户），要换成发布包：(status, 说明)。先看 clone（只读，不 fetch）：ahead 最新版本的提交是
+    装着的提交的祖先、又不相等（以前跟过 main），不回退、不换；dirty clone 里有已跟踪文件的改动，换成发布包就不带它们了，
+    不换。别的都是 to_package：下最新版本的包换过去——装着的就是最新版本的提交时只换形态，不然连版本一起换；装着的提交是不是
+    发布过的版本要下了包才查得到（release_switch）。clone 用不了（copy 模式装完删了、机器上没有 git）时没有可看的，直接换。"""
+    if clone and checkout_head(Path(clone)):
+        if before and before != commit and is_ancestor(clone, commit, before):
+            return "ahead", f"装着的比发布页上最新的 {version} 新"
+        dirty = [line[3:] for line in git_out(clone, "status", "--porcelain", "--untracked-files=no").splitlines()]
+        if dirty:
+            return "dirty", f"clone {home_path(clone)} 里有已跟踪文件的本地改动（{some_files(dirty)}），换成发布包就不带它们了"
+    return "to_package", f"发布页上最新的是 {version}，装着的还是 git clone"
+
+
+def release_blocked_reason(res: dict) -> str:
+    """查了发布页之后不能更新的原因和该怎么办（res 的 status：no_release、dirty 是 release_position 给的，not_release 是
+    下了包才知道的，见 release_switch）。git clone 换不成发布包的两种各写两个办法：留着 git 就把通道改成 main，要换成包先把
+    挡住的事处理掉（改动只说 stash：提交了 HEAD 就不在发布的版本上了，还是换不成）。not_release 的办法是把 clone 切到发布
+    的版本；copy 模式装着的提交取的是副本标记里的（drover_version），切了 clone 副本不变，多一步在 clone 里重跑安装——
+    模式、宿主照安装记录写出来（同 update_install）：install 不带 --mode 会改成 link，不带 --host 按本机重新判断。
+    clone 用不了时（copy 模式装完删了：安装记录里没记它在哪，或者那里已经不是 git 仓库）这两个办法都要动 clone，用不上，
+    只给一条：重跑安装命令（reinstall_cmd），它装的是最新的发布包。"""
+    status, reason = res["status"], res["sync"]["reason"]
+    if status == "no_release":
+        return f"{reason}，更新通道 release 没有可装的版本，什么都没改。作者发版后就能装，到时再跑 {UPDATE_CMD}"
+    clone = res["clone"]
+    if not (clone and checkout_head(Path(clone))):
+        where = f"clone {home_path(clone)} 已经不是 git 仓库" if clone else "安装记录里没记 clone 在哪"
+        return (f"{reason}，没换，装着的还是原来那份。{where}（copy 模式多半是装完把 clone 删了），留着 git clone、把 clone "
+                f"切到发布的版本这两个办法都用不上：重跑一遍安装命令（{reinstall_cmd(res['hosts'])}），它会把安装换成最新的"
+                f"发布包（现在是 {res['release']}），之后照常自动更新")
+    c = home_path(clone)
+    if status == "dirty":
+        first = f"先把本地改动 stash 起来（git -C {c} stash）"
+    else:
+        first = f"先把 clone 切到发布的版本（git -C {c} fetch --tags，再 git -C {c} checkout {res['release']}）"
+        if res["mode"] == "copy":
+            again = shlex.join(["./install.sh", "--mode", "copy", *update_host_args(res["hosts"])])
+            first += f"，在 clone 里重跑 {again}（装着的是 clone 的副本，重跑了它才换到这一版）"
+    return (f"{reason}，没换，装着的还是 git clone。两个办法：想留着 git clone，在 {home_path(CONFIG_FILE)} 里写 "
+            f'"update_channel": "main"（跟分支最新）；想换成发布包，{first}，再跑 {UPDATE_CMD}')
+
+
+def release_news(pkg: Path, old: Optional[str]) -> dict:
+    """换成 pkg 这一版"更新了什么"（同 commit_summary 的形状）：它的 RELEASE.json 的 history 里排在旧版本（提交 old）前面的
+    那几项的标题，新的在前；count 是这几项标题的总数，titles 只留前 UPDATE_SHOW_COMMITS 条。旧版本不在清单里（不是发布过的
+    版本）时只算这一版自己的。"""
+    history = release_info(pkg).get("history")
+    items = [item for item in (history if isinstance(history, list) else []) if isinstance(item, dict)]
+    commits = [item.get("commit") for item in items]
+    newer = items[:commits.index(old)] if old and old in commits else items[:1]
+    titles = [title for item in newer for title in item_titles(item)]
+    return {"count": len(titles), "titles": titles[:UPDATE_SHOW_COMMITS]}
+
+
+def item_titles(item: dict) -> list:
+    titles = item.get("titles")
+    return [t for t in titles if isinstance(t, str)] if isinstance(titles, list) else []
+
+
+def changed_between(new: Path, old: Path) -> list:
+    """new 这份包里有、old 那个目录里没有或内容不同的文件（相对路径，排好序）：发布包没有 git，"哪些文件变了"比两个目录。"""
+    changed = []
+    for folder, _, names in os.walk(new):
+        for name in names:
+            rel = (Path(folder) / name).relative_to(new)
+            if not same_content(new / rel, old / rel):
+                changed.append(rel.as_posix())
+    return sorted(changed)
+
+
+def same_content(a: Path, b: Path) -> bool:
+    with contextlib.suppress(OSError):
+        return a.read_bytes() == b.read_bytes()
+    return False
+
+
+def prune_releases(keep: list) -> list:
+    """只留两版：删掉 RELEASES_DIR 下除 keep（新装的、上一版、这个进程加载的那一版）以外的版本目录，返回删掉的目录名。
+    上一版留着：已经在跑的 watch、heavy、看板还从那个目录读文件。只删真的目录，软链和文件不动；名字以点开头的不是版本
+    目录，也不动：入口脚本解包用的临时目录 .incoming-<版本>.<进程号> 在这里，别的安装命令可能正解到一半（没人用的它自己
+    下次清）。删不掉的不算错，下次再删。"""
+    kept = {os.path.realpath(p) for p in keep}
+    removed = []
+    with contextlib.suppress(OSError):
+        for entry in sorted(RELEASES_DIR.iterdir()):
+            version_dir = entry.is_dir() and not entry.is_symlink() and not entry.name.startswith(".")
+            if version_dir and os.path.realpath(entry) not in kept:
+                shutil.rmtree(entry, ignore_errors=True)
+                removed.append(entry.name)
+    return removed
+
+
+def update_release(a: argparse.Namespace, target: dict) -> dict:
+    """release 通道的 update_run（步骤和各种情况记成什么见本节开头）。version_repo 是"在哪算版本号"（update_version_repo）：
+    发布包是装着的那一版的目录，git clone 是 clone（drover_repo）；下了新包之后换成新包目录（release_switch）。"""
+    release_net_env(a.auto)
+    installed = Path(os.path.realpath(INSTALL_PKG))
+    sync = release_position(target, installed, drover_version(installed), release_latest())
+    res: dict = {"ok": False, "dry_run": a.dry_run, "clone": target["clone"], "mode": target["mode"],
+                 "hosts": target["hosts"], "channel": "release",
+                 "version_repo": str(installed) if target["mode"] == "release" else drover_repo(installed),
+                 "release": sync["release"], "target": sync["release"], "target_sha": sync["target_sha"],
+                 "before": sync["before"], "status": sync["status"], "sync": sync}
+    blocked = sync["status"] in ("no_release", "dirty")
+    if blocked:
+        res["error"] = release_blocked_reason(res)
+    if a.dry_run:
+        res.update(ok=not blocked, next=release_dry_next(res))
+    return res if blocked or a.dry_run else release_install(a, res, installed)
+
+
+def release_dry_next(res: dict) -> str:
+    if "error" in res:
+        return "去掉 --dry-run 现在也更新不了：会停在这一步，不下载、不跑 install"
+    if res["status"] == "behind":
+        return f"去掉 --dry-run 会下载 {res['release']} 并安装"
+    if res["status"] == "to_package":
+        return (f"去掉 --dry-run 会下载 {res['release']}：装着的提交是发布过的版本就把安装换成发布包（clone 不删），"
+                "不是就停在下载之后、不换")
+    return "去掉 --dry-run 会重跑 install（装对的项跳过），没有要下载的"
+
+
+def release_install(a: argparse.Namespace, res: dict, installed: Path) -> dict:
+    """查完发布页、能往下走之后：有要换的（新版本，或者 git clone 换成发布包）就下包、跑新包的 install（release_switch）；
+    没有就重跑装着那一份的 install——发布包是装着那一版的，git clone（比最新发布的新，不换）是 clone 里的、按原来的模式；
+    自动更新在这一版已经装好时不跑（auto_install_done）。再 --check（update_finish）。"""
+    before = res["before"]
+    tag = release_tag_at(res["version_repo"], before)
+    start = {"after": before, "from_tag": tag, "to_tag": tag, "new_commits": {"count": 0, "titles": []}, "changed_files": []}
+    if res["status"] in ("behind", "to_package"):
+        return release_switch(res, installed, start)
+    res.update(start)
+    if auto_install_done(a, before, before):
+        res["ok"] = True
+        return res
+    res["install_retry"] = a.auto  # 自动更新、没有要换的还走到这里：这一版上次没装好，重跑
+    return update_finish(res, update_install(res["clone"] or str(installed), res["mode"], res["hosts"]))
+
+
+def release_switch(res: dict, installed: Path, start: dict) -> dict:
+    """下最新版本的包、跑它的 install。git clone 换成发布包的（to_package）先查装着的提交在不在新包的清单里：不在就不是
+    发布过的版本，换成包等于换了代码，不跑 install（not_release，没有 after → blocked）。"更新了什么"在 install 之前算
+    （旧目录那时还在：copy 模式的旧副本会被 install 删掉）；install 把 ~/.drover/pkg 换到了新包才记进结果（package 是换到的
+    包目录，after 是新版本的提交），换成了、install 也装好了才清理旧版本目录。install 报成功、却没换过去：报错（自动更新记
+    failed），不当成已是最新。"""
+    before = res["before"]
+    source = release_fetch(res["release"], res["target_sha"])
+    if res["status"] == "to_package" and before not in release_versions(str(source)):
+        label = version_label(res["version_repo"], before) or "取不到的提交"
+        res["status"] = res["sync"]["status"] = "not_release"
+        res["sync"]["reason"] = (f"装着的 {label} 不是发布过的版本（{res['release']} 的清单里没有这个提交；包下在 "
+                                 f"{home_path(source)}，没用上），换成发布包会换掉代码")
+        res["error"] = release_blocked_reason(res)
+        return res
+    news, files = release_news(source, before), changed_between(source, installed)
+    res.update(start, version_repo=str(source), install_retry=False)
+    install = update_install(str(source), "release", res["hosts"])
+    if os.path.realpath(INSTALL_PKG) == str(source):
+        after = res["target_sha"]
+        res.update(after=after, package=str(source), new_commits=news, changed_files=files,
+                   from_tag=release_tag_at(str(source), before), to_tag=release_tag_at(str(source), after))
+        if install["ok"]:
+            res["removed_releases"] = prune_releases([source, installed, PKG_ROOT])
+    elif install["ok"]:
+        raise DroverError(f"{res['release']} 的 install 报成功但没换到新版本：{home_path(INSTALL_PKG)} 还指着 "
+                          f"{home_path(os.path.realpath(INSTALL_PKG))}，不是 {home_path(source)}，装着的还是旧的。"
+                          f"重跑 {UPDATE_CMD}；还是这样就重跑一遍安装命令（{reinstall_cmd(res['hosts'])}）")
+    return update_finish(res, install)
+
+
+def update_finish(res: dict, install: dict) -> dict:
+    """跑完 install 之后（两个通道一样）：--check、下一步、整体成没成。"""
+    res["install"] = install
+    res["check"] = update_check()
+    res["next_steps"] = update_next_steps(install, res["changed_files"])
+    res["ok"] = install["ok"] and res["check"]["ok"]
+    return res
+
+
 def update_run(a: argparse.Namespace) -> dict:
+    """按更新通道分两支：release 跟发布包（update_release：查发布页、下包、跑新包的 install），不碰 git 的远端，机器还是
+    git clone 装的就把它换成发布包；main 跟 git（update_git：fetch、只快进、重跑 clone 里的 install），要求机器是 git 形态。"""
     target = update_target()
+    if update_channel() == "release":
+        return update_release(a, target)
+    if target["mode"] == "release":
+        raise DroverError(main_on_release_problem(), mode=target["mode"], hosts=target["hosts"])
+    return update_git(a, target)
+
+
+def main_on_release_problem() -> str:
+    """装着的是发布包、config.json 却写了 main 通道：main 通道跟的是 git clone 的上游，这台机器没有 clone。"""
+    return (f'{home_path(CONFIG_FILE)} 里写了 "update_channel": "main"（跟 git 分支最新），可这台机器是用发布包装的'
+            f"（{home_path(os.path.realpath(INSTALL_PKG))}），没有 git clone，什么都没改。要跟发布的版本：去掉这一行"
+            f'（或改成 "release"）；要跟分支最新：照 {home_path(INSTALL_PKG)}/{CLONE_INSTALL_DOC}用 git clone 装一遍，'
+            f"之后再跑 {UPDATE_CMD}")
+
+
+def update_git(a: argparse.Namespace, target: dict) -> dict:
+    """main 通道的 update_run：fetch clone 的上游、只快进、重跑 clone 里的 install、--check。"""
     clone, mode, hosts = target["clone"], target["mode"], target["hosts"]
     problem = update_clone_problem(clone, mode, hosts)
     if problem:
         raise DroverError(problem, clone=clone, mode=mode, hosts=hosts)
-    channel = update_channel()
-    res: dict = {"ok": False, "dry_run": a.dry_run, "clone": clone, "mode": mode, "hosts": hosts, "channel": channel}
+    res: dict = {"ok": False, "dry_run": a.dry_run, "clone": clone, "mode": mode, "hosts": hosts, "channel": "main"}
     with repo_sync_lock(clone) as waited:
-        sync = update_sync(clone, channel, merge=not a.dry_run)
+        sync = update_sync(clone, merge=not a.dry_run)
     if waited:
         sync["lock_waited_seconds"] = waited
     res.update(branch=sync["branch"], upstream=sync.get("upstream"), target=sync.get("target"),
@@ -13835,11 +14359,7 @@ def update_run(a: argparse.Namespace) -> dict:
     rev_range = f"{before}..{after}"
     res["new_commits"] = commit_summary(clone, rev_range) if before != after else {"count": 0, "titles": []}
     res["changed_files"] = git_out(clone, "diff", "--name-only", rev_range).splitlines() if before != after else []
-    res["install"] = update_install(clone, mode, hosts)
-    res["check"] = update_check()
-    res["next_steps"] = update_next_steps(res["install"], res["changed_files"])
-    res["ok"] = res["install"]["ok"] and res["check"]["ok"]
-    return res
+    return update_finish(res, update_install(clone, mode, hosts))
 
 
 def commit_lines(commits: dict) -> list:
@@ -13850,21 +14370,51 @@ def commit_lines(commits: dict) -> list:
 
 
 def update_ahead_note(res: dict) -> str:
-    """clone 比目标新：release 通道是比最新的版本 tag 新（以前跟过 main，提交多半推过了），main 通道是有没推送的提交。都不回退。"""
+    """装着的比目标新，都不回退：release 通道是比发布页上最新的版本新（release_position；git clone 的是以前跟过 main）；
+    main 通道是有没推送的提交。"""
     if res.get("channel") == "release":
-        return f"本地比最新版本 {res.get('release')} 新 {res['ahead']} 个提交，不回退"
+        return f"装着的比最新发布的版本 {res['release']} 新，不回退"
     return f"本地领先上游 {res['ahead']} 个提交（没推送），没动它们"
 
 
+def update_version_repo(res: dict) -> Optional[str]:
+    """update 的结果里那几个提交在哪算版本号（version_label、release_tag_at 的 repo）：main 通道是 clone；release 通道是
+    version_repo——下了新包是新包目录（新版本只在它的清单里，更新时跑的还是旧代码），没下是装着的那一份（发布包的目录，
+    git clone 的 clone）。"""
+    return res["version_repo"] if "version_repo" in res else res["clone"]
+
+
+def release_dry_text(res: dict) -> list:
+    """release 通道的 --dry-run：只查了发布页的 VERSION，报当前版本、最新版本、去掉 --dry-run 会怎样。更新了什么、
+    哪些文件变了在包里，不下载拿不到，不报。"""
+    latest = f"（{res['release']}）" if res.get("release") else ""
+    what = (f"发布包 {home_path(res['version_repo'])}" if res["mode"] == "release" else
+            f"git clone {home_path(res['clone'])}（{res['mode']} 模式）")
+    lines = ["drover update --dry-run：只查了发布页上最新的版本，没下载、没跑 install、没写文件",
+             f"装着的：{what}，当前 {version_label(res['version_repo'], res['before'])}，"
+             f"更新通道 release：跟发布页上最新的版本{latest}"]
+    if res.get("error"):
+        lines.append(f"不能更新：{res['error']}")
+    elif res["status"] == "behind":
+        lines.append(f"有新版本 {res['release']}")
+    elif res["status"] == "to_package":
+        lines.append(f"要换成发布包 {res['release']}（装着的还是 git clone）")
+    elif res["status"] == "ahead":
+        lines.append(f"没有要装的；{update_ahead_note(res)}")
+    else:
+        lines.append("已是最新，没有要装的")
+    lines.append(res["next"])
+    return lines
+
+
 def update_dry_text(res: dict) -> list:
+    """main 通道的 --dry-run。"""
     sync = res["sync"]
-    channel = ("release：跟上游上最新的版本 tag" + (f"（{res['release']}）" if res.get("release") else "")
-               if res.get("channel") == "release" else "main：跟上游最新")
     lines = ["drover update --dry-run：只 fetch 了远端，没快进、没跑 install、没写文件",
              f"clone：{home_path(res['clone'])}（{res['mode']} 模式），当前 {version_label(res['clone'], res['before'])}，"
-             f"分支 {sync.get('branch') or '（detached）'}，上游 {res.get('upstream') or '（没有）'}，更新通道 {channel}"]
+             f"分支 {sync.get('branch') or '（detached）'}，上游 {res.get('upstream') or '（没有）'}，更新通道 main：跟上游最新"]
     if res["behind"]:
-        lines.append(f"落后 {res['behind']} 个提交" + (f"（到 {res['release']}）" if res.get("release") else "") + "：")
+        lines.append(f"落后 {res['behind']} 个提交：")
         lines += commit_lines(res["upstream_commits"])
         watch = "、".join(f"{f} {'变了' if changed else '没变'}" for f, changed in res["watch_files"].items())
         lines.append(f"这段范围里：{watch}")
@@ -13881,25 +14431,47 @@ def update_dry_text(res: dict) -> list:
 
 
 def update_head(res: dict) -> str:
-    """update_text 的第一行：更新到哪（两头是版本号，version_pair）；没有新提交时说已是最新，本地领先、这一版上次没装好（自动
-    更新重跑了 install）各接一句。"""
-    before, after = version_pair(res["clone"], res["before"], res["after"])
-    if res["before"] != res["after"]:
-        return f"drover 已更新：{before}→{after}（{res['new_commits']['count']} 个新提交）"
-    notes = [update_ahead_note(res)] if res.get("ahead") else []
+    """update_text 的第一行：更新到哪（两头是版本号，version_pair）；没有新提交时说已是最新；后面按情况接几句
+    （update_head_notes）。release 通道下了新包、install 却没换过去（~/.drover/pkg 还指着旧的那一份，结果里没有 package）
+    时说没换成。"""
+    before, after = version_pair(update_version_repo(res), res["before"], res["after"])
+    if res.get("status") in ("behind", "to_package") and "package" not in res:
+        if res["status"] == "to_package":
+            return f"drover 没换成发布包 {res['release']}（还是 git clone 的 {after}）"
+        return f"drover 没换成 {res['release']}（还是 {after}）"
+    head = (f"drover 已更新：{before}→{after}（{res['new_commits']['count']} 个新提交）" if res["before"] != res["after"] else
+            f"drover 已是最新（{after}）")
+    return head + "".join(f"；{n}" for n in update_head_notes(res))
+
+
+def update_head_notes(res: dict) -> list:
+    """第一行后面接的几句：装着的比目标新（不回退）、这一版上次没装好（自动更新重跑了 install）、git clone 换成了发布包
+    （跑到这里就是换成了：没换成的第一行是另一句）。"""
+    notes = [update_ahead_note(res)] if res.get("status") == "ahead" else []
     if res.get("install_retry"):
         notes.append("上次没装好，重跑了 install")
-    return f"drover 已是最新（{after}）" + "".join(f"；{n}" for n in notes)
+    if res.get("status") == "to_package":
+        notes.append(f"安装换成了发布包（{home_path(res['package'])}），原来的 clone {home_path(res['clone'])} 不再使用、没删")
+    return notes
+
+
+def update_stopped_text(res: dict) -> Optional[list]:
+    """没跑到 install 的那几种结果各自的输出；跑了 install 返回 None（update_text 接着写）。"""
+    release = res.get("channel") == "release"
+    if "sync" not in res:  # 没走到 fetch / 查发布页之后（没装过、clone 不是 git 仓库、fetch 失败、连不上发布页、下包失败），
+        return [f"drover 没更新：{res.get('error')}"]  # 或者新包的 install 报成功却没换过去
+    if res.get("dry_run"):
+        return release_dry_text(res) if release else update_dry_text(res)
+    if "install" not in res:  # fetch 了但不能快进 / 查了发布页但没有能装的：没重跑 install
+        return [f"drover 没更新（{'没换版本' if release else '没快进'}、没重跑 install）：{res.get('error')}"]
+    return None
 
 
 def update_text(res: dict) -> list:
     """默认输出：几行中文（目标 10 行以内）。"""
-    if "sync" not in res:  # 没走到 fetch 之后（没装过、clone 不是 git 仓库、fetch 失败）
-        return [f"drover 没更新：{res.get('error')}"]
-    if res.get("dry_run"):
-        return update_dry_text(res)
-    if "install" not in res:  # fetch 了但不能快进：没重跑 install
-        return [f"drover 没更新（没快进、没重跑 install）：{res.get('error')}"]
+    stopped = update_stopped_text(res)
+    if stopped is not None:
+        return stopped
     commits = res["new_commits"]
     lines = [update_head(res), *commit_lines(commits)]
     inst = res["install"]
@@ -13937,9 +14509,9 @@ def cmd_update(a: argparse.Namespace) -> int:
             # 和后台的自动更新用同一把机器级的锁：两个 install 同时改 settings.json、AGENTS.md 会互相覆盖
             with flock_file(UPDATE_LOCK, None, on_wait=lambda: print(
                     "另一个 drover update（多半是后台的自动更新）正在跑，等它跑完……", file=sys.stderr, flush=True)):
-                running = drover_version()
+                running = installed_version()
                 res = update_run(a)
-                change = manual_update_change(res, running, drover_version())
+                change = manual_update_change(res, running, installed_version())
                 if change:
                     change_auto_record(lambda r: manual_update_apply(r, change))
     except DroverError as exc:
@@ -13954,29 +14526,34 @@ def cmd_update(a: argparse.Namespace) -> int:
 # ---------------------------------------------------------------- 自动更新
 # 全自动更新：有新版本就直接装，不用确认。主会话可能开好几天不 /clear、不 /new，这段时间里也要更新，
 # 更新后的新规则（AGENTS.md 里的 drover 区块）不重开会话就用上。
-# 新版本是什么按更新通道（update_sync）：默认只装发布的版本 tag，config.json 写 update_channel: main 的跟上游最新。
+# 新版本是什么按更新通道（update_run）：默认装发布页上最新的发布包，config.json 写 update_channel: main 的跟 git 上游最新。
 # - 谁触发：auto_update_tick()，只在主会话那边的命令里调——main-register（Claude Code 的 SessionStart hook、Codex 第一条消息）、
 #   watch --main 的每一轮（Claude Code 主会话一直挂着，Codex 主会话挂的 --wake 也是）、board 文本 / --json / --live
 #   （Codex 主会话接上时跑 --json，看板分屏
 #   每 15 秒一轮）。编排者和 worker 的命令不调。到时间了就在后台起 update --auto，自己立刻返回：SessionStart hook 只有
-#   15 秒，连不上远端时 fetch 一次最多要等 300 秒、重试 3 次，不能卡住会话。
-# - 怎么装：update --auto 走 update_run，保护全部沿用（本地改动、分叉、没上游、还没有发布的版本、连不上都什么都不改）；
-#   无人值守：只试 1 次、fetch 最多 AUTO_UPDATE_NET_TIMEOUT 秒、不弹密码和主机确认；没有新提交、这一版也装好了（安装记录的
-#   installed_commit 就是 clone 的 HEAD）时不重跑 install，没装好的每次检查都重跑。
+#   15 秒，连不上时查发布页、下包（main 通道是 fetch）一次最多要等 300 秒、重试 3 次，不能卡住会话。
+# - 怎么装：update --auto 走 update_run，保护全部沿用（发布页上还没有版本、连不上、校验不对，git clone 有本地改动、不在
+#   发布的版本上，main 通道的分叉、没上游，都什么都不改）；无人值守：只试 1 次，入口脚本每个文件限时 RELEASE_FETCH_MAX_TIME 秒
+#   （release_net_env），main 通道的 fetch 最多 AUTO_UPDATE_NET_TIMEOUT 秒、不弹密码和主机确认；没有新版本、这一版也装好了
+#   （安装记录的 installed_commit 就是装着的提交）时不重跑 install，没装好的每次检查都重跑。
 # - 主会话怎么用上新规则：main-rules.json 记"载入时"的区块，drover rules 给差别。Claude Code：watch --main 报
 #   EVENT drover updated(…)，UserPromptSubmit hook（rules --hook）在用户下一条消息时也带上；Codex：挂着的 watch --main --wake
 #   把 EVENT drover updated(…) 送进主会话，没挂着（退路、刚接上）时看 board --json 的 drover 字段。
-# - 正在跑的编排者和 worker：link 模式下它们下一条 drover 命令就是新代码，CLI 要保持向后兼容（docs/development.md 的开发约定）。
+# - 正在跑的编排者和 worker：下一条 drover 命令经入口跑的就是新代码（发布包是 ~/.drover/pkg 换了指向，link 模式是 clone 原地
+#   快进），CLI 要保持向后兼容（docs/development.md 的开发约定）。
 #
 # AUTO_UPDATE_FILE（原子写；读-改-写拿 AUTO_UPDATE_STATE_LOCK，后台更新、tick、watch --main、drover rules 都会写）：
 #   last_attempt / finished  最近一次尝试开始 / 结束的时间（epoch 秒；tick 起后台进程前先写 last_attempt，算间隔用）
-#   result                   updated / up_to_date / blocked / unreachable / failed / install_failed（快进了或在重试，install
+#   result                   updated / up_to_date / blocked / unreachable / failed / install_failed（换了版本或在重试，install
 #                            没装好；下次检查接着重跑）/ disabled
 #   error                    blocked / unreachable / failed / disabled 的原因（文案同 update）；跑了 install、安装或检查有失败项时
 #                            是那几项（install_failed 时一直留着，装好那次才清掉）
-#   blocked_status           blocked 的类型（dirty、diverged、in_progress、no_upstream、no_release……）
-#   unreachable_since        连续 unreachable 从什么时候开始（fetch 成功一次就清掉）
-#   update                   最近一次真的更新：from、to（完整 sha）、from_tag、to_tag（那个提交上的版本 tag，没有是 null；
+#   blocked_status           blocked 的类型：release 通道是 no_release（发布页上还没有版本）、dirty / not_release（git clone
+#                            换不成发布包：有本地改动 / 不在发布的版本上）；main 通道是 dirty、diverged、in_progress、
+#                            no_upstream……
+#   unreachable_since        连续 unreachable 从什么时候开始（查到发布页 / fetch 成功一次就清掉）
+#   update                   最近一次真的更新：from、to（完整 sha）、from_tag、to_tag（那个提交的版本号：发布包取清单里的，
+#                            git 取那个提交上的版本 tag，没有是 null；
 #                            旧记录没有）、count、titles（最多 5 条）、routing_changed（这次改了
 #                            AGENTS.md 里的区块）、flow_changed（编排者流程文档 flow/dispatch.md 变了：正在跑的编排者还按旧流程）、
 #                            at、source（auto 后台自动更新 / manual 手动 drover update 换了跑着的版本；旧记录没有，当 auto）、
@@ -13996,8 +14573,9 @@ BACKGROUND_LOG_MAX = 512 * 1024     # 后台进程的日志（自动更新、后
 AUTO_UPDATE_RECENT_HOURS = 24       # 看板上"已自动更新""已更新（手动）"那一行留多久
 AUTO_UPDATE_UNREACHABLE_HOURS = 24  # 连续连不上多久才报一次（笔记本离线、代理没开时很常见）
 AUTO_UPDATE_OFF = ("0", "false", "no", "off")
-# 后台进程跑的命令：这份 drover 自己（link 模式是 clone 里的，copy 模式是副本里的）。自测换成假的，不真的更新。
-AUTO_UPDATE_ARGV = [sys.executable, str(PKG_ROOT / "bin" / "drover"), "update", "--auto"]
+# 后台进程跑的命令：经入口跑现在装着的那份 drover（见 ENTRY；link 模式是 clone 里的，copy 模式是副本里的，发布包是
+# ~/.drover/pkg 现在指向的那一版）。自测换成假的，不真的更新。
+AUTO_UPDATE_ARGV = [sys.executable, str(ENTRY), "update", "--auto"]
 # 主会话这边的记录：MAIN_SESSION_FILE 是登记上的主会话（main-register 写）：session_id、pane_id、source、at；
 # MAIN_RULES_FILE 是主会话"载入时"的 drover 区块：digest、text、version（当时 drover 的 sha）、recorded_at、source。
 MAIN_SESSION_FILE = STATE_HOME / "main-session.json"
@@ -14135,25 +14713,29 @@ def auto_update_unattended() -> None:
     秒（git_net）；GIT_TERMINAL_PROMPT=0：https 要账号密码时直接失败，不在终端上问；ssh 用 AUTO_UPDATE_SSH（BatchMode：
     不问密码、不问主机确认）。用户自己配了 GIT_SSH_COMMAND / GIT_SSH / core.sshCommand 的不覆盖：GIT_SSH_COMMAND 优先于
     core.sshCommand，设了就把用户的配置盖掉了（git-config 文档 core.sshCommand 一条）。后台进程没有控制终端，
-    ssh 本来也打不开 /dev/tty 去问。"""
+    ssh 本来也打不开 /dev/tty 去问。
+    装着的是发布包时不去问 git 的配置：release 通道不碰 git，机器上可以没有 git；入口脚本那边的"只试 1 次、每个文件限时"
+    在 release_net_env 里设。"""
     global GIT_NET_TRIES, GIT_NET_TIMEOUT
     GIT_NET_TRIES, GIT_NET_TIMEOUT = 1, AUTO_UPDATE_NET_TIMEOUT
     os.environ["GIT_TERMINAL_PROMPT"] = "0"
     if os.environ.get("GIT_SSH_COMMAND") or os.environ.get("GIT_SSH"):
         return
     with contextlib.suppress(DroverError):
-        clone = update_target()["clone"]
-        configured = git(clone or str(HOME), "config", "--get", "core.sshCommand", timeout=10).stdout.strip()
+        target = update_target()
+        if target["mode"] == "release":
+            return
+        configured = git(target["clone"] or str(HOME), "config", "--get", "core.sshCommand", timeout=10).stdout.strip()
         if not configured:
             os.environ["GIT_SSH_COMMAND"] = AUTO_UPDATE_SSH
 
 
 def auto_update_result(res: dict) -> str:
-    if "sync" not in res:  # 没走到 fetch 之后：fetch 失败（连不上、认证失败、超时）是 unreachable，没装过、clone 坏了是 failed
-        return "unreachable" if "source_sync" in res else "failed"
-    if "after" not in res:  # fetch 了但不能快进（update_blocked_reason）
+    if "sync" not in res:  # 没走到 fetch / 查发布页之后：连不上（fetch 失败、认证失败、超时，入口脚本退出码 4）是 unreachable，
+        return "unreachable" if "source_sync" in res else "failed"  # 别的（没装过、clone 坏了、校验不对、install 没换过去）是 failed
+    if "after" not in res:  # fetch 了但不能快进（update_blocked_reason）/ 查了发布页但不能装（release_blocked_reason）
         return "blocked"
-    if "install" in res and not res["install"]["ok"]:  # 快进了（或上次没装好在重试）但 install 没装好：下次检查接着重跑
+    if "install" in res and not res["install"]["ok"]:  # 换了版本（或上次没装好在重试）但 install 没装好：下次检查接着重跑
         return "install_failed"
     return "updated" if res["after"] != res["before"] else "up_to_date"
 
@@ -14190,7 +14772,7 @@ def auto_update_apply(record: dict, res: dict, result: str, started: float) -> b
         record["blocked_status"] = res.get("status")
     if result == "unreachable":
         record.setdefault("unreachable_since", started)
-    elif "sync" in res:  # fetch 成功了：连不上的那一段结束
+    elif "sync" in res:  # 查到发布页 / fetch 成功了：连不上的那一段结束
         record.pop("unreachable_since", None)
         record.pop("unreachable_reported", None)
     if result in ("updated", "up_to_date"):
@@ -14213,10 +14795,12 @@ def record_install_run(record: dict, res: dict) -> None:
 
 def manual_update_change(res: dict, v0: Optional[str], v1: Optional[str]) -> Optional[dict]:
     """手动 drover update 要记的那次更新（给 merged_update 的 before / after / from_tag / to_tag / new_commits / changed_files /
-    install.changed_keys），不用记返回 None。看板第二行说的是"现在跑的这一版是从哪一版、什么时候更新来的"，所以按跑着的版本
-    （drover_version，update_run 前后各取一次：v0、v1）变没变算，不按 clone 的 HEAD：copy 模式先快进 clone 再复制副本，install
+    install.changed_keys），不用记返回 None。看板第二行说的是"现在装着的这一版是从哪一版、什么时候更新来的"，所以按装着的版本
+    （installed_version，update_run 前后各取一次：v0、v1）变没变算，不按 clone 的 HEAD：copy 模式先快进 clone 再复制副本，install
     失败时 clone 新了、副本还是旧的（第一行的版本还是旧的），这时不记；之后重跑成功（clone 的 before == after，副本换成新的）
-    记 v0→v1。v0..v1 就是 res 的 before..after 时用 res 的；不一样时在 clone 上按 v0..v1 现算提交、改了的文件和两头的版本 tag
+    记 v0→v1。发布包每版一个目录，跑着 update 的这个进程自己的目录不会变，所以取的是 ~/.drover/pkg 现在指向的那一份；
+    release 通道的 before / after 本来就是这两个值。v0..v1 就是 res 的 before..after 时用 res 的；不一样时在 clone 上按 v0..v1
+    现算提交、改了的文件和两头的版本 tag
     （算不出来是 0 条、空标题、没有文件、没有 tag），routing_changed 照旧看这次 install 实际改了的项。v0、v1 有一个取不到时
     退回按 clone 的 HEAD。"""
     if not (v0 and v1):
@@ -14225,13 +14809,13 @@ def manual_update_change(res: dict, v0: Optional[str], v1: Optional[str]) -> Opt
         return None
     if (v0, v1) == (res["before"], res.get("after")):
         return res
-    rev_range = f"{v0}..{v1}"
+    rev_range, repo = f"{v0}..{v1}", update_version_repo(res)
     commits, files = {"count": 0, "titles": []}, []
     with contextlib.suppress(DroverError):  # clone 里没有这两个提交之类：照样记这次换了版本，只是没有提交明细
-        commits = commit_summary(res["clone"], rev_range)
-        files = git_out(res["clone"], "diff", "--name-only", rev_range).splitlines()
-    return {"before": v0, "after": v1, "from_tag": release_tag_at(res["clone"], v0),
-            "to_tag": release_tag_at(res["clone"], v1), "new_commits": commits, "changed_files": files,
+        commits = commit_summary(repo, rev_range)
+        files = git_out(repo, "diff", "--name-only", rev_range).splitlines()
+    return {"before": v0, "after": v1, "from_tag": release_tag_at(repo, v0),
+            "to_tag": release_tag_at(repo, v1), "new_commits": commits, "changed_files": files,
             "install": {"changed_keys": res["install"]["changed_keys"]}}
 
 
@@ -14275,7 +14859,7 @@ def auto_update_log(res: dict, result: str, started: float) -> list:
     别的（包括上次没装好、这次重跑了 install 的已是最新）接 update_text。"""
     head = f"[{clock(started)}] drover update --auto：{result}"
     if result == "up_to_date" and "install" not in res:
-        return [f"{head}（{version_label(res['clone'], res['after'])}，没有要装的新版本，没重跑 install）"]
+        return [f"{head}（{version_label(update_version_repo(res), res['after'])}，没有要装的新版本，没重跑 install）"]
     return [head, *update_text(res)]
 
 
@@ -14333,32 +14917,76 @@ def mark_announced(record: dict) -> bool:
     return False
 
 
-def drover_version() -> Optional[str]:
-    """跑着的这份 drover 的提交（完整 sha）：link 模式 PKG_ROOT 就是 clone（或开发用的 worktree），取它的 HEAD；copy 模式 PKG_ROOT
+def drover_version(root: Optional[Path] = None) -> Optional[str]:
+    """root 这份 drover 的提交（完整 sha；root 不给就是跑着的这份，PKG_ROOT）：发布包没有 .git，取 RELEASE.json 的 commit；
+    link 模式 root 就是 clone（或开发用的 worktree），取它的 HEAD；copy 模式 root
     是副本，没有 .git，取副本标记里的 commit（install.py 复制时 clone 的 HEAD）。以前 copy 模式取标记里 source（clone）的 HEAD，
     可 update 是先快进 clone、再跑 install 重装副本，这之间（install 失败时一直）clone 比副本新：看板第一行的版本号不对，
     --live 还会在这时去换"新"代码、拿到的是旧副本。都取不到（标记里没有 commit：复制时
     clone 不是 git 仓库）返回 None。"""
-    marker = read_json_dict(PKG_ROOT / COPY_MARKER)
-    if marker:
-        commit = marker.get("commit")
-        return commit if isinstance(commit, str) and commit else None
+    root = Path(root or PKG_ROOT)
+    recorded = release_info(root) or read_json_dict(root / COPY_MARKER)
+    if not recorded:
+        return checkout_head(root)
+    commit = recorded.get("commit")
+    return commit if isinstance(commit, str) and commit else None
+
+
+def checkout_head(root: Path) -> Optional[str]:
+    """root 正好是一个 git 仓库（或 worktree）的根目录时它的 HEAD（完整 sha）；不是、git 跑不了返回 None。"""
     with contextlib.suppress(DroverError):
-        p = git(str(PKG_ROOT), "rev-parse", "--show-toplevel", "HEAD", timeout=10)
+        p = git(str(root), "rev-parse", "--show-toplevel", "HEAD", timeout=10)
         out = p.stdout.split()
-        if p.returncode == 0 and len(out) == 2 and os.path.realpath(out[0]) == os.path.realpath(PKG_ROOT):
+        if p.returncode == 0 and len(out) == 2 and os.path.realpath(out[0]) == os.path.realpath(root):
             return out[1]
     return None
 
 
-def drover_repo() -> Optional[str]:
-    """跑着的这份 drover 的提交在哪个 git 仓库里（version_label 在这里算版本号）：link 模式就是 PKG_ROOT（clone，或开发用的
-    worktree：和主仓库共用 tag）；copy 模式副本没有 .git，取副本标记里的 source（install.py 复制时的 clone）。"""
-    marker = read_json_dict(PKG_ROOT / COPY_MARKER)
+def drover_repo(root: Optional[Path] = None) -> Optional[str]:
+    """root 这份 drover（不给就是跑着的这份）的提交在哪个 git 仓库里（version_label 在这里算版本号）：link 模式就是 root（clone，
+    或开发用的 worktree：和主仓库共用 tag）；copy 模式副本没有 .git，取副本标记里的 source（install.py 复制时的 clone）；
+    发布包没有 git 仓库，返回 None（version_label 不给仓库时查跑着的这份的 RELEASE.json）。"""
+    root = Path(root or PKG_ROOT)
+    if release_info(root):
+        return None
+    marker = read_json_dict(root / COPY_MARKER)
     if not marker:
-        return str(PKG_ROOT)
+        return str(root)
     source = marker.get("source")
     return source if isinstance(source, str) and source else None
+
+
+def entry_root() -> Path:
+    """入口（ENTRY）现在指向的包目录：每次调用把软链重新解析一遍。启动时解析的是 PKG_ROOT，之后入口可能换了指向。"""
+    return ENTRY.resolve().parent.parent
+
+
+def installed_code() -> tuple:
+    """现在装着的那份 drover：(包目录, 版本——drover_version，取不到是 None)，按入口现在的指向算（entry_root）。那里没有
+    bin/drover（install 正在换软链的那一瞬间、新目录还没解完）当没变：给跑着的这份。"""
+    root = entry_root()
+    if not (root / "bin" / "drover").is_file():
+        root = PKG_ROOT
+    return root, drover_version(root)
+
+
+def installed_version() -> Optional[str]:
+    """~/.drover/pkg 现在装着的那一份的提交（drover_version），取不到是 None。update 用它看"装着的版本换没换"：按安装目录算，
+    不按这个进程是从哪启动的（installed_code 按入口算，直接跑某个版本目录里的 bin/drover 时入口就是那个文件，不会变）。"""
+    return drover_version(Path(os.path.realpath(INSTALL_PKG)))
+
+
+def newer_code(loaded: Optional[str]) -> Optional[tuple]:
+    """一跑好几天的进程（看板 --live、watch --main --wake）每轮问一次：装着的还是不是这个进程加载的那份（loaded 是它启动时的
+    drover_version）。还是返回 None；不是返回 (装着的版本号, 加载的版本号)，调用方去 board_reexec，没换成时拿这两个写提示
+    （版本取不到的写目录）。不是：入口指向的包目录变了——发布包每版一个目录、旧目录的内容不变，只比版本发现不了；版本一样也算
+    （老用户从 git clone 换成同一提交的包）；或者目录没变、版本变了（git clone 原地快进、copy 副本原地重装），两边都取得到才比。
+    版本号在装着的那份里算（发布包查它的 RELEASE.json：新版本只在新包的清单里）。"""
+    root, current = installed_code()
+    if root == PKG_ROOT and not (loaded and current and current != loaded):
+        return None
+    new, old = version_pair(str(root) if release_info(root) else drover_repo(root), current, loaded)
+    return new or home_path(root), old or home_path(PKG_ROOT)
 
 
 def drover_board(now: float) -> tuple[dict, list]:
@@ -14490,7 +15118,7 @@ def cmd_rules(a: argparse.Namespace) -> int:
     block = routing_block()
     if block is None:
         raise DroverError(f"{home_path(ROUTING_FILE)} 里没有 drover 区块（没有这个文件，或者区块标记不成对），"
-                          f"跑 {UPDATE_CMD} 或重跑 install.py 补上")
+                          f"跑 {UPDATE_CMD} 或重跑 {INSTALL_PY_CMD} 补上")
     is_main, why = main_caller()
     head = "" if is_main else f"# 不是主会话（{why}），没记成主会话已读；下面是和主会话载入时的比\n"
     sys.stdout.write(head + rules_text(block, read_json_dict(MAIN_RULES_FILE), a.full))
@@ -15015,36 +15643,49 @@ def build_parser() -> argparse.ArgumentParser:
                         "default_coding_rules.sections 也按这些仓库算（不给时只有 general）")
     p.add_argument("--text", action="store_true", help="只打印拼好的正文（每段前标出来源文件），不输出 JSON；给人看和前后对比用")
 
-    p = sub.add_parser("update", help="一条命令更新 drover：拉 clone 的新版本（只快进；默认只装发布的版本 tag）、重跑 install"
-                                      "（按安装记录的 link / copy 模式和宿主）、--check，最后说要不要让主会话重读 AGENTS.md",
-                       description="按安装记录（~/.drover/drover-install.json）找 clone、模式和宿主：link 模式的 clone 是 "
-                                   "~/.drover/pkg 软链指向的目录，copy 模式是记录里的 source。fetch clone 当前分支的上游，"
-                                   "按更新通道（~/.drover/config.json 的 update_channel）定快进到哪：release（默认）是上游"
-                                   "历史上最新的版本 tag（vX.Y.Z，上游上没打 tag 的新提交不装，一个都没有时不更新），"
-                                   "main 是上游最新（fetch 时 git 顺带拿回上游历史上的 tag，本地已有的同名 tag 不动）。"
-                                   "干净且落后时 merge --ff-only（本地比目标新照常继续，不回退）；有本地"
+    p = sub.add_parser("update", help="一条命令更新 drover：默认下发布页上最新的发布包（config.json 写 update_channel: main 的"
+                                      "拉 clone 的上游，只快进）、跑新版本的 install、--check，最后说要不要让主会话重读 AGENTS.md",
+                       description="新版本从哪来按更新通道（~/.drover/config.json 的 update_channel）。"
+                                   "release（默认）跟发布包，不用 git：经装着那份里的入口脚本 install.sh 查发布页上最新的版本，"
+                                   "比装着的新就下载、校验、解到 ~/.drover/releases/<版本>，跑新包的 install.py --json --mode "
+                                   "release（~/.drover/pkg 由它换过去），~/.drover/releases 下只留新装的和上一版；发布页上还"
+                                   "没有版本、连不上、校验不对时什么都不换，退出码 1；最新的比装着的旧不回退。机器还是 git clone "
+                                   "装的（link / copy 模式）就换成发布包，换成了第一行说一句，原来的 clone 不删；clone 比最新"
+                                   "发布的版本新（以前跟过 main）不换、不回退；clone 里有已跟踪文件的改动、装着的提交不是发布过的"
+                                   "版本时不换，退出码 1，原因里写两个办法（留着 git 就把通道改成 main，要换成包先处理掉）。"
+                                   "main 跟 git（作者本机开发用），机器要是 git clone 装的："
+                                   "按安装记录（~/.drover/drover-install.json）找 clone、模式和宿主：link 模式的 clone 是 "
+                                   "~/.drover/pkg 软链指向的目录，copy 模式是记录里的 source。fetch clone 当前分支的上游"
+                                   "（git 顺带拿回上游历史上的 tag，本地已有的同名 tag 不动），"
+                                   "干净且落后时 merge --ff-only（本地比上游新照常继续，不回退）；有本地"
                                    "改动、分叉、没上游等情况不快进、"
-                                   "不跑 install，退出码 1。之后每次都重跑 clone 里的 install.py --json（幂等，装对的项跳过；"
+                                   "不跑 install，退出码 1；之后重跑 clone 里的 install.py --json；"
+                                   "copy 模式装完把 clone 删了的，报手动步骤，不自动 clone。"
+                                   "两个通道都是每次重跑 install（幂等，装对的项跳过；"
                                    "不碰飞书配对的 .env、AGENTS.md 区块外的内容、settings.json 里别的规则和 hook），"
-                                   "再跑装好那份的 install.py --check。默认打印几行中文（新旧版本写版本号：正好在版本 tag 上"
+                                   "再跑装好那份的 install.py --check。默认打印几行中文（新旧版本写版本号：发布包是发布的版本号；"
+                                   "git clone 正好在版本 tag 上"
                                    "是 tag，tag 之后 N 个提交是 vX.Y.Z+N，历史上没有版本 tag 时是 7 位 sha），"
                                    "失败时退出码 1。"
-                                   "跑着的这份 drover 真的换了版本时（copy 模式看副本标记，install 没复制成就不算）和自动更新"
+                                   "装着的这份 drover 真的换了版本时（看 ~/.drover/pkg 现在装着的那一份：发布包是换了指向，"
+                                   "copy 模式看副本标记，install 没换成就不算）和自动更新"
                                    "一样记进 ~/.drover/auto-update.json 的 update（source: manual，"
-                                   "已经看到输出了记成已报；看板第二行写\"drover 已更新 <旧>→<新>（…，手动）\"）。"
-                                   "copy 模式装完把 clone 删了的，报手动步骤，不自动 clone。")
+                                   "已经看到输出了记成已报；看板第二行写\"drover 已更新 <旧>→<新>（…，手动）\"）。")
     p.add_argument("--dry-run", action="store_true",
-                   help="只看要更新什么：会联网 git fetch（只更新 clone 的远端跟踪分支和版本 tag），报落后几个提交和标题、"
-                        "能不能快进、flow/routing.md / install.py / flow/dispatch.md 变没变；不快进、不跑 install、不写文件")
+                   help="只看要更新什么，不装、不写文件。release 通道：只查发布页上最新的版本，报当前版本、最新版本、去掉 "
+                        "--dry-run 会怎样（不下载，更新了什么在包里，报不了）。main 通道："
+                        "会联网 git fetch（只更新 clone 的远端跟踪分支和版本 tag），报落后几个提交和标题、"
+                        "能不能快进、flow/routing.md / install.py / flow/dispatch.md 变没变；不快进、不跑 install")
     p.add_argument("--json", action="store_true",
-                   help="输出一个 JSON 对象（给脚本 / agent 读：ok、更新前后 HEAD、新提交、install 改了的项、check 结果、"
+                   help="输出一个 JSON 对象（给脚本 / agent 读：ok、更新前后的提交、新提交、install 改了的项、check 结果、"
                         "next_steps），代替默认的几行中文")
     p.add_argument("--auto", action="store_true",
-                   help="自动更新（主会话那边的命令到时间了在后台起它，一般不用手动跑）：同样的保护（只快进、按同一个更新通道；"
-                        "本地改动、分叉、还没有发布的版本、连不上都什么都不改），另外无人值守——fetch 只试 1 次、最多 60 秒，"
+                   help="自动更新（主会话那边的命令到时间了在后台起它，一般不用手动跑）：同样的保护（按同一个更新通道；"
+                        "发布页上还没有版本、连不上、校验不对，clone 有本地改动、分叉都什么都不改），另外无人值守——只试 1 次"
+                        "（release 通道每个文件限时 300 秒；main 通道 fetch 最多 60 秒，"
                         "git 不问账号密码"
                         "（GIT_TERMINAL_PROMPT=0），ssh 不问密码和主机确认（BatchMode；你自己配了 GIT_SSH_COMMAND / "
-                        "core.sshCommand 的不覆盖）；没有新提交、这一版也装好了（安装记录的 installed_commit 就是 clone 的 HEAD）"
+                        "core.sshCommand 的不覆盖））；没有新版本、这一版也装好了（安装记录的 installed_commit 就是装着的提交）"
                         "时不重跑 install，上次没装好的每次都重跑。和别的 update 同一把机器级的锁，"
                         "有别的在跑就不跑。结果写 ~/.drover/auto-update.json（result：updated / up_to_date / blocked / "
                         "unreachable / failed / install_failed（install 没装好，error 留到装好）/ disabled，见 watch --main、"

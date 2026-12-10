@@ -269,7 +269,7 @@ class WatchWakeTests(test_board.BoardTestCase):
         version, calls = ["v1"], []
 
         def setup(d) -> None:
-            d.drover_version = lambda: version[0]
+            d.drover_version = lambda root=None: version[0]
             d.board_reexec = lambda saved, probe: calls.append((saved, probe)) or "新代码跑不起来（假的）"
 
         rc, out = self.wake("--timeout", "2", setup=setup,
@@ -284,6 +284,39 @@ class WatchWakeTests(test_board.BoardTestCase):
         p = self.drover_in_process("watch", "--main", *FAST, "--timeout", "2", rc=None, setup=setup,
                                    clock=FakeClock(on_sleep={1: lambda: version.__setitem__(0, "v2")}, limit=90))
         self.assertEqual((p.returncode, calls), (0, []), p.stdout)
+
+    def test_swaps_when_entry_points_elsewhere(self) -> None:
+        """包形态每版一个目录，更新是把 pkg 软链换个指向，旧目录的内容不变：只比版本发现不了。入口现解析出的包目录变了就去换
+        新代码，版本没变（老用户从 git clone 换成同一提交的包）、取不到也换；那一瞬间解析不到可执行文件（install 正在换软链）
+        当没变，不换、不说"没换成"。不带 --wake 的不查、不换"""
+        self.fake_plugin()
+        target, calls = [None], []
+        new = self.tmp / "releases" / "v0.2.0"
+        self.write_files(new, {"bin/drover": "#!/bin/sh\n"})
+
+        def run(*args: str, version, moved: Path) -> str:
+            def setup(d) -> None:
+                d.drover_version = lambda root=None: version
+                d.entry_root = lambda: target[0] or d.PKG_ROOT
+                d.board_reexec = lambda saved, probe: calls.append((saved, probe)) or "新代码跑不起来（假的）"
+
+            calls.clear()
+            target[0] = None
+            p = self.drover_in_process("watch", "--main", *args, *FAST, "--timeout", "2", rc=0, setup=setup,
+                                       clock=FakeClock(on_sleep={1: lambda: target.__setitem__(0, moved)}, limit=90))
+            return p.stdout
+
+        for version in ("v1", None):
+            with self.subTest(version=version):
+                out = run("--wake", version=version, moved=new)
+                self.assertGreater(len(calls), 1, out)
+                self.assertEqual(set(calls), {(None, "watch")})
+                self.assertEqual(out.count("WAKE 没换成新代码：新代码跑不起来（假的）；接着用旧代码，下一轮再试"), 1, out)
+        out = run("--wake", version="v1", moved=self.tmp / "releases" / "missing")
+        self.assertEqual(calls, [], out)
+        self.assertNotIn("没换成新代码", out)
+        out = run(version="v1", moved=new)
+        self.assertEqual(calls, [], out)
 
     def test_plain_main_watch_unchanged(self) -> None:
         """不带 --wake 的 watch --main 和以前一样：只输出 EVENT 行、报完退出，不调发送脚本、不写待送记录，装着插件也一样"""

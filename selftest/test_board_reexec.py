@@ -10,15 +10,21 @@
   换过去拿到的还是旧副本。
 - 看板 tab 里的 --live 每轮写心跳 board-live.json；board --tab 复用 tab 时没有心跳、不是这个 pane 的、版本不对、心跳太旧（假时钟）
   就 herdr pane send-keys ctrl+c、pane run 重启（TabRestartTests）。
+- 包形态（发布包：每版一个目录 releases/<版本>，包根有 RELEASE.json，更新是把 pkg 软链换个指向）：旧目录的内容永远不变，只比
+  "启动时解析的那个目录里的版本"发现不了新版本。每轮把入口重新解析一遍，包目录变了（版本没变也算：老用户从 git clone 换成同一
+  提交的包）或者版本变了就换。起后台命令也走入口：旧版本目录过两版会被删（EntryCommandTests）。
 """
 
 from __future__ import annotations
 
+import importlib.machinery
+import importlib.util
 import json
 import os
 import select
 import shutil
 import signal
+import subprocess
 import sys
 import time
 import unittest
@@ -34,6 +40,40 @@ FIRST_FRAME = "进行中（1）".encode()
 NEW_BOARD = "drover 新看板".encode()
 STUCK = "drover 看板没换成新代码"
 CLEAR = b"\x1b[H\x1b[2J"
+SHA_1, SHA_2 = "1" * 40, "2" * 40  # 两个发布版本的提交（包里没有 .git，只有 RELEASE.json 记着）
+
+
+def release_dir(inst: Path, version: str, commit: str, code: str, history: list) -> Path:
+    """装好的包形态的一版：inst/releases/<版本>/，里面是 bin/drover（code）和 RELEASE.json（history 是 [(版本号, 提交)]，新的
+    在前）。返回这个目录。"""
+    root = inst / "releases" / version
+    (root / "bin").mkdir(parents=True)
+    (root / "bin" / "drover").write_text(code)
+    (root / "RELEASE.json").write_text(json.dumps({
+        "schema": 1, "version": version, "commit": commit,
+        "history": [{"version": v, "commit": c, "titles": []} for v, c in history]}))
+    return root
+
+
+def point(inst: Path, target: Path) -> Path:
+    """把 inst/pkg 原子地指向 target（同 install 换版本：先在旁边建临时软链，再 os.replace 盖上去），返回入口 inst/bin/drover
+    （软链 → inst/pkg/bin/drover，同装好以后的 ~/.drover/bin/drover）。"""
+    entry = inst / "bin" / "drover"
+    if not entry.is_symlink():
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        entry.symlink_to(inst / "pkg" / "bin" / "drover")
+    tmp = inst / "pkg.new"
+    tmp.symlink_to(target)
+    os.replace(tmp, inst / "pkg")
+    return entry
+
+
+def load_from(script: Path):
+    """把 script 当模块加载（按当前的 os.environ）：__file__ 是 script 本身，是软链也不解析，和经入口启动的进程一样。"""
+    loader = importlib.machinery.SourceFileLoader("drover_entry_selftest", str(script))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    exec(compile(script.read_bytes(), str(script), "exec", dont_inherit=True), mod.__dict__)
+    return mod
 
 
 def new_code() -> str:
@@ -128,6 +168,42 @@ class ReexecPtyTests(PtyTestCase):
         self.assertEqual((self.beat()["pid"], self.beat()["version"]), (p.pid, new))
         self.stop(p, master, slave, before)
 
+    def test_release_switch_reexecs_same_process(self) -> None:
+        """包形态：看板从入口软链启动，跑的是 releases/v0.1.0 里的代码，第一行版本号 v0.1.0（查 RELEASE.json 的 history），心跳里
+        是它的提交；没换指向时跑几轮都不重新执行。pkg 软链原子地换到 releases/v0.2.0（旧目录原样留着、内容没变）→ 下一轮同一个
+        进程（pid 不变、没退出）换成新目录里的代码：画的是"drover 新看板"，第一行版本号 v0.2.0，心跳的版本跟着变"""
+        inst = self.tmp / "inst"
+        history = [("v0.2.0", SHA_2), ("v0.1.0", SHA_1)]
+        old = release_dir(inst, "v0.1.0", SHA_1, DROVER.read_text(), history[1:])
+        new = release_dir(inst, "v0.2.0", SHA_2, new_code(), history)
+        p, master, slave, before = self.start_pty("w1:p2", "--interval", "0.3", script=point(inst, old))
+        out = read_until(master, b"", lambda o: o.count(FIRST_FRAME) >= 4)
+        self.assertRegex(last_frame(out)[0], r"^drover 看板 · .* · drover v0\.1\.0$")
+        self.assertEqual((out.count(MOUSE_ON), out.count(MOUSE_OFF), self.beat()["version"]), (1, 0, SHA_1))
+        point(inst, new)
+        out = read_until(master, out, lambda o: o.count(NEW_BOARD) >= 2)
+        self.assertIsNone(p.poll())
+        self.assertRegex(last_frame(out)[0], r"^drover 新看板 · .* · drover v0\.2\.0$")
+        self.assertEqual((self.beat()["pid"], self.beat()["version"]), (p.pid, SHA_2))
+        self.assertEqual((old / "bin" / "drover").read_text(), DROVER.read_text())
+        self.stop(p, master, slave, before)
+
+    def test_same_version_new_dir_reexecs(self) -> None:
+        """老用户过渡：入口原来指向 git clone，换成同一个提交的包（版本没变、包目录变了）→ 也换成包里的代码（同一个进程），
+        版本号、心跳里的提交照旧"""
+        clone = self.make_clone()
+        head = self.git(clone, "rev-parse", "HEAD")
+        inst = self.tmp / "inst"
+        p, master, slave, before = self.start_pty("w1:p2", "--interval", "0.3", script=point(inst, clone))
+        out = read_until(master, b"", lambda o: o.count(FIRST_FRAME) >= 3)
+        self.assertEqual((out.count(MOUSE_OFF), self.beat()["version"]), (0, head))
+        point(inst, release_dir(inst, "v0.1.0", head, new_code(), [("v0.1.0", head)]))
+        out = read_until(master, out, lambda o: o.count(NEW_BOARD) >= 2)
+        self.assertIsNone(p.poll())
+        self.assertRegex(last_frame(out)[0], r"^drover 新看板 · .* · drover v0\.1\.0$")
+        self.assertEqual((self.beat()["pid"], self.beat()["version"]), (p.pid, head))
+        self.stop(p, master, slave, before)
+
     def test_broken_new_code_keeps_board_and_retries(self) -> None:
         """新提交的代码加载就报 SyntaxError → 不重新执行（没关鼠标、进程还是那个），看板接着用旧代码画（第一行还是"drover 看板"），
         多一行"drover 看板没换成新代码 <新>：新代码跑不起来（退出码 1：SyntaxError: …）；接着用 <旧>，下一轮再试"（两头是版本号：
@@ -178,12 +254,15 @@ class ReexecPtyTests(PtyTestCase):
 class ReexecLogicTests(TabTestCase):
     """进程里跑 --live（不在看板 tab 里、stdout 不是终端：不开鼠标、不写心跳），假的版本来源和假时钟。"""
 
-    def live_rounds(self, versions: list) -> tuple:
+    def live_rounds(self, versions: list, roots: list = None) -> tuple:
         """drover_version 在第 k 轮返回 versions[k]（第 0 个也是启动时记下的），跑 len(versions) 轮；board_reexec 换成假的：
-        记下调用、返回一句原因。返回 (board_reexec 被调的轮次, 每一屏的行)。"""
+        记下调用、返回一句原因。roots 给了，入口在第 k 轮解析出的包目录就是 roots[k]（不给是真的：一直是本 worktree）。
+        返回 (board_reexec 被调的轮次, 每一屏的行)。"""
         d = self.load_drover()
         rounds = {"n": 0}
-        d.drover_version = lambda: versions[rounds["n"]]
+        d.drover_version = lambda root=None: versions[rounds["n"]]
+        if roots:
+            d.entry_root = lambda: roots[rounds["n"]]
         d.time = FakeClock(on_sleep=lambda n: rounds.update(n=n))  # 一轮画完等 --interval 秒：sleep 一次进下一轮
         calls = []
         d.board_reexec = lambda saved: calls.append((rounds["n"], saved)) or "新代码跑不起来（假的）"
@@ -209,6 +288,21 @@ class ReexecLogicTests(TabTestCase):
         self.assertEqual([want in f for f in frames], [False, True, True, False])
         self.assertEqual(frames[1][1], want)  # 紧接在第一行下面
 
+    def test_moved_entry_reexecs_even_with_same_version(self) -> None:
+        """入口现解析出的包目录变了、版本没变 → 也去换，没换成留一行原因；那一瞬间解析不到可执行文件（install 正在换软链、
+        目录还没解完）→ 当没变：不换，也不留"没换成"那一行；指回原来的目录 → 不换"""
+        a = "a" * 40
+        here, moved, gone = DROVER.parent.parent, self.tmp / "moved", self.tmp / "gone"
+        self.write_files(moved, {"bin/drover": "#!/bin/sh\n"})
+        calls, frames = self.live_rounds([a, a, a, a], roots=[here, moved, gone, here])
+        self.assertEqual(calls, [1])
+        self.assertEqual([any(STUCK in x for x in f) for f in frames], [False, True, False, False])
+        self.assertIn(f"{STUCK} aaaaaaa：新代码跑不起来（假的）；接着用 aaaaaaa，下一轮再试", frames[1])
+        calls, frames = self.live_rounds([None, None], roots=[here, moved])  # 两头的版本都取不到：写目录（行按 200 列截断）
+        self.assertEqual(calls, [1])
+        want = f"{STUCK} {moved}：新代码跑不起来（假的）；接着用 {str(here)[:20]}"
+        self.assertTrue(frames[1][1].startswith(want), frames[1])
+
     def test_exec_failure_keeps_old_code(self) -> None:
         """真的 board_reexec：新代码试跑过了（本 worktree 的 bin/drover board --help），os.execv 报错 → 返回原因；开着鼠标时先
         关鼠标恢复终端、再重新打开。exec 的命令：同一个解释器、原来的参数。试跑没过（脚本不在了）→ 不 exec、终端不动"""
@@ -229,6 +323,41 @@ class ReexecLogicTests(TabTestCase):
             self.assertRegex(d.board_reexec(["saved"]), r"^新代码跑不起来（退出码 2：.*No such file or directory）$")
         execv.assert_not_called()
         self.assertEqual(len(events), 2)  # 试跑没过：终端没动
+
+
+class EntryCommandTests(TabTestCase):
+    """起后台命令（update --auto、upkeep、board --tab）走启动这个进程的入口，执行时才解析软链。"""
+
+    COMMANDS = (("AUTO_UPDATE_ARGV", ["update", "--auto"]), ("UPKEEP_ARGV", ["upkeep"]), ("BOARD_TAB_ARGV", ["board", "--tab"]))
+
+    def test_background_commands_go_through_entry(self) -> None:
+        """包形态：进程从入口软链启动、加载的是 releases/v0.1.0 里的代码，三条后台命令写的是入口，不是启动时解析出的版本目录。
+        之后换了版本、旧版本目录删了（只留两版，过两版就删），这个还没换代码的进程起的后台命令照样跑得起来。
+        直接跑 clone / worktree 里的 bin/drover（入口就是它自己）时，命令和以前一样是那份 bin/drover"""
+        inst = self.tmp / "inst"
+        old = release_dir(inst, "v0.1.0", SHA_1, DROVER.read_text(), [("v0.1.0", SHA_1)])
+        entry = point(inst, old)
+        self.enter_env()
+        d = load_from(entry)
+        self.assertEqual((d.STATE_HOME, d.PKG_ROOT, d.entry_root()), (self.state, old.resolve(), old.resolve()))
+        for name, args in self.COMMANDS:
+            self.assertEqual(getattr(d, name), [sys.executable, str(entry), *args], name)
+        point(inst, release_dir(inst, "v0.2.0", SHA_2, DROVER.read_text(), [("v0.2.0", SHA_2), ("v0.1.0", SHA_1)]))
+        shutil.rmtree(old)
+        self.assertEqual(d.installed_code(), ((inst / "releases" / "v0.2.0").resolve(), SHA_2))
+        for name, _ in self.COMMANDS:
+            p = subprocess.run([*getattr(d, name), "--help"], env=self.env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(p.returncode, 0, name + p.stderr)
+        d = self.load_drover()
+        for name, args in self.COMMANDS:
+            self.assertEqual(getattr(d, name), [sys.executable, str(DROVER), *args], name)
+
+    def test_release_dirs_are_reserved_slugs(self) -> None:
+        """状态目录下发布包用的两个固定目录（releases 放各版本、downloads 放下到一半的文件）不能当任务 slug"""
+        d = self.load_drover()
+        for slug in ("releases", "downloads"):
+            with self.subTest(slug=slug), self.assertRaisesRegex(d.DroverError, "是保留名"):
+                d.check_slug(slug)
 
 
 T0 = 1_800_000_000.0  # 心跳写的时间（假时钟的起点按它拨）
