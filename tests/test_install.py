@@ -214,6 +214,13 @@ WORKSPACE_RULES = [CLI_RULE, "Skill(drover)", "Skill(herdr)", "Bash(herdr worksp
 OLD_NAMES = [".herdr/dispatch", "commands/dispatch", "skills/dispatch", "Skill(dispatch)", "bin/dispatch"]
 
 
+PKG_DIR_KEPT = "指向的目录不动"  # 卸载时"包目录"这一项：~/.drover/pkg 这个软链指向的目录（clone、解在别处的发布包）不删
+# 提示里给的"重跑安装程序"：用发布包装的机器上没有 clone，当前目录里也没有 install.py、install.sh。重跑安装（不是 --check、
+# --uninstall）、git clone 里也走得到的提示后面跟 COPY_NOTE：copy 方式装的不带 --mode copy 重跑会按 link 装、包目录那一项失败。
+RERUN = "python3 ~/.drover/pkg/install.py"
+COPY_NOTE = "（copy 方式装的再加 --mode copy）"
+
+
 def dump_steps(out: dict) -> str:
     return json.dumps(out.get("steps"), ensure_ascii=False, indent=1)[:4000]
 
@@ -312,15 +319,16 @@ class InstallTestBase(unittest.TestCase):
         log = self.fakebin / "herdr-calls.log"
         return log.read_text().splitlines() if log.exists() else []
 
-    def run_install(self, *args: str, rc: int = 0, env: dict = None) -> subprocess.CompletedProcess:
-        p = subprocess.run([sys.executable, str(INSTALL), *args], env=env or self.env, cwd=str(self.tmp),
+    def run_install(self, *args: str, rc: int = 0, env: dict = None, script: Path = INSTALL) -> subprocess.CompletedProcess:
+        """script：跑哪一份 install.py，默认仓库里的（clone）；发布包的用例传假包里的那份。"""
+        p = subprocess.run([sys.executable, str(script), *args], env=env or self.env, cwd=str(self.tmp),
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
         if rc is not None and p.returncode != rc:
-            self.fail(f"install.py {' '.join(args)} 退出码 {p.returncode}（期望 {rc}）\nstdout:\n{p.stdout}\nstderr:\n{p.stderr}")
+            self.fail(f"{script} {' '.join(args)} 退出码 {p.returncode}（期望 {rc}）\nstdout:\n{p.stdout}\nstderr:\n{p.stderr}")
         return p
 
-    def install_json(self, *args: str, rc: int = 0, env: dict = None) -> dict:
-        return json.loads(self.run_install(*args, "--json", rc=rc, env=env).stdout)
+    def install_json(self, *args: str, rc: int = 0, env: dict = None, script: Path = INSTALL) -> dict:
+        return json.loads(self.run_install(*args, "--json", rc=rc, env=env, script=script).stdout)
 
     def pty_run(self, argv: list, env: dict, answers: list) -> tuple:
         """在伪终端里跑（stdin / stdout 都是终端，走"问一句"的分支）。answers 是按顺序的 [(提问里的字节, 回答)]：
@@ -602,6 +610,16 @@ class CopyInstallTests(InstallTestBase):
         self.assert_link(self.pkg_dir, PKG)
         self.assertEqual(self.backups(self.state_home, "pkg"), [])  # 两次切换都不留备份
         self.assertEqual(self.all_backups(), [])
+
+    def test_rerun_hint_works_for_copy_install(self) -> None:
+        """提示里给 copy 方式装的人的重跑写法（python3 ~/.drover/pkg/install.py 再加 --mode copy）照敲就过：跑的是副本自己，
+        包目录那一项认得出"就是当前运行的这份副本"，退出码 0；"下一步"里的重跑命令带着这句。"""
+        out = self.install_json("--host", "claude", "--mode", "copy", *self.ws_args())
+        self.assertIn(f"{RERUN} --oncall{COPY_NOTE}", "\n".join(out["next_steps"]))
+        again = self.install_json("--host", "claude", "--mode", "copy", script=self.pkg_dir / "install.py")
+        self.assertTrue(again["ok"], dump_steps(again))
+        self.assertEqual(self.step(again, "pkg")["state"], "就是当前运行的这份副本")
+        self.assertEqual(self.load(self.state)["mode"], "copy")
 
 
 # ---------------------------------------------------------------- 备份与幂等
@@ -959,6 +977,7 @@ class UninstallTests(InstallTestBase):
                      self.codex / "skills" / "herdr", self.claude_md, self.state]:
             self.assertFalse(gone.exists() or gone.is_symlink(), f"{gone} 应该被撤掉")
         self.assertTrue(PKG.is_dir())  # clone 本身不动
+        self.assertIn(f"动作：删除软链（{PKG_DIR_KEPT}）", p.stdout)  # 包目录这一项说的也是这个
         self.assertEqual(self.agents.read_text(), personal)  # 区块外内容不变，区块去掉
         settings = self.load(self.settings)
         self.assertEqual(settings["model"], "opus")
@@ -1610,6 +1629,7 @@ class MissingHerdrTests(NoHerdrBase):
         self.assertIn("  - herdr：sh '", text)  # 列出要跑的命令（这里是换掉的假安装器）
         self.assertIn("现在装吗？[Y/n]", text)
         self.assertIn("你选了不装", text)
+        self.assertIn(f"再重跑 {RERUN}，或者直接运行 {RERUN} --install-deps（copy 方式装的都再加 --mode copy）", text)
         self.assertNotIn("120 秒", text)  # 是你不让装，不是下载失败：不给"网络慢"那段话
         self.assertFalse(self.installer_log.exists())
         rc, text = self.run_pty(["--host", "claude", *self.ws_args()], "", env)  # 直接回车 = 同意
@@ -1661,6 +1681,7 @@ class DesktopHerdrTests(NoHerdrBase):
         check = self.install_json("--check", "--host", "claude", rc=1, env=self.official_env())
         row = [d for d in check["deps"] if d["name"] == "herdr"][0]
         self.assert_desktop(row["note"], "~/.local/share/herdr-app")
+        self.assertIn("另装一份命令行版，和桌面版互不影响", row["note"])  # 从 git clone 装：照旧另装
         self.assertIn(HERDR_OFFICIAL, row["hint"])
         text = self.run_install("--check", "--host", "claude", rc=1, env=self.official_env()).stdout
         self.assertIn("      提示：这台机器上有桌面版 Herdr（~/.local/share/herdr-app）", text)
@@ -1897,7 +1918,7 @@ class ExternalDepsTests(InstallTestBase):
             self.assertIn("--install-deps", step["action"], key)
         path_step = self.step(out, "shell-path")  # PATH 也只提示（照提示自己装的 herdr 会进 ~/.local/bin），不写 shell 配置
         self.assertEqual((path_step["changes"], path_step["level"]), (False, "warn"))
-        self.assertIn("重跑时加 --install-deps 会往 ~/.zshrc 末尾加", path_step["action"])
+        self.assertIn(f"运行 {RERUN} --install-deps{COPY_NOTE}会往 ~/.zshrc 末尾加", path_step["action"])
         self.assertIn('export PATH="$HOME/.local/bin:$PATH"', path_step["note"])
         self.assertFalse(self.zshrc.exists())
         self.assertEqual(out["deps_installed"], {})
@@ -2113,7 +2134,7 @@ class ExternalDepsTests(InstallTestBase):
         out = self.install_json("--host", "claude", *self.ws_args(), env=self.env_with())  # 非交互、不带 flag：只提示
         step = self.step(out, "shell-path")
         self.assertEqual((step["changes"], step["level"]), (False, "warn"))
-        self.assertIn("重跑时加 --install-deps 会往 ~/.zshrc 末尾加", step["action"])
+        self.assertIn(f"运行 {RERUN} --install-deps{COPY_NOTE}会往 ~/.zshrc 末尾加", step["action"])
         self.assertIn('export PATH="$HOME/.local/bin:$PATH"', step["note"])
         self.assertFalse(self.zshrc.exists())
         # 没加：herdr、claude 不在这个终端的 PATH 上，启动命令在这里起不来——先自己加 PATH（两个目录一起）、开新终端再敲
@@ -2155,6 +2176,10 @@ class ExternalDepsTests(InstallTestBase):
 
 
 # ---------------------------------------------------------------- PATH：drover 自己的入口目录（~/.drover/bin）
+
+# shell 配置里 drover 那一段的说明行，改写法之前的版本写进去的原话（已经装了的机器的启动文件里还是它）。
+OLD_PATH_NOTE = ("# drover 的 install.py 加的：drover、herdr、claude / codex 这几个命令在下面的目录里。"
+                 "python3 install.py --uninstall 会删掉这一段。")
 
 
 class DroverBinPathTests(InstallTestBase):
@@ -2218,7 +2243,7 @@ class DroverBinPathTests(InstallTestBase):
         self.assertEqual((step["changes"], step["level"], step["note"]), (False, "ok", ""))
         self.assertIn("~/.drover/bin 不在 PATH 里", step["state"])
         self.assertIn(START_CMD, step["state"])  # 完整路径照样能用
-        self.assertIn("重跑时加 --install-deps 会往 ~/.zshrc 末尾加", step["action"])
+        self.assertIn(f"运行 {RERUN} --install-deps{COPY_NOTE}会往 ~/.zshrc 末尾加", step["action"])
         self.assertIn(DROVER_BIN_EXPORT, step["action"])
         self.assertFalse([n for n in out["notes"] if "PATH" in n], out["notes"])
         self.assertFalse(self.zshrc.exists())
@@ -2277,6 +2302,24 @@ class DroverBinPathTests(InstallTestBase):
         self.install_json("--uninstall", env=self.off_env)
         self.assertEqual(self.zshrc.read_text(), "# 我的\n")
 
+    def test_block_in_older_wording_is_still_recognized(self) -> None:
+        """旧版本写进去的那一段（说明那一行是旧写法，OLD_PATH_NOTE）：认这一段靠的是两行标记，不是说明那一行。重跑安装不
+        重复加、也不改它；--uninstall 删得干净，其余内容不动。"""
+        self.zshrc.write_text("# 我的\n")
+        self.install_json("--install-deps", "--host", "claude", *self.ws_args(), env=self.off_env)
+        lines = self.zshrc.read_text().splitlines(keepends=True)
+        note = lines.index("# >>> drover PATH >>>\n") + 1
+        self.assertIn("python3 ~/.drover/pkg/install.py --uninstall 会删掉这一段", lines[note])  # 新写的是新写法
+        lines[note] = OLD_PATH_NOTE + "\n"
+        old = "".join(lines)
+        self.zshrc.write_text(old)
+        again = self.install_json("--install-deps", "--host", "claude", env=self.off_env)
+        self.assertFalse(self.step(again, "shell-path")["changes"])
+        self.assertEqual(self.zshrc.read_text(), old)
+        self.assertEqual(len(self.backups(self.home, ".zshrc")), 1)  # 只有第一次加之前的那一份
+        self.install_json("--uninstall", env=self.off_env)
+        self.assertEqual(self.zshrc.read_text(), "# 我的\n")
+
 
 # ---------------------------------------------------------------- 首次安装：主工作台没有默认值，不能是家目录
 
@@ -2308,6 +2351,8 @@ class FirstInstallWorkspaceTests(InstallTestBase):
         p = self.run_install("--host", "claude", rc=2)
         self.assertIn(FIRST_INSTALL_HINT, p.stderr)
         self.assertIn("--repo-dir（按名字找仓库的目录）默认就是 workspace", p.stderr)
+        self.assertIn("在终端里重跑安装命令会问你", p.stderr)  # 用发布包装的机器上没有 ./install.sh
+        self.assertNotIn("install.sh", p.stderr)
         self.assert_no_suggestion(p.stderr)
         self.assertEqual(p.stdout, "")
         self.assert_nothing_written(before)
@@ -2530,7 +2575,7 @@ class InstallShTests(InstallTestBase):
 class HelpTests(InstallTestBase):
     def test_help_matches_contract(self) -> None:
         out = self.run_install("--help").stdout
-        self.assertIn("[--host claude|codex|both] [--mode link|copy] [--workspace DIR] [--repo-dir DIR]... "
+        self.assertIn("[--host claude|codex|both] [--mode link|copy|release] [--workspace DIR] [--repo-dir DIR]... "
                       "[--profile NAME|DIR] [--oncall|--no-oncall] [--install-deps] [--dry-run] [--check] "
                       "[--uninstall]", out)
         for flag in ["--host", "--mode", "--workspace", "--repo-dir", "--profile", "--install-deps", "--dry-run",
@@ -2540,6 +2585,19 @@ class HelpTests(InstallTestBase):
         self.assertIn(".bak-drover-", out)
         self.assertIn("--profile none", out)
         self.assertIn("playbook_dirs", out)
+        # 开头的"一键安装"两种形态都写：发布包（一条 curl 命令，不用 clone）、git clone
+        head = out.split("主工作台（--workspace）")[0]
+        self.assertIn("releases/latest/download/install.sh | sh", head)
+        self.assertIn("git clone", head)
+        self.assertIn("~/.drover/tools/herdr", out)  # 自带的 herdr 放在哪、卸载时留着，帮助里有
+        # link / copy 只是从 git clone 装时的方式，更新写 drover update，不写成通用的"git pull 就是更新"
+        self.assertIn("--mode link / copy 是从 git clone 装时的方式", out)
+        self.assertIn("~/.drover/bin/drover update", out)
+        self.assertNotIn("git pull 就是更新", out)
+        # herdr 按形态说：--install-deps 用官方脚本装 herdr、有桌面版时另装命令行版，都只在从 git clone 装时；发布包用自带的
+        self.assertIn("herdr（只在从 git clone 装、link / copy 方式时", out)
+        self.assertIn("不动桌面版：从 git clone 装时照旧另装命令行版", out)
+        self.assertIn("用发布包装的用包自带的那份", out)
 
     def test_no_host_detected(self) -> None:
         env = dict(self.env, PATH=str(self.fakebin.parent / "empty-bin"))  # 没有 claude / codex，也没有两个目录
@@ -2678,6 +2736,8 @@ class OncallPluginTests(InstallTestBase):
         self.assertEqual(self.load(self.config)["oncall"], False)
         for key in ("oncall-node", "oncall-plugin", "oncall-env"):
             self.assertEqual((self.step(out, key)["changes"], self.step(out, key)["level"]), (False, "ok"))
+        # 现状里说要接时怎么办：给完整命令（用发布包装的机器上当前目录里没有 install.py），copy 方式装的多带的参数一起写
+        self.assertIn(f"要接时运行 {RERUN} --oncall{COPY_NOTE}", self.step(out, "oncall-plugin")["state"])
         self.assertFalse([c for c in self.herdr_calls() if c.startswith("plugin")])
         self.assertFalse(self.oncall_dir.exists())
         self.assertIn(self.session_entry(), self.load(self.settings)["hooks"]["SessionStart"][0]["hooks"])
@@ -2710,7 +2770,7 @@ class OncallPluginTests(InstallTestBase):
         self.assertEqual([c for c in self.herdr_calls() if c.startswith("plugin")], ["plugin list --json"])
         self.assertFalse(self.oncall_dir.exists())
         self.assertNotIn("oncall", self.load(self.state))
-        self.assertIn("重跑 install 加 --oncall", "\n".join(out["next_steps"]))
+        self.assertIn("运行 python3 ~/.drover/pkg/install.py --oncall", "\n".join(out["next_steps"]))
         self.assertNotIn("drover oncall pair", "\n".join(out["next_steps"]))
         check = self.install_json("--check")
         self.assertTrue(check["ok"])
@@ -3148,7 +3208,7 @@ class OncallPairingTests(InstallTestBase):
         rc, out, _ = self.pty_install([], oncall=())
         self.assertEqual(rc, 0, out)
         self.assertNotIn("[Y/n]", out)
-        self.assertIn("重跑 install 加 --oncall", out)
+        self.assertIn("运行 python3 ~/.drover/pkg/install.py --oncall", out)
         self.assertEqual(self.plugin_calls(), [])
         self.assertEqual(self.invokes(), [])
         text = self.run_install("--host", "claude").stdout
@@ -3614,7 +3674,7 @@ class QualityToolsTests(InstallTestBase):
             self.assertTrue(step["result"].startswith("警告"), step)
             self.assertIn("pip install -e 退出码 1", step["note"])
             self.assertIn("No matching distribution", step["note"])
-            self.assertIn("重跑 install", step["note"])
+            self.assertIn(f"重跑 {RERUN}{COPY_NOTE}会按钉的版本补装", step["note"])
             self.assertFalse((self.tools / name / ".venv").exists())
         self.assertTrue(any("验收工具 crapper：" in n for n in out["notes"]), out["notes"])
         check = self.install_json("--check")
@@ -3709,6 +3769,869 @@ class QualityToolsTests(InstallTestBase):
         self.assertTrue(self.step(out, "state")["result"].startswith("完成"), out)
         check = [s["key"] for s in self.install_json("--check")["steps"]]
         self.assertEqual(check[-len(tools):], tools)
+
+
+# ---------------------------------------------------------------- 发布包（release 模式）
+
+
+RELEASE_PARTS = ("bin", "flow", "hooks", "codex", "profiles")  # 假包里带的目录（包里实际带的更多，install 用到的是这些）
+RELEASES_UNUSED = "~/.drover/releases 不再使用，可以删"
+CHANNEL_MAIN = '"update_channel": "main"'
+
+
+class ReleasePkgMixin:
+    """造假发布包、跑包里那份 install.py 的工具（ReleaseInstallTests、BundledHerdrTests 共用）。假包是把仓库里包要带的文件
+    复制过去再写一个 RELEASE.json。"""
+
+    def release_dir(self, version: str) -> Path:
+        return self.state_home / "releases" / version
+
+    def put_package(self, root: Path, marker: str) -> None:
+        """root 下放一份 drover 包的文件；dispatch.md 末尾加一行 marker，每一份的内容都不一样（和真的各个版本一样）。"""
+        root.mkdir(parents=True)
+        shutil.copy2(INSTALL, root / "install.py")
+        for part in RELEASE_PARTS:
+            shutil.copytree(PKG / part, root / part, ignore=shutil.ignore_patterns("__pycache__"))
+        with (root / "flow" / "dispatch.md").open("a") as f:
+            f.write(f"\n<!-- {marker} -->\n")
+
+    def make_release(self, version: str, commit: str, root: Path = None, herdr: dict = None) -> Path:
+        """解开的假包，默认解在 ~/.drover/releases/<版本>/（root：解在别处）。返回解析后的包目录：install 写进软链、记进安装记录
+        的是它（临时目录在 macOS 上本身经过一层软链）。herdr：RELEASE.json 里钉的 herdr 那一段，默认不带任何系统的校验值
+        （PATH 上有自己的 herdr 的用例用不到它）。"""
+        root = root or self.release_dir(version)
+        self.put_package(root, version)
+        self.write_json(root / "RELEASE.json", {
+            "schema": 1, "version": version, "commit": commit, "built_at": "2026-12-11T03:00:00Z", "platform": "any",
+            "herdr": herdr or {"version": "0.9.5", "protocol": 22, "sha256": {}},
+            "history": [{"version": version, "commit": commit, "titles": ["假包"]}]})
+        return root.resolve()
+
+    def make_clone(self) -> Path:
+        """临时 HOME 下的一个 git clone（有一个提交），用来看"换成发布包之后它原样还在"。"""
+        clone = self.home / "src" / "drover"
+        self.put_package(clone, "clone")
+        env = dict(self.env, GIT_CONFIG_NOSYSTEM="1")
+        for args in (["init", "-q"], ["add", "-A"],
+                     ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "seed"]):
+            subprocess.run(["git", "-C", str(clone), *args], env=env, check=True, capture_output=True, timeout=60)
+        return clone
+
+    def pkg(self, root: Path, *args: str, rc: int = 0, env: dict = None) -> dict:
+        """跑 root 这份包（或 clone）里的 install.py --json。"""
+        return self.install_json(*args, rc=rc, env=env, script=root / "install.py")
+
+    def record(self) -> tuple:
+        data = self.load(self.state)
+        return data.get("mode"), data.get("source"), data.get("installed_commit")
+
+    def leftovers(self) -> list:
+        """状态目录下换软链留下的东西：pkg 的备份、没清掉的临时软链。"""
+        return sorted(p.name for p in self.state_home.iterdir() if p.name.startswith(("pkg.bak-", ".pkg")))
+
+
+class ReleaseInstallTests(ReleasePkgMixin, InstallTestBase):
+    """发布包：包根有 RELEASE.json，由入口脚本解在 ~/.drover/releases/<版本>/，装是跑包里的 install.py（固定 release 模式）。
+    用例用子进程跑假包里的那份 install.py。"""
+
+    def test_install_from_package_then_same_version_again(self) -> None:
+        v1 = self.make_release("v0.4.0", "1" * 40)
+        out = self.pkg(v1, "--mode", "release", "--host", "claude", *self.ws_args())
+        self.assertTrue(out["ok"], dump_steps(out))
+        self.assertEqual(out["mode"], "release")
+        self.assert_link(self.pkg_dir, v1)
+        self.assert_link(self.bin, self.pkg_dir / "bin" / "drover")
+        self.assertEqual(self.bin.resolve(), v1 / "bin" / "drover")
+        self.assert_link(self.command, self.pkg_dir / "flow" / "dispatch.md")
+        self.assertEqual(self.record(), ("release", str(v1), "1" * 40))  # installed_commit 取自 RELEASE.json（包里没有 .git）
+        # 同一版重装，不传 --mode（包形态下和传 --mode release 是一回事）：什么都不改，不留备份
+        again = self.pkg(v1, "--host", "claude")
+        self.assertEqual(again["mode"], "release")
+        self.assertEqual([s["key"] for s in again["steps"] if s["changes"]], [])
+        self.assert_link(self.pkg_dir, v1)
+        self.assertEqual(self.leftovers(), [])
+        self.assertEqual(self.all_backups(), [])
+
+    def test_second_version_swaps_link_and_keeps_old_version(self) -> None:
+        v1, v2 = self.make_release("v0.4.0", "1" * 40), self.make_release("v0.4.1", "2" * 40)
+        self.pkg(v1, "--host", "claude", *self.ws_args())
+        old = self.snapshot_of(self.release_dir("v0.4.0"))
+        out = self.pkg(v2, "--mode", "release", "--host", "claude")
+        self.assertTrue(out["ok"], dump_steps(out))
+        step = self.step(out, "pkg")
+        self.assertTrue(step["changes"])
+        self.assertIsNone(step["backup"])
+        self.assert_link(self.pkg_dir, v2)
+        self.assertEqual(self.bin.resolve(), v2 / "bin" / "drover")  # 入口经 ~/.drover/pkg 落到新版本
+        self.assertEqual(self.record(), ("release", str(v2), "2" * 40))
+        self.assertEqual(self.leftovers(), [])  # 每次更新都换一次指向：不留 pkg.bak-*
+        self.assertEqual(self.all_backups(), [])
+        self.assertEqual(self.snapshot_of(self.release_dir("v0.4.0")), old)  # 旧版本目录原样还在（留几版归更新管）
+
+    def test_switch_from_clone_keeps_clone(self) -> None:
+        clone = self.make_clone()
+        first = self.pkg(clone, "--host", "claude", *self.ws_args())
+        self.assertEqual(self.step(first, "pkg")["note"], "")  # 普通的 clone 安装没有"改回 git 形态"的提示
+        self.assert_link(self.pkg_dir, clone.resolve())
+        self.assertEqual(self.record()[0], "link")
+        before = self.snapshot_of(clone)
+        v1 = self.make_release("v0.4.0", "1" * 40)
+        out = self.pkg(v1, "--mode", "release", "--host", "claude")
+        self.assertTrue(out["ok"], dump_steps(out))
+        self.assertIsNone(self.step(out, "pkg")["backup"])
+        self.assert_link(self.pkg_dir, v1)
+        self.assertEqual(self.record(), ("release", str(v1), "1" * 40))
+        self.assertEqual(self.snapshot_of(clone), before)  # clone（含 .git）一个文件都没动
+        self.assertEqual(self.leftovers(), [])
+
+    def test_copy_install_replaced_by_package(self) -> None:
+        self.install_json("--host", "claude", "--mode", "copy", *self.ws_args())
+        self.assertTrue((self.pkg_dir / ".drover-copy").is_file())
+        v1 = self.make_release("v0.4.0", "1" * 40)
+        out = self.pkg(v1, "--host", "claude")
+        self.assertTrue(out["ok"], dump_steps(out))
+        self.assert_link(self.pkg_dir, v1)  # drover 自己复制的副本直接换掉
+        self.assertEqual(self.record(), ("release", str(v1), "1" * 40))
+        self.assertEqual(self.leftovers(), [])
+
+    def test_foreign_dir_at_pkg_is_backed_up_not_deleted(self) -> None:
+        self.write(self.pkg_dir / "mine.txt", "不是 drover 的东西\n")
+        v1 = self.make_release("v0.4.0", "1" * 40)
+        out = self.pkg(v1, "--host", "claude", *self.ws_args())
+        self.assertTrue(out["ok"], dump_steps(out))
+        self.assert_link(self.pkg_dir, v1)
+        self.assertEqual(self.record()[0], "release")
+        kept = self.backups(self.state_home, "pkg")
+        self.assertEqual(len(kept), 1)
+        self.assertEqual((kept[0] / "mine.txt").read_text(), "不是 drover 的东西\n")
+
+    def test_package_unpacked_at_install_root_is_refused(self) -> None:
+        """包直接解在 ~/.drover/pkg（实体目录）上：不能把它换成指向自己的软链（那会先把正在运行的这份删掉），报没法处理。"""
+        v1 = self.make_release("v0.4.0", "1" * 40)
+        shutil.move(str(v1), str(self.pkg_dir))
+        out = self.pkg(self.pkg_dir, "--host", "claude", *self.ws_args(), rc=1)
+        step = self.step(out, "pkg")
+        self.assertEqual((step["level"], step["changes"]), ("fail", False))
+        self.assertIn("~/.drover/releases/<版本>", step["action"])
+        self.assertFalse(self.pkg_dir.is_symlink())
+        self.assertTrue((self.pkg_dir / "install.py").is_file())
+        self.assertNotIn("installed_commit", self.load(self.state))  # 有一项没装好：不记装好的提交
+
+    def test_check_in_package_form(self) -> None:
+        v1 = self.make_release("v0.4.0", "1" * 40)
+        self.pkg(v1, "--host", "claude", *self.ws_args())
+        # 更新那条的调法：跑装好的那份 ~/.drover/pkg/install.py --check --json
+        out = self.pkg(self.pkg_dir, "--check")
+        self.assertTrue(out["ok"], dump_steps(out))
+        self.assertEqual(out["mode"], "release")
+        self.assertNotIn("fail", out["verdicts"])
+        self.assertEqual(self.step(out, "pkg")["level"], "ok")
+        self.assertEqual(self.step(out, "chain")["level"], "ok")
+        self.assertIn("release 模式", self.run_install("--check", script=v1 / "install.py").stdout)
+        # 从别的地方（一份 clone）查这台机器：记录是 release，pkg 指向一份 drover 包就算对，提示不是当前运行的这份
+        other = self.install_json("--check")
+        self.assertEqual(other["mode"], "release")
+        self.assertEqual(self.step(other, "pkg")["level"], "ok")
+        self.assertIn("指向的不是当前运行的这份包", self.step(other, "pkg")["note"])
+        self.pkg_dir.unlink()
+        bad = self.pkg(v1, "--check", rc=1)
+        failed = [s["key"] for s, v in zip(bad["steps"], bad["verdicts"]) if v == "fail"]
+        self.assertIn("pkg", failed)
+
+    def test_mode_that_does_not_fit_the_package_is_usage_error(self) -> None:
+        v1 = self.make_release("v0.4.0", "1" * 40)
+        before = self.snapshot()
+        for mode in ("link", "copy"):
+            out = self.pkg(v1, "--mode", mode, "--host", "claude", *self.ws_args(), rc=2)
+            self.assertFalse(out["ok"])
+            self.assertIn(f"--mode {mode}", out["error"])
+            self.assertIn("发布包", out["error"])
+        self.assertEqual(self.pkg(v1, "--check", "--mode", "link", rc=2)["ok"], False)
+        p = self.run_install("--mode", "link", "--host", "claude", *self.ws_args(), rc=2, script=v1 / "install.py")
+        self.assertIn("install.py：--mode link", p.stderr)
+        # 反过来：git clone 里传 --mode release
+        out = self.install_json("--mode", "release", "--host", "claude", *self.ws_args(), rc=2)
+        self.assertIn("--mode release", out["error"])
+        self.assertIn("git clone", out["error"])
+        self.assertEqual(self.snapshot(), before)  # 参数错误：什么都没写
+
+    def test_release_file_without_commit_is_incomplete_package(self) -> None:
+        v1 = self.make_release("v0.4.0", "1" * 40)
+        before = self.snapshot_of(self.claude, self.ws)
+        for broken in ('{"schema": 1, "version": "v0.4.0"}\n', "不是 JSON\n"):
+            (v1 / "RELEASE.json").write_text(broken)
+            out = self.pkg(v1, "--host", "claude", *self.ws_args(), rc=2)
+            self.assertIn("包不完整", out["error"])
+            self.assertIn("RELEASE.json", out["error"])
+        self.assertFalse(self.pkg_dir.is_symlink() or self.pkg_dir.exists())
+        self.assertFalse(self.state.exists())
+        self.assertEqual(self.snapshot_of(self.claude, self.ws), before)
+
+    def test_uninstall_removes_releases_and_downloads(self) -> None:
+        v1, v2 = self.make_release("v0.4.0", "1" * 40), self.make_release("v0.4.1", "2" * 40)
+        self.pkg(v1, "--host", "claude", *self.ws_args())
+        self.pkg(v2, "--host", "claude")
+        self.write(self.state_home / "downloads" / "drover.tar.gz.part", "下到一半\n")
+        task = self.state_home / "some-task" / "dispatch.md"
+        self.write(task, "# dispatch: some-task\n")
+        before = self.snapshot()
+        dry = self.pkg(self.pkg_dir, "--uninstall", "--dry-run")
+        self.assertTrue(self.step(dry, "releases")["changes"])
+        # "包目录"这一项说的是实际会发生的：软链指向的发布包在 releases/ 里，随紧跟着的那一项一起删；这台机器上没有 clone，不提它
+        action = self.step(dry, "pkg")["action"]
+        self.assertIn("~/.drover/releases 里，随下一项整个删", action)
+        self.assertNotIn("clone", action)
+        self.assertNotIn("不动", action)
+        keys = [s["key"] for s in dry["steps"]]
+        self.assertEqual(keys.index("releases"), keys.index("pkg") + 1)
+        self.assertEqual(self.snapshot(), before)  # dry-run 什么都不删
+        # 包形态的机器上没有 clone：卸载就是从装好的包里跑，正在运行的这一份也一起删
+        out = self.pkg(self.pkg_dir, "--uninstall")
+        self.assertTrue(out["ok"], dump_steps(out))
+        for gone in [self.state_home / "releases", self.state_home / "downloads", self.pkg_dir, self.bin, self.command,
+                     self.state]:
+            self.assertFalse(gone.exists() or gone.is_symlink(), f"{gone} 应该被删掉")
+        self.assertTrue(self.config.is_file())
+        self.assertEqual(task.read_text(), "# dispatch: some-task\n")  # 任务记录不动
+        again = self.install_json("--uninstall")
+        self.assertFalse(self.step(again, "releases")["changes"])  # 没有这两个目录：这一项不用动
+
+    def test_uninstall_keeps_package_unpacked_elsewhere(self) -> None:
+        """发布包解在 ~/.drover/releases 以外也能装；卸载只删软链，"包目录"这一项说指向的目录不动，那个目录确实原样还在。"""
+        elsewhere = self.home / "opt" / "drover-v0.4.0"
+        v1 = self.make_release("v0.4.0", "1" * 40, root=elsewhere)
+        self.pkg(v1, "--host", "claude", *self.ws_args())
+        self.assert_link(self.pkg_dir, v1)
+        before = self.snapshot_of(elsewhere)
+        self.assertIn(str(elsewhere / "RELEASE.json"), before)
+        out = self.pkg(self.pkg_dir, "--uninstall")
+        self.assertTrue(out["ok"], dump_steps(out))
+        action = self.step(out, "pkg")["action"]
+        self.assertIn(PKG_DIR_KEPT, action)
+        self.assertNotIn("clone", action)
+        self.assertFalse(self.pkg_dir.exists() or self.pkg_dir.is_symlink())
+        self.assertFalse(self.step(out, "releases")["changes"])  # 没有 releases/、downloads/：那一项没东西可删
+        self.assertEqual(self.snapshot_of(elsewhere), before)
+
+    def test_uninstall_keeps_packages_behind_symlinked_releases_dir(self) -> None:
+        """~/.drover/releases 本身是软链（放到了别的盘上）：卸载只删这个软链，里面的发布包还在，"包目录"这一项也就不说它会被删。"""
+        real = self.home / "disk2" / "releases"
+        real.mkdir(parents=True)
+        self.state_home.mkdir(parents=True)
+        os.symlink(str(real), str(self.state_home / "releases"))
+        v1 = self.make_release("v0.4.0", "1" * 40)
+        self.pkg(v1, "--host", "claude", *self.ws_args())
+        before = self.snapshot_of(real)
+        self.assertIn(str(real / "v0.4.0" / "RELEASE.json"), before)
+        out = self.pkg(self.pkg_dir, "--uninstall")
+        self.assertTrue(out["ok"], dump_steps(out))
+        self.assertIn(PKG_DIR_KEPT, self.step(out, "pkg")["action"])
+        action = self.step(out, "releases")["action"]  # 说的和做的一样：只删软链，不是"删除整个目录"
+        self.assertIn("删除软链 ~/.drover/releases（指向的目录不动）", action)
+        self.assertNotIn("整个目录", action)
+        for gone in (self.pkg_dir, self.state_home / "releases"):
+            self.assertFalse(gone.exists() or gone.is_symlink(), f"{gone} 应该被删掉")
+        self.assertEqual(self.snapshot_of(real), before)
+
+    def test_back_to_clone_from_package(self) -> None:
+        """包形态改回 git 形态：从 clone 装（link），pkg 原来指向发布包就直接换、不备份；releases/ 留着，提示里说它可以删、
+        更新通道不是 main 的话之后的更新可能再换回发布包（换不换由更新那边按当时的情况定，提示不打包票）。"""
+        v1 = self.make_release("v0.4.0", "1" * 40)
+        self.pkg(v1, "--host", "claude", *self.ws_args())
+        out = self.install_json("--host", "claude")
+        self.assertTrue(out["ok"], dump_steps(out))
+        step = self.step(out, "pkg")
+        self.assertTrue(step["changes"])
+        self.assertIsNone(step["backup"])
+        self.assert_link(self.pkg_dir, PKG)
+        self.assertEqual(self.record(), ("link", str(PKG), InstalledCommitTests.pkg_head()))
+        self.assertEqual(self.leftovers(), [])
+        self.assertEqual(self.all_backups(), [])
+        self.assertTrue((self.release_dir("v0.4.0") / "RELEASE.json").is_file())  # releases/ 不删
+        for words in (RELEASES_UNUSED, "之后的更新可能把安装再换回发布包", f"~/.drover/config.json 写 {CHANNEL_MAIN}"):
+            self.assertIn(words, step["note"])
+        self.assertNotIn("下次更新会", step["note"])  # 更新只在条件满足时才换，这里不说一定会换
+        self.assertTrue(any(RELEASES_UNUSED in n for n in out["notes"]), out["notes"])  # update 读的是 notes
+        again = self.install_json("--host", "claude")  # 已经是 git 形态：重装没有这两句
+        self.assertEqual(self.step(again, "pkg")["note"], "")
+
+    def test_back_to_clone_with_main_channel_and_copy_mode(self) -> None:
+        """config.json 写了 main 通道：没有通道那一句。copy 模式从 clone 装也一样直接换、不备份。"""
+        v1 = self.make_release("v0.4.0", "1" * 40)
+        self.pkg(v1, "--host", "claude", *self.ws_args())
+        self.write_json(self.config, {**self.load(self.config), "update_channel": "main"})
+        dry = self.run_install("--host", "claude", "--dry-run").stdout
+        self.assertIn(RELEASES_UNUSED, dry)
+        self.assertNotIn("update_channel", dry)
+        out = self.install_json("--host", "claude", "--mode", "copy")
+        self.assertTrue(out["ok"], dump_steps(out))
+        step = self.step(out, "pkg")
+        self.assertIsNone(step["backup"])
+        self.assertIn(RELEASES_UNUSED, step["note"])
+        self.assertNotIn("update_channel", step["note"])
+        self.assertTrue((self.pkg_dir / ".drover-copy").is_file())
+        self.assertEqual(self.record()[0], "copy")
+        self.assertEqual(self.leftovers(), [])
+        self.assertTrue((self.release_dir("v0.4.0") / "RELEASE.json").is_file())
+        self.assertEqual(self.load(self.config)["update_channel"], "main")  # 只读这个键，不改 config
+
+
+# ---------------------------------------------------------------- 发布包自带的 herdr（~/.drover/tools/herdr）
+
+HERDR_PIN = "0.9.5"  # 假包的 RELEASE.json 里钉的 herdr 版本
+# RELEASE.json 的 herdr.sha256 按"系统-CPU"分（叫法同 herdr 官方和入口脚本）：跑测试的这台机器是哪一个。
+HERDR_PLATFORM = "-".join([{"Darwin": "macos", "Linux": "linux"}.get(platform.system(), platform.system()),
+                           {"arm64": "aarch64", "amd64": "x86_64"}.get(platform.machine(), platform.machine())])
+HERDR_STOP_FULL = "~/.drover/tools/herdr/bin/herdr server stop"  # "下一步"里按名字敲不到 herdr 时给的写法
+# 假入口（假包里的 install.sh）：只认 install.py 回头调的 --fetch。记下参数和状态目录；规矩照真入口——钉的那个 herdr 在就
+# 不动，不在才放（放的是 $FAKE_ENTRY_SOURCE）；$FAKE_ENTRY_RC 不是 0 就按它失败，标准错误最后一行是原因。
+FAKE_ENTRY = """#!/bin/sh
+echo "$* | state=${DROVER_STATE_DIR:-} | base=${DROVER_RELEASE_BASE:-}" >> "$FAKE_ENTRY_LOG"
+if [ "${FAKE_ENTRY_RC:-0}" != 0 ]; then
+  echo "install.sh：连不上发布页（假入口）" >&2
+  exit "$FAKE_ENTRY_RC"
+fi
+dest=$DROVER_STATE_DIR/tools/herdr/{version}/herdr
+if [ ! -f "$dest" ]; then
+  mkdir -p "${dest%/*}" && cp "$FAKE_ENTRY_SOURCE" "$dest" && chmod 755 "$dest" || exit 1
+fi
+echo "$DROVER_STATE_DIR/releases/$3"
+"""
+
+
+class BundledHerdrTests(ReleasePkgMixin, NoHerdrBase):
+    """PATH 上没有 herdr 的机器用发布包自带的那份：入口脚本把钉的版本放在 ~/.drover/tools/herdr/<版本>/herdr，install.py 只
+    核对（RELEASE.json 里这个系统的 sha256），不在或对不上就挪开、回头调入口去取；正在用的那一份是软链
+    ~/.drover/tools/herdr/bin/herdr。假 herdr 的字节当"官方原字节"；对不上的那份是一个一执行就留记号的脚本，任何用例里它
+    都不能被执行。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.herdr_home = self.state_home / "tools" / "herdr"
+        self.pinned = self.herdr_home / HERDR_PIN / "herdr"
+        self.herdr_link = self.herdr_home / "bin" / "herdr"
+        self.good = (self.fakebin / "herdr").read_bytes()
+        self.ran_bad = self.tmp / "bad-herdr-ran"
+        self.bad = f"#!/bin/sh\necho ran >> '{self.ran_bad}'\nexit 0\n".encode()
+        self.entry_log = self.tmp / "entry.log"
+        self.entry_vars = {"FAKE_ENTRY_LOG": str(self.entry_log), "FAKE_ENTRY_SOURCE": str(self.fakebin / "herdr")}
+        self.entry_env = dict(self.noherdr_env, **self.entry_vars)
+        self.addCleanup(lambda: self.assertFalse(self.ran_bad.exists(), "校验值对不上的 herdr 不能被执行"))
+
+    def make_pkg(self, sums: dict = None) -> Path:
+        """假包：RELEASE.json 钉着 herdr（默认带这个系统的校验值），包里的 install.sh 是假入口。"""
+        sums = {HERDR_PLATFORM: hashlib.sha256(self.good).hexdigest()} if sums is None else sums
+        v1 = self.make_release("v0.4.0", "1" * 40, herdr={"version": HERDR_PIN, "protocol": 22, "sha256": sums})
+        self.write(v1 / "install.sh", FAKE_ENTRY.replace("{version}", HERDR_PIN))
+        return v1
+
+    def put_bundled(self, body: bytes = None) -> None:
+        """入口放好的样子：钉的版本目录里有 herdr 程序（body 是 None 时只有目录，程序不在）。假 herdr 的状态文件在它旁边。"""
+        self.pinned.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(self.fakebin / "herdr-state.json", self.pinned.parent / "herdr-state.json")
+        if body is not None:
+            self.pinned.write_bytes(body)
+            self.pinned.chmod(0o755)
+
+    def install(self, root: Path, *args: str, rc: int = 0, env: dict = None) -> dict:
+        return self.pkg(root, "--host", "claude", *self.ws_args(), *args, rc=rc, env=env or self.entry_env)
+
+    def entry_calls(self) -> list:
+        return self.entry_log.read_text().splitlines() if self.entry_log.exists() else []
+
+    def assert_link_made(self) -> None:
+        self.assert_link(self.herdr_link, Path("..") / HERDR_PIN / "herdr")
+        self.assertEqual(self.herdr_link.read_bytes(), self.good)
+
+    @staticmethod
+    def herdr_row(out: dict) -> dict:
+        return next(d for d in out["deps"] if d["name"] == "herdr")
+
+    def linked_env(self, base: dict = None) -> dict:
+        """装完之后的常态：自带那份的软链所在的目录在 PATH 末尾（shell 配置里 drover 那一段生效了，或者在 herdr 的窗口里），
+        按名字找得到的 herdr 就是这个软链。base 默认是 PATH 上没有别的 herdr 的环境。"""
+        base = base or self.entry_env
+        return dict(base, PATH=os.pathsep.join([base["PATH"], str(self.herdr_link.parent)]))
+
+    def put_other_version(self, version: str) -> Path:
+        """版本目录里再放一份别的版本（内容同假 herdr），返回那个程序文件。"""
+        other = self.herdr_home / version / "herdr"
+        other.parent.mkdir(parents=True)
+        shutil.copy2(self.fakebin / "herdr-state.json", other.parent / "herdr-state.json")
+        other.write_bytes(self.good)
+        other.chmod(0o755)
+        return other
+
+    def point_link(self, version: str) -> Path:
+        """把软链指到某个版本（不管那个版本的程序在不在），返回软链里写的目标。"""
+        target = Path("..") / version / "herdr"
+        self.herdr_link.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(target, self.herdr_link)
+        return target
+
+    def test_bundled_link_dir_on_path_still_counts_as_bundled(self) -> None:
+        """PATH 上按名字找到的 herdr 就是自带那份的软链（没有别的 herdr）：它还是自带的，不算"用户自己装的"——钉的那份照样
+        核对，install、--check 都过，不调入口。"""
+        v1 = self.make_pkg()
+        self.put_bundled(self.good)
+        self.install(v1)
+        env = self.linked_env()
+        self.assertEqual(shutil.which("herdr", path=env["PATH"]), str(self.herdr_link))
+        out = self.install(v1, env=env)
+        self.assertTrue(out["ok"], dump_steps(out))
+        step = self.step(out, "herdr")
+        self.assertFalse(step["changes"])
+        for words in ("自带", "校验值对得上"):
+            self.assertIn(words, step["state"])
+        chk = self.pkg(v1, "--check", env=env)
+        self.assertTrue(chk["ok"], dump_steps(chk))
+        self.assertEqual(self.herdr_row(chk)["path"], str(self.herdr_link))
+        self.assertEqual(self.entry_calls(), [])
+
+    def test_replaced_bundled_herdr_on_path_is_still_verified(self) -> None:
+        """同上的环境里钉的那份被换过：--check 报缺、不执行它；重跑 install 照样把它挪到旁边、回头调入口取回，再核对通过。
+        对不上的那份全程没被执行（setUp 里的收尾检查）。"""
+        v1 = self.make_pkg()
+        self.put_bundled(self.good)
+        self.install(v1)
+        self.pinned.write_bytes(self.bad)
+        env = self.linked_env()
+        chk = self.pkg(v1, "--check", rc=1, env=env)
+        row = self.herdr_row(chk)
+        self.assertIsNone(row["path"])
+        self.assertIn("校验值", row["hint"])
+        self.assertEqual(self.entry_calls(), [])
+        out = self.install(v1, env=env)
+        self.assertTrue(out["ok"], dump_steps(out))
+        self.assertEqual(self.entry_calls(), [f"--fetch --version v0.4.0 | state={self.state_home} | base="])
+        self.assertEqual([p.read_bytes() for p in self.backups(self.pinned.parent, "herdr")], [self.bad])
+        self.assert_link_made()
+        self.assertTrue(self.pkg(v1, "--check", env=env)["ok"])
+
+    def test_bundled_link_dir_on_path_keeps_path_block(self) -> None:
+        """shell 配置里 drover 那一段加过自带 herdr 的目录、这个终端里它已经生效（按名字找得到 herdr 了）：重跑 install 这一段
+        一个字节不变，目录不会从启动文件里拿掉。"""
+        v1 = self.make_pkg()
+        self.put_bundled(self.good)
+        self.install(v1, "--install-deps")
+        zshrc = self.home / ".zshrc"
+        text = zshrc.read_text()
+        self.assertIn('export PATH="$PATH:$HOME/.drover/tools/herdr/bin"', text)
+        again = self.install(v1, "--install-deps", env=self.linked_env())
+        self.assertTrue(again["ok"], dump_steps(again))
+        self.assertFalse(self.step(again, "shell-path")["changes"])
+        self.assertEqual(zshrc.read_text(), text)
+        self.assertEqual(self.backups(self.home, ".zshrc"), [])
+
+    def test_own_herdr_ahead_of_bundled_dir_on_path_is_still_own(self) -> None:
+        """PATH 上排在前面的是用户自己的 herdr、自带那份的软链目录排在后面：照旧用自己的，自带那份不核对（对不上也不管）、
+        不挪、不取，软链不动。"""
+        v1 = self.make_pkg()
+        self.put_bundled(self.bad)
+        target = self.point_link(HERDR_PIN)
+        out = self.install(v1, env=self.linked_env(dict(self.env, **self.entry_vars)))
+        self.assertTrue(out["ok"], dump_steps(out))
+        step = self.step(out, "herdr")
+        self.assertEqual(step["path"], str(self.fakebin / "herdr"))
+        self.assertNotIn("自带", step["state"])
+        self.assertEqual(self.entry_calls(), [])
+        self.assertEqual(self.pinned.read_bytes(), self.bad)
+        self.assertEqual(self.backups(self.pinned.parent, "herdr"), [])
+        self.assert_link(self.herdr_link, target)
+
+    def test_unusable_pinned_version_counts_as_not_pinned(self) -> None:
+        """RELEASE.json 的 herdr.version 缺了、或者不是像样的版本号（要拿来拼路径：bin 拼出来就是软链自己，../x 跑到目录
+        外面，末尾带换行的也不认）：按"没钉版本"失败，不拼路径、不调入口、不建软链。"""
+        v1 = self.make_pkg()
+        self.put_bundled(self.good)
+        manifest = self.load(v1 / "RELEASE.json")
+        for version in (None, "bin", "../x", HERDR_PIN + "\n"):
+            with self.subTest(version=version):
+                if self.entry_log.exists():
+                    self.entry_log.unlink()  # 每一轮各看各的：上一轮调过入口不算到这一轮头上
+                herdr = {k: v for k, v in manifest["herdr"].items() if k != "version"}
+                self.write_json(v1 / "RELEASE.json",
+                                dict(manifest, herdr=herdr if version is None else dict(herdr, version=version)))
+                out = self.install(v1, rc=1)
+                step = self.step(out, "herdr")
+                self.assertIn("没有钉 herdr 的版本", step["state"])
+                self.assertFalse(step["changes"])
+                self.assertEqual(self.entry_calls(), [])
+                self.assertFalse(os.path.lexists(self.herdr_link))
+                self.assertEqual(sorted(p.name for p in self.herdr_home.iterdir()), [HERDR_PIN])
+
+    def test_link_to_another_version_is_kept_until_it_breaks(self) -> None:
+        """软链已经指向别的版本、那个文件还在：install 不动它（换版本归 drover start）。那个文件没了（软链断了）、钉的那份
+        好：install 把软链重建到钉的版本。两种都不调入口。"""
+        v1 = self.make_pkg()
+        self.put_bundled(self.good)
+        other = self.put_other_version("0.9.4")
+        target = self.point_link("0.9.4")
+        out = self.install(v1)
+        self.assertTrue(out["ok"], dump_steps(out))
+        self.assertFalse(self.step(out, "herdr")["changes"])
+        self.assert_link(self.herdr_link, target)
+        shutil.rmtree(other.parent)
+        self.assertTrue(self.herdr_link.is_symlink() and not self.herdr_link.exists())
+        out = self.install(v1)
+        self.assertTrue(out["ok"], dump_steps(out))
+        self.assert_link_made()
+        self.assertEqual(self.entry_calls(), [])
+
+    def test_check_and_dry_run_leave_mismatched_herdr_in_place(self) -> None:
+        """--check 和 --dry-run 遇到校验值对不上的那份只看不动：文件还在原处、内容没变，旁边没有多出挪开的备份，不调入口。"""
+        v1 = self.make_pkg()
+        self.put_bundled(self.good)
+        self.install(v1)
+        self.pinned.write_bytes(self.bad)
+        names = sorted(p.name for p in self.pinned.parent.iterdir())
+        self.pkg(v1, "--check", rc=1, env=self.entry_env)
+        dry = self.install(v1, "--dry-run")
+        step = self.step(dry, "herdr")
+        self.assertTrue(step["changes"])
+        self.assertIn("挪到旁边", step["action"])
+        self.assertEqual(self.pinned.read_bytes(), self.bad)
+        self.assertEqual(self.backups(self.pinned.parent, "herdr"), [])
+        self.assertEqual(sorted(p.name for p in self.pinned.parent.iterdir()), names)
+        self.assertEqual(self.entry_calls(), [])
+
+    def test_uninstall_with_unused_bundled_herdr_only_says_rm(self) -> None:
+        """一直用自己的 herdr、自带那份没用过（软链不在）时卸载：自带那份照样留着，但手动删法只有 rm 那一步——
+        ~/.drover/tools/herdr/bin/herdr 这条命令不存在；原因也不说删了会断掉正在跑的会话（没有会话是它起的）。"""
+        v1 = self.make_pkg()
+        self.put_bundled(self.good)
+        env = dict(self.env, **self.entry_vars)
+        self.install(v1, env=env)
+        self.assertFalse(os.path.lexists(self.herdr_link))
+        text = self.run_install("--uninstall", "--dry-run", env=env, script=self.pkg_dir / "install.py").stdout
+        self.assertIn("herdr（drover 自带的那份）（~/.drover/tools/herdr）：rm -rf ~/.drover/tools/herdr", text)
+        for words in ("server stop", "断掉正在跑的会话"):
+            self.assertNotIn(words, text)
+        out = self.pkg(self.pkg_dir, "--uninstall", env=env)
+        self.assertTrue(out["ok"], dump_steps(out))
+        kept = [d["remove"] for d in out["kept_deps"] if d["path"] == "~/.drover/tools/herdr"]
+        self.assertEqual(kept, ["rm -rf ~/.drover/tools/herdr"])
+        self.assertNotIn("断掉", self.step(out, "quality-tools")["action"])
+        self.assertTrue(self.pinned.is_file())
+
+    def test_only_bundled_herdr_installs_and_checks(self) -> None:
+        """只有自带的那份：装得上（退出码 0）、--check 过、安装记录有 installed_commit；不调入口，不跑官方安装脚本。"""
+        v1 = self.make_pkg()
+        self.put_bundled(self.good)
+        out = self.install(v1)
+        self.assertTrue(out["ok"], dump_steps(out))
+        step = self.step(out, "herdr")
+        self.assertIn("自带", step["state"])
+        self.assertNotIn("失败", step["result"])
+        self.assert_link_made()
+        self.assertEqual(self.record(), ("release", str(v1), "1" * 40))
+        self.assertEqual(self.entry_calls(), [])
+        # 用 herdr 的几项是拿自带那份做成的
+        self.assertEqual(self.claude_skill.read_text(), FAKE_SKILL)
+        self.assertTrue(self.load(self.pinned.parent / "herdr-state.json")["claude"].startswith("current"))
+        # 非交互、没带 --install-deps：PATH 那一段不加，也不算警告；"下一步"里按名字敲不到 herdr，给完整路径
+        path_step = self.step(out, "shell-path")
+        self.assertEqual((path_step["level"], path_step["note"]), ("ok", ""))
+        self.assertFalse((self.home / ".zshrc").exists())
+        self.assertIn(HERDR_STOP_FULL, "\n".join(out["next_steps"]))
+        self.assertIn(f"  4. {RERUN} --check 检查安装状态和依赖", out["next_steps"])
+        self.assertNotIn("install.sh", "\n".join(out["next_steps"]))
+        chk = self.pkg(v1, "--check", env=self.entry_env)
+        self.assertTrue(chk["ok"], dump_steps(chk))
+        self.assertEqual(self.herdr_row(chk)["path"], str(self.herdr_link))
+        again = self.install(v1)
+        self.assertFalse(self.step(again, "herdr")["changes"])
+        self.assertEqual(self.entry_calls(), [])
+
+    def test_replaced_bundled_herdr_is_moved_aside_and_fetched_again(self) -> None:
+        """装好之后自带那份被换掉（比如手工跑了 herdr update）：--check 报缺、不取；重跑 install 把它挪到旁边、回头调入口
+        取回钉的那份，再核对通过。"""
+        v1 = self.make_pkg()
+        self.put_bundled(self.good)
+        self.install(v1)
+        self.pinned.write_bytes(self.bad)
+        chk = self.pkg(v1, "--check", rc=1, env=self.entry_env)
+        row = self.herdr_row(chk)
+        self.assertIsNone(row["path"])
+        self.assertIn("校验值", row["hint"])
+        self.assertIn(f"重跑 install（{RERUN}，或 ~/.drover/bin/drover update）", row["hint"])
+        self.assertEqual(self.entry_calls(), [])  # --check 只看，不取
+        # 用 herdr 的项查不了 herdr：原因里写发布包怎么补（完整命令，发布包固定 release 模式，不带 copy 那句），
+        # 要做里写装好后怎么重跑
+        missing = [s for s in chk["steps"] if "找不到 herdr" in s["state"]]
+        self.assertTrue(missing, dump_steps(chk))
+        for s in missing:
+            self.assertIn(f"重跑 {RERUN}：它会核对发布包自带的那份", s["state"])
+            self.assertIn(f"装好 herdr 后重跑 {RERUN}", s["action"])
+        verdict = [line for line in self.run_install("--check", rc=1, env=self.entry_env, script=v1 / "install.py")
+                   .stdout.splitlines() if line.startswith("结果：")]
+        self.assertEqual(len(verdict), 1)
+        self.assertTrue(verdict[0].endswith(f"或重跑 {RERUN}{COPY_NOTE}。"), verdict)
+        # config.json 写了发布页前缀（镜像）：入口不读 config，调它时由 install 放进环境（环境里已经设了的不覆盖）
+        mirror = "https://mirror.example.invalid/releases"
+        self.write_json(self.config, dict(self.load(self.config), release_base=mirror))
+        out = self.install(v1)
+        self.assertTrue(out["ok"], dump_steps(out))
+        self.assertEqual(self.entry_calls(), [f"--fetch --version v0.4.0 | state={self.state_home} | base={mirror}"])
+        self.assertEqual([p.read_bytes() for p in self.backups(self.pinned.parent, "herdr")], [self.bad])
+        self.assert_link_made()
+        self.assertEqual(self.record()[2], "1" * 40)
+        self.assertTrue(self.pkg(v1, "--check", env=self.entry_env)["ok"])
+
+    def test_missing_bundled_herdr_is_fetched(self) -> None:
+        """钉的那份不在（没有坏的可挪）：dry-run 写清要回头调入口，不真调；正式装时调一次，取回来核对通过。"""
+        v1 = self.make_pkg()
+        self.put_bundled()
+        dry = self.install(v1, "--dry-run")
+        step = self.step(dry, "herdr")
+        self.assertTrue(step["changes"])
+        self.assertIn("install.sh --fetch --version v0.4.0", step["action"])
+        self.assertEqual(self.entry_calls(), [])
+        out = self.install(v1)
+        self.assertTrue(out["ok"], dump_steps(out))
+        self.assertEqual(self.entry_calls(), [f"--fetch --version v0.4.0 | state={self.state_home} | base="])
+        self.assertEqual(self.backups(self.pinned.parent, "herdr"), [])
+        self.assert_link_made()
+        self.assertEqual(self.record()[2], "1" * 40)
+        # 环境里设了发布页前缀：原样传下去，config.json 里的不盖它
+        self.pinned.unlink()
+        self.write_json(self.config, dict(self.load(self.config), release_base="https://mirror.example.invalid/releases"))
+        self.install(v1, env=dict(self.entry_env, DROVER_RELEASE_BASE="file:///srv/drover"))
+        self.assertEqual(self.entry_calls()[1:], [f"--fetch --version v0.4.0 | state={self.state_home} | base=file:///srv/drover"])
+
+    def test_fetch_that_does_not_fix_it_fails_the_step(self) -> None:
+        """取回来的还是对不上、入口自己失败：herdr 这一项失败（退出码 1），不给对不上的那份建软链，不记 installed_commit，
+        drover 自己的入口照样装；发布页好了以后重跑接得上。"""
+        v1 = self.make_pkg()
+        self.put_bundled(self.bad)
+        still_bad = self.tmp / "still-bad-herdr"
+        still_bad.write_bytes(self.bad + b"# again\n")
+        out = self.install(v1, rc=1, env=dict(self.entry_env, FAKE_ENTRY_SOURCE=str(still_bad)))
+        result = self.step(out, "herdr")["result"]
+        self.assertTrue(result.startswith("失败"), result)
+        self.assertIn("校验值", result)
+        self.assertFalse(self.herdr_link.exists() or self.herdr_link.is_symlink())
+        self.assertIsNone(self.record()[2])
+        self.assert_link(self.pkg_dir, v1)
+        out = self.install(v1, rc=1, env=dict(self.entry_env, FAKE_ENTRY_RC="4"))
+        self.assertIn("连不上发布页", self.step(out, "herdr")["result"])
+        self.assertIn(f"网络好了用同样的参数重跑一次 {RERUN}", self.step(out, "herdr")["note"])
+        self.assertIsNone(self.record()[2])
+        out = self.install(v1)
+        self.assertTrue(out["ok"], dump_steps(out))
+        self.assert_link_made()
+        self.assertEqual(self.record()[2], "1" * 40)
+
+    def test_package_without_checksum_for_this_system_fails_the_step(self) -> None:
+        """RELEASE.json 里没有这个系统的校验值：核对不了，herdr 这一项失败；不调入口，也不回落到官方安装脚本。"""
+        v1 = self.make_pkg(sums={"plan9-mips": "0" * 64})
+        self.put_bundled(self.good)
+        out = self.install(v1, rc=1)
+        step = self.step(out, "herdr")
+        self.assertFalse(step["changes"])
+        self.assertIn(HERDR_PLATFORM, step["state"])
+        self.assertTrue(step["action"].endswith(f"再重跑 {RERUN}"), step["action"])  # 发布包固定 release：不带 copy 那句
+        # --check 依赖栏：发布包不跑官方安装脚本，不说"加 --install-deps 会替你装"
+        hint = self.herdr_row(self.pkg(v1, "--check", rc=1, env=self.entry_env))["hint"]
+        self.assertIn("自己装一份命令行版", hint)
+        self.assertNotIn("--install-deps", hint)
+        self.assertEqual(self.entry_calls(), [])
+        self.assertFalse(self.herdr_link.exists() or self.herdr_link.is_symlink())
+
+    def check_deps_text(self, root: Path) -> str:
+        """跑 root 这份包里的 install.py --check（缺 herdr，退出码 1），返回文字输出里"依赖："那一栏。"""
+        text = self.run_install("--check", rc=1, env=self.entry_env, script=root / "install.py").stdout
+        return text.split("依赖：\n", 1)[1].split("\n\n", 1)[0]
+
+    def test_check_with_desktop_app_does_not_say_install_cli_herdr(self) -> None:
+        """机器上有桌面版 Herdr、自带那份核对不过（被换过、不在）时 --check：依赖栏 herdr 那一行不叫人另装命令行版——发布包
+        的 herdr 跟着包走，装法那一行给完整的重跑命令；提示照旧说明桌面版和命令行版是两个程序（同计划里 herdr 那一项）。
+        清单核对不了（没有这个系统的校验值）时装法说自己装一份，提示同样不说另装。"""
+        v1 = self.make_pkg()
+        self.put_bundled(self.good)
+        self.install(v1)
+        (self.home / "Applications" / "Herdr.app").mkdir(parents=True)
+        self.pinned.write_bytes(self.bad)
+        replaced = self.check_deps_text(v1)
+        self.pinned.unlink()
+        for deps in (replaced, self.check_deps_text(v1)):
+            self.assertIn("提示：这台机器上有桌面版 Herdr（~/Applications/Herdr.app）", deps)
+            for words in DESKTOP_WORDS:
+                self.assertIn(words, deps)
+            self.assertNotIn("另装", deps)
+            self.assertIn(f"重跑 install（{RERUN}，或 ~/.drover/bin/drover update）会处理", deps)
+        manifest = self.load(v1 / "RELEASE.json")
+        self.write_json(v1 / "RELEASE.json", dict(manifest, herdr=dict(manifest["herdr"], sha256={})))
+        unpinned = self.check_deps_text(v1)
+        self.assertIn("自己装一份命令行版", unpinned)
+        self.assertNotIn("另装", unpinned)
+        self.assertEqual(self.entry_calls(), [])
+
+    def test_own_herdr_on_path_leaves_bundled_alone(self) -> None:
+        """PATH 上有自己的 herdr：用它；自带那份不核对（对不上也不管）、不建软链、目录不进 PATH。"""
+        v1 = self.make_pkg()
+        self.put_bundled(self.bad)
+        out = self.install(v1, env=dict(self.env, **self.entry_vars))
+        self.assertTrue(out["ok"], dump_steps(out))
+        self.assertNotIn("自带", self.step(out, "herdr")["state"])
+        self.assertEqual(self.entry_calls(), [])
+        self.assertEqual(self.pinned.read_bytes(), self.bad)
+        self.assertEqual(self.backups(self.pinned.parent, "herdr"), [])
+        self.assertFalse(self.herdr_link.exists() or self.herdr_link.is_symlink())
+        self.assertFalse((self.home / ".zshrc").exists())
+        steps = "\n".join(out["next_steps"])
+        self.assertIn("herdr server stop", steps)
+        self.assertNotIn(HERDR_STOP_FULL, steps)
+
+    def test_path_block_puts_bundled_dir_last(self) -> None:
+        """同意往 shell 配置加 PATH 时：自带 herdr 的目录加在 PATH 末尾（以后自己装了 herdr，敲到的是自己那份），别的目录
+        照旧加在最前；不再为 herdr 加官方安装目录；重跑不重复加。加了之后"下一步"里 herdr 按名字敲。"""
+        v1 = self.make_pkg()
+        self.put_bundled(self.good)
+        out = self.install(v1, "--install-deps")
+        self.assertTrue(out["ok"], dump_steps(out))
+        text = (self.home / ".zshrc").read_text()
+        self.assertIn('*) export PATH="$PATH:$HOME/.drover/tools/herdr/bin" ;;', text)
+        self.assertIn('*) export PATH="$HOME/.drover/bin:$PATH" ;;', text)
+        self.assertNotIn(".local/bin", text)
+        self.assertNotIn(HERDR_STOP_FULL, "\n".join(out["next_steps"]))
+        again = self.install(v1, "--install-deps")
+        self.assertFalse(self.step(again, "shell-path")["changes"])
+        self.assertEqual((self.home / ".zshrc").read_text(), text)
+
+    def test_uninstall_keeps_bundled_herdr(self) -> None:
+        """卸载：~/.drover/tools 里别的都删，自带的 herdr 留着（删了会断掉正在跑的会话），和手动删法一起列在没删的工具里。"""
+        v1 = self.make_pkg()
+        self.put_bundled(self.good)
+        self.install(v1)
+        self.write(self.state_home / "tools" / "crapper" / "README", "假的验收工具\n")
+        out = self.pkg(self.pkg_dir, "--uninstall", env=self.entry_env)
+        self.assertTrue(out["ok"], dump_steps(out))
+        self.assertEqual([p.name for p in (self.state_home / "tools").iterdir()], ["herdr"])
+        self.assert_link_made()
+        self.assertIn("herdr", self.step(out, "quality-tools")["action"])
+        kept = [d for d in out["kept_deps"] if d["path"] == "~/.drover/tools/herdr"]
+        self.assertEqual(len(kept), 1, out["kept_deps"])
+        self.assertIn(HERDR_STOP_FULL, kept[0]["remove"])
+        self.assertIn("rm -rf ~/.drover/tools/herdr", kept[0]["remove"])
+
+    def test_git_form_uses_leftover_bundled_link(self) -> None:
+        """git 形态（从发布包改回来的机器）：软链 ~/.drover/tools/herdr/bin/herdr 在就算有 herdr，只认不核对，不跑官方安装脚本。"""
+        self.put_bundled(self.good)
+        self.herdr_link.parent.mkdir()
+        os.symlink(Path("..") / HERDR_PIN / "herdr", self.herdr_link)
+        out = self.install_json("--host", "claude", *self.ws_args(), env=self.noherdr_env)
+        self.assertTrue(out["ok"], dump_steps(out))
+        self.assertFalse(self.step(out, "herdr")["changes"])
+        self.assertEqual(self.claude_skill.read_text(), FAKE_SKILL)
+        self.assertEqual(self.record()[2], InstalledCommitTests.pkg_head())
+        self.assertTrue(self.install_json("--check", env=self.noherdr_env)["ok"])
+
+    def test_git_form_without_the_link_still_plans_official_installer(self) -> None:
+        """git 形态、没有 herdr（版本目录里有程序但软链不在，也不算）：和原来一样，计划里是官方安装命令；非交互又没带
+        --install-deps 只给命令，这一项算没装上（退出码 1）。"""
+        self.put_bundled(self.good)
+        dry = self.install_json("--dry-run", "--host", "claude", *self.ws_args(), rc=1, env=self.official_env())
+        step = self.step(dry, "herdr")
+        self.assertIn("https://herdr.dev/install.sh", step["action"] + step["note"])
+        self.assertFalse(self.herdr_link.exists() or self.herdr_link.is_symlink())
+
+
+# ---------------------------------------------------------------- relink：换软链的指向
+
+
+# 子进程里把 install.py 当模块载入、直接调 relink 的脚本开头。参数：install.py、软链、两个目标目录；开头先把软链指向第一个。
+RELINK_PROBE_HEAD = '''import importlib.machinery, importlib.util, json, os, sys, threading
+from pathlib import Path
+
+loader = importlib.machinery.SourceFileLoader("drover_install_probe", sys.argv[1])
+spec = importlib.util.spec_from_loader("drover_install_probe", loader)
+inst = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = inst  # install.py 里有 dataclass，加载时要能从 sys.modules 找到自己
+loader.exec_module(inst)
+dest, a, b = (Path(p) for p in sys.argv[2:5])
+inst.relink(dest, a)
+'''
+
+# 一个线程不停地经软链 os.stat，主线程用 relink 在两个目标之间来回换（第 5 个参数是几轮，一轮换两次）。
+RELINK_RACE_PROBE = RELINK_PROBE_HEAD + '''
+names = {os.stat(p).st_ino: p.name for p in (a, b)}
+out = {"reads": 0, "missing": 0}
+seen, reading, done = set(), threading.Event(), threading.Event()
+
+
+def read():
+    reading.set()
+    while not done.is_set():
+        try:
+            seen.add(str(names.get(os.stat(dest).st_ino)))
+        except FileNotFoundError:
+            out["missing"] += 1
+        out["reads"] += 1
+
+
+reader = threading.Thread(target=read)
+reader.start()
+reading.wait()
+for _ in range(int(sys.argv[5])):
+    inst.relink(dest, b)
+    inst.relink(dest, a)
+done.set()
+reader.join()
+print(json.dumps(dict(out, seen=sorted(seen), left=sorted(p.name for p in dest.parent.iterdir()))))
+'''
+
+# 把临时软链盖到原位置的那一步被系统拒绝（改名的两个系统调用都换成报错的）。
+RELINK_REFUSED_PROBE = RELINK_PROBE_HEAD + '''
+def refuse(src, dst):
+    raise OSError("injected: rename refused")
+
+
+os.replace = os.rename = refuse
+try:
+    inst.relink(dest, b)
+    error = None
+except OSError as exc:
+    error = str(exc)
+print(json.dumps({"error": error, "points_to": os.readlink(dest), "left": sorted(p.name for p in dest.parent.iterdir())}))
+'''
+
+
+class RelinkTests(InstallTestBase):
+    """install.py 的 relink 本身：~/.drover/pkg 换版本、别的入口软链换指向都经它。子进程里把 install.py 当模块载入直接调，
+    只动用例临时目录里的东西。"""
+
+    # 一轮换两次。证据目录的 relink_race_calibrate.py 实测：先删再建的写法 300 轮里读的一方扑空约一万次（十遍，每遍都是），
+    # relink 一次没有；relink 跑 300 轮不到半秒。
+    ROUNDS = 300
+
+    def run_probe(self, body: str, *extra: str) -> dict:
+        self.root = self.tmp / "relink"
+        for name in ("a", "b"):
+            (self.root / name).mkdir(parents=True)
+        probe = self.tmp / "relink_probe.py"
+        probe.write_text(body)
+        argv = [sys.executable, str(probe), str(INSTALL), *(str(self.root / n) for n in ("pkg", "a", "b")), *extra]
+        p = subprocess.run(argv, env=self.env, cwd=str(self.tmp), capture_output=True, text=True, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads(p.stdout)
+
+    def test_reader_never_misses_while_link_swaps_between_targets(self) -> None:
+        """软链换软链是原子的：另一边在两个目标之间来回换的时候，经软链读的一方每次读到的不是旧的就是新的，一次都没扑空。
+        更新时正在跑的 watch、heavy、看板一直经 ~/.drover/pkg 读文件，靠的就是这一条（先删再建的写法过不了这条用例）。"""
+        out = self.run_probe(RELINK_RACE_PROBE, str(self.ROUNDS))
+        self.assertEqual(out["missing"], 0, out)
+        self.assertEqual(out["seen"], ["a", "b"], out)  # 两个目标都读到过，没读到别的东西
+        self.assertGreaterEqual(out["reads"], self.ROUNDS, out)  # 读的一方确实一直在读
+        self.assert_link(self.root / "pkg", self.root / "a")
+        self.assertEqual(out["left"], ["a", "b", "pkg"], out)  # 旁边不留临时软链
+
+    def test_refused_swap_raises_and_leaves_no_temp_link(self) -> None:
+        """盖上去的那一步失败：错误原样抛给调用方，旁边不留临时软链，原来的软链没动。"""
+        out = self.run_probe(RELINK_REFUSED_PROBE)
+        self.assertEqual(out["error"], "injected: rename refused", out)
+        self.assertEqual(out["left"], ["a", "b", "pkg"], out)
+        self.assertEqual(out["points_to"], str(self.root / "a"), out)
 
 
 if __name__ == "__main__":

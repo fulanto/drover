@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """drover 安装脚本：把 drover 装进 Claude Code 和 / 或 Codex。只用 python3 标准库。
 
-python3 install.py [--host claude|codex|both] [--mode link|copy] [--workspace DIR] [--repo-dir DIR]...
+python3 install.py [--host claude|codex|both] [--mode link|copy|release] [--workspace DIR] [--repo-dir DIR]...
                    [--profile NAME|DIR] [--oncall|--no-oncall] [--install-deps] [--dry-run] [--check] [--uninstall] [--json]
-（一键安装用包根目录的 ./install.sh：先检查 git、python3，再把参数原样交给本脚本。）
+（一键安装用入口脚本 install.sh，两种形态：发布包是一条 curl 命令下它来跑，它下最新的发布包再跑包里的本脚本；git clone 是在
+包根目录跑 ./install.sh。两种都先检查 git、python3，再把参数原样交给本脚本。）
 
 安装、--dry-run、--check 共用同一套"计划项"：每一项检查现状，算出要做什么（新建 / 替换 / 合并 / 跳过）、
 会不会先备份；install 照做，--dry-run 只打印，--check 把"还要做事的项"报成没装对。--uninstall 另有一套计划项。
@@ -14,6 +15,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime
+import hashlib
 import json
 import os
 import platform
@@ -31,7 +33,7 @@ PKG_ROOT = Path(__file__).resolve().parent
 HOME = Path.home()
 # drover 的状态目录：config.json、安装记录、任务目录、备份、基线缓存、heavy 锁都在这里（和 bin/drover 的默认值一致）。
 STATE_HOME = HOME / ".drover"
-# 安装布局（和 docs/install.md、分享材料一致）：包放在固定位置，其他入口都经它指过去，link / copy 两种模式下路径都不变。
+# 安装布局（和 docs/install.md、分享材料一致）：包放在固定位置，其他入口都经它指过去，link / copy / release 三种模式下路径都不变。
 INSTALL_ROOT = STATE_HOME / "pkg"
 BIN_LINK = STATE_HOME / "bin" / "drover"
 BIN_DIR = BIN_LINK.parent
@@ -43,6 +45,13 @@ STATE_FILE = STATE_HOME / "drover-install.json"
 BACKUP_DIR = STATE_HOME / "backups"
 # copy 模式写在副本根目录的标记：有它说明是 drover 自己复制的，重装时直接替换、不备份。
 COPY_MARKER = ".drover-copy"
+# 发布包根目录的清单（打包时生成，不进仓库；bin/drover 的 RELEASE_FILE）。包根有它就是发布包：固定用 release 模式，包里没有 .git，
+# 装着的提交取它的 commit。发布包由入口脚本 install.sh 解到 RELEASES_DIR/<版本>/，下到一半的文件放在 DOWNLOADS_DIR：这两个目录
+# 只有 drover 往里写，--uninstall 整个删。
+RELEASE_FILE = "RELEASE.json"
+RELEASES_DIR = STATE_HOME / "releases"
+DOWNLOADS_DIR = STATE_HOME / "downloads"
+RELEASE_DIRS = (RELEASES_DIR, DOWNLOADS_DIR)  # --uninstall 整个删的就是这两个
 CLAUDE_HOME = HOME / ".claude"
 CODEX_HOME = Path(os.environ.get("CODEX_HOME") or HOME / ".codex")  # 和 bin/drover 一致：CODEX_HOME 优先
 
@@ -157,9 +166,23 @@ ONCALL_STATUS_SCRIPT = "src/actions/status.mjs"
 ONCALL_INSTALL_TIMEOUT = 600  # 秒：装插件时要编译桌面面板、装依赖
 ONCALL_NODE_MIN = 18      # 插件跑起来要的 Node
 ONCALL_NODE_REPLIES = 22  # 收飞书回复要的 Node（全局 WebSocket）
+# 给用户照着敲的"重跑安装程序"：~/.drover/pkg 三种安装方式下都指向装着的那份包。用发布包装的机器上没有 clone，当前目录里
+# 也没有 install.py、install.sh，所以提示里不写 python3 install.py、./install.sh。
+RERUN_CMD = "python3 ~/.drover/pkg/install.py"
+# copy 方式装的人照 RERUN_CMD 重跑安装要多带 --mode copy：不带 --mode 时 install 按 link 装（cmd_install 里 pick_mode 的默认值，
+# 不看安装记录），包目录那一项会失败。--check、--uninstall 沿用安装记录，不用带；只在发布包里走得到的提示也不用带（发布包
+# 固定 release 模式），直接写 RERUN_CMD。
+
+
+def rerun(args: str = "") -> str:
+    """叫人重跑安装时给的写法，照着就能敲：RERUN_CMD 加上参数，括号里是 copy 方式装的要多带的那个参数。"""
+    return f"{RERUN_CMD}{' ' + args if args else ''}（copy 方式装的再加 --mode copy）"
+
+
 ONCALL_SKIP_HINT = "不要飞书通知可以加 --no-oncall（会记住，以后重跑不用再带）"
-ONCALL_OFF = "不接飞书 oncall（选装：要接时重跑 install 加 --oncall）"
-NODE_INSTALL_HINT = "装 Node 22+：brew install node，或 https://nodejs.org（一个 node 都没有时，重跑 install 加 --install-deps 会用 nvm 装）"
+ONCALL_OFF = f"不接飞书 oncall（选装：要接时运行 {rerun('--oncall')}）"
+NODE_INSTALL_HINT = ("装 Node 22+：brew install node，或 https://nodejs.org（一个 node 都没有时，运行 "
+                     f"{rerun('--install-deps')}会用 nvm 装）")
 # 在终端里装完、飞书还没配对时当场问一句要不要扫码配对：最多等多久、多久查一次插件 status（秒）。环境变量给自测缩短用。
 PAIR_WAIT = float(os.environ.get("DROVER_PAIR_WAIT") or 300)
 PAIR_POLL = float(os.environ.get("DROVER_PAIR_POLL") or 3)
@@ -238,10 +261,14 @@ NODE_REMOVE = "rm -rf ~/.nvm（nvm 和它装的 Node 都在里面；drover 没�
 #   时这一项不算警告、不带提示（level ok、note 空）：已经装了的机器它都不在 PATH 上，带提示的话每次非交互重跑 install
 #   （drover update 就是这样跑的）汇总和 --json 的 notes 里都多出同一句。退出码本来就不受影响：没有 run 的项只有 level 是
 #   fail 才让 install 失败（execute）；--check 不列这一项（build_plan），依赖栏也不看这个目录（check_deps）。
+# - 用自带的那份 herdr 时它的软链所在的目录（HERDR_LINK 的上一级）：和 drover 的入口目录同一类（own_dirs），只缺它不算警告——
+#   drover 自己按完整路径找得到它，不在 PATH 上只是不能按名字敲。这个目录加在 PATH 末尾，别的加在最前（path_export）。
 PATH_STEP_LABEL = "把命令所在的目录加进 PATH"
 PATH_BLOCK_BEGIN = "# >>> drover PATH >>>"
+# 说明那一行会写进用户的 shell 启动文件。认这一段只靠上下两行标记（path_block_span），不看这一行：改它的写法，旧版本写进去
+# 的那一段照样认得出、删得掉、不会再加一段（旧的那句话留在原处，到这一段因为别的原因重写时才换）。
 PATH_BLOCK_NOTE = ("# drover 的 install.py 加的：drover、herdr、claude / codex 这几个命令在下面的目录里。"
-                   "python3 install.py --uninstall 会删掉这一段。")
+                   f"{RERUN_CMD} --uninstall 会删掉这一段。")
 PATH_BLOCK_END = "# <<< drover PATH <<<"
 PATH_BY_DROVER = f"目录不在 PATH 里时，由\"{PATH_STEP_LABEL}\"那一项处理"
 GIT_HINT = {"Darwin": "xcode-select --install（或 brew install git）", "Linux": "sudo apt-get install git / sudo dnf install git"}
@@ -277,8 +304,30 @@ TOOLS_UV = TOOLS_DIR / "bin" / "uv"
 UV_INSTALL_CMD = "curl -LsSf https://astral.sh/uv/install.sh | sh"
 UV_INSTALLER_ENV = "DROVER_UV_INSTALLER"  # 自测用：换成别的安装命令（照样交给 sh -c）
 TOOLS_TIMEOUT = 600  # 秒：clone、装 uv / Python、pip install、外部依赖的安装命令，每一步的上限
-TOOLS_MANUAL = ("重跑 install（或 ~/.drover/bin/drover update）会按钉的版本补装；不要验收工具就在 ~/.drover/config.json 写 "
+TOOLS_MANUAL = (f"~/.drover/bin/drover update 或重跑 {rerun()}会按钉的版本补装；不要验收工具就在 ~/.drover/config.json 写 "
                 "\"quality_tools\": false。没装上时验收里 crapper、dryer 报\"测不了\"，drover 其余功能不受影响")
+
+# 发布包自带的 herdr：装的人不用自己认识、安装 herdr。
+# - 程序文件由入口脚本（包里的 install.sh）放：解开带 herdr 的全包时，把钉的那个版本放到 HERDR_HOME/<版本>/herdr。install.py
+#   不从包里拷，只核对：RELEASE.json 的 herdr.sha256 里这个系统的那一个（系统名见 herdr_platform）。不在或对不上，就把它挪到
+#   旁边（不删）、回头调入口的 --fetch 去取（入口看到那个位置上没有 herdr 就下全包），取回来再核对。只写 ~/.drover，不用问。
+# - "正在用的那一份"是软链 HERDR_LINK → ../<版本>/herdr。install 在钉的那份核对通过后，软链不在或断了才建；它指向别的版本、
+#   那个文件还在就不动：换版本由 bin/drover 的 start 在起 herdr 后台之前做，这样按名字敲到的 herdr 和跑着的后台是同一个版本。
+# - 找 herdr 的顺序（herdr_bin，和 bin/drover 同一个）：PATH 上的 → 官方安装目录里的 → 这个软链。自己装了 herdr 的机器用自己
+#   那份，自带的放着不用：不核对、不建软链、目录不进 PATH。按名字找到的那个解析后落在 HERDR_HOME 里的就是自带的这份（它的
+#   软链目录会上 PATH），不算自己装的，照样核对（own_herdr）。
+# - git 形态（clone，没有 RELEASE.json）没有钉的版本：软链在就用（只认不核对，从发布包改回 git 形态的机器上会留着），都没有
+#   照旧走官方安装脚本。
+# - --uninstall 不删 HERDR_HOME：删了会断掉正在跑的会话，和 drover 替你装的 herdr 不删是同一个规矩（deps_kept）。
+HERDR_HOME = TOOLS_DIR / "herdr"
+HERDR_LINK = HERDR_HOME / "bin" / "herdr"
+HERDR_SYSTEMS = {"Darwin": "macos", "Linux": "linux"}
+HERDR_CPUS = {"arm64": "aarch64", "aarch64": "aarch64", "x86_64": "x86_64", "amd64": "x86_64"}
+HERDR_VERSION_RE = re.compile(r"[0-9][0-9A-Za-z._+-]*")  # 钉的版本要拼进路径：数字开头、整串匹配（fullmatch），和 bin/drover 同一条
+ENTRY_SCRIPT = "install.sh"
+HERDR_FETCH_HINT = ("自带的 herdr 没取回来（这次的原因看这一项\"结果\"里的报错），常见原因是连不上发布页。办法：网络好了用同样的"
+                    f"参数重跑一次 {RERUN_CMD}（只补没做成的）；或者自己装一份命令行版 herdr（{HERDR_INSTALL_CMD}，或 "
+                    f"{HERDR_BREW_CMD}）再重跑，PATH 上有自己的 herdr 时 drover 用它")
 
 TS = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
 
@@ -371,8 +420,38 @@ def same_content(path: Path, source: Path) -> bool:
 
 
 def is_drover_pkg(p: Path) -> bool:
-    """看起来是不是一份 drover 包（clone 或 copy 安装的副本）。"""
+    """看起来是不是一份 drover 包（clone、copy 安装的副本，或解开的发布包）。"""
     return (p / "bin" / "drover").is_file() and (p / "flow" / "dispatch.md").is_file()
+
+
+def is_release_pkg(p: Path) -> bool:
+    """p 是不是发布包的包根（有 RELEASE.json）。是不是包形态只在这里判；p 是软链时看它指向的目录。"""
+    return (p / RELEASE_FILE).is_file()
+
+
+def is_exe(p: Path) -> bool:
+    """p（可以是软链）解析得到一个能执行的文件。"""
+    return p.is_file() and os.access(str(p), os.X_OK)
+
+
+_SHA256_SEEN: dict = {}  # (路径, inode, 大小, mtime) → sha256
+
+
+def file_sha256(path: Path) -> Optional[str]:
+    """文件的 sha256，读不了是 None。同一次运行里文件没变就不重算：找 herdr 的地方每次都要核对自带的那份（约 10 MB）；
+    文件被换过（inode、大小、mtime 变了）会重算。"""
+    try:
+        st = path.stat()
+        key = (str(path), st.st_ino, st.st_size, st.st_mtime_ns)
+        if key not in _SHA256_SEEN:
+            digest = hashlib.sha256()
+            with path.open("rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    digest.update(chunk)
+            _SHA256_SEEN[key] = digest.hexdigest()
+        return _SHA256_SEEN[key]
+    except OSError:
+        return None
 
 
 def backup_target(path: Path) -> Path:
@@ -402,10 +481,20 @@ def make_link(dest: Path, target: Path) -> None:
 
 
 def relink(dest: Path, target: Path) -> None:
-    """原位置还有东西就先删掉（调用方已确认可以删：内容相同，或已经备份挪走），再建软链。"""
-    if dest.exists() or dest.is_symlink():
-        remove_path(dest)
-    make_link(dest, target)
+    """dest 换成指向 target 的软链：先在旁边建临时软链，再 os.replace 盖上去。原位置是软链、文件或不存在时这一步是原子的，
+    dest 任何时刻都解析得到，不是旧的就是新的——hook、CLI 入口都经 ~/.drover/pkg 找脚本，先删再建的话中间那一瞬间它们会扑空。
+    原位置是实体目录时软链盖不上去（IsADirectoryError），只能先删再换，这一种做不成原子的（调用方已确认可以删：内容相同、
+    drover 自己的副本，或者已经备份挪走）。建了临时软链之后哪一步失败，都不把它留在旁边，错误照样往外抛。"""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.tmp-{os.getpid()}")
+    remove_path(tmp)  # 同一个进程号上次被杀留下的
+    os.symlink(str(target), str(tmp))
+    try:
+        if dest.is_dir() and not dest.is_symlink():
+            shutil.rmtree(dest)
+        os.replace(tmp, dest)
+    finally:
+        remove_path(tmp)  # 换成了：它已经改名成 dest，这里什么都不删；上面哪一步抛了错：删掉它
 
 
 def read_json(path: Path) -> tuple[Optional[dict], Optional[str]]:
@@ -512,30 +601,110 @@ def herdr_fallback_dirs() -> list:
     return dirs
 
 
-def herdr_off_path() -> Optional[Path]:
-    """PATH 里没有 herdr、但官方安装目录里有时，返回那个可执行文件。"""
-    if shutil.which("herdr"):
+@dataclass(frozen=True)
+class OwnHerdr:
+    """用户自己装的 herdr：在哪，按名字（PATH）找不找得到。"""
+    path: Path
+    on_path: bool
+
+
+def own_herdr() -> Optional[OwnHerdr]:
+    """用户自己装的 herdr：PATH 上按名字找到的，没有再看官方安装目录里的（装了、那个目录不在 PATH 上）；都没有返回 None。
+    "PATH 上的 → 官方安装目录里的"只在这里判，别处都经它。找到的那个解析后落在 HERDR_HOME 里的是自带的那份，不算自己装的
+    （bin/drover 的 herdr_is_bundled 是同一个口径）：自带那份的软链目录本来就会上 PATH——install 往 shell 配置里加
+    （path_export），drover start 起后台时也加进 herdr 窗口的 PATH——把它算成自己装的，钉的那份就没人核对了。"""
+    named = shutil.which("herdr")
+    exe = Path(named) if named else next((d / "herdr" for d in herdr_fallback_dirs() if is_exe(d / "herdr")), None)
+    if exe is None or HERDR_HOME.resolve() in exe.resolve().parents:
         return None
-    for d in herdr_fallback_dirs():
-        exe = d / "herdr"
-        if exe.is_file() and os.access(str(exe), os.X_OK):
-            return exe
-    return None
+    return OwnHerdr(exe, bool(named))
+
+
+def herdr_off_path() -> Optional[Path]:
+    """自己装的 herdr 在官方安装目录里、那个目录又不在 PATH 上时，返回那个可执行文件。"""
+    own = own_herdr()
+    return own.path if own and not own.on_path else None
+
+
+@dataclass(frozen=True)
+class HerdrPin:
+    """这份发布包钉的 herdr：版本、这个系统的 sha256（清单里没有这个系统是 None）、入口脚本放它的位置。"""
+    version: str
+    sha256: Optional[str]
+    path: Path
+
+
+def herdr_platform() -> str:
+    """这台机器在 RELEASE.json 的 herdr.sha256 里叫什么："系统-CPU"，叫法同 herdr 官方（入口脚本挑全包用的也是这一套）。"""
+    return f"{HERDR_SYSTEMS.get(platform.system(), platform.system())}-{HERDR_CPUS.get(platform.machine(), platform.machine())}"
+
+
+def herdr_pin() -> Optional[HerdrPin]:
+    """这份包钉的 herdr（RELEASE.json 的 herdr）。git 形态没有清单、清单里没有像样的 herdr 版本，返回 None。"""
+    data, _ = read_json(PKG_ROOT / RELEASE_FILE)
+    info = (data or {}).get("herdr")
+    version = info.get("version") if isinstance(info, dict) else None
+    if not isinstance(version, str) or not HERDR_VERSION_RE.fullmatch(version):
+        return None
+    sums = info.get("sha256")
+    digest = sums.get(herdr_platform()) if isinstance(sums, dict) else None
+    return HerdrPin(version, digest if isinstance(digest, str) and digest else None, HERDR_HOME / version / "herdr")
+
+
+def pin_state(pin: HerdrPin) -> str:
+    """钉的那份在入口放的位置上是什么样：ok（在、能执行、校验值对得上）、missing（不在）、changed（在，但对不上）。"""
+    if not os.path.lexists(pin.path):
+        return "missing"
+    return "ok" if pin.sha256 and is_exe(pin.path) and file_sha256(pin.path) == pin.sha256 else "changed"
+
+
+PIN_PROBLEM = {"missing": "不在", "changed": "校验值对不上（被换过，或者没下完整）"}  # pin_state 不是 ok 时怎么说
+
+
+def bundled_herdr() -> Optional[Path]:
+    """正在用的自带 herdr：软链 HERDR_LINK 解析得到可执行文件时返回这个软链（经它调，和跑着的后台是同一份）。它指向的正是这份
+    包钉的那一份、校验值又对不上时不算：对不上的程序不执行，plan_herdr 会把它挪开重取。指向别的版本的（换了版本、还没轮到
+    drover start 换过去）、git 形态下的，没有可核对的校验值，只认不核对。"""
+    if not is_exe(HERDR_LINK):
+        return None
+    pin = herdr_pin()
+    if pin and HERDR_LINK.resolve() == pin.path.resolve() and pin_state(pin) != "ok":
+        return None
+    return HERDR_LINK
+
+
+def bundled_in_use() -> bool:
+    """这台机器用的是（或者这次装完会是）自带的那份：没有自己的 herdr，而这是发布包（自带那份由 plan_herdr 核对、取回），
+    或者软链本来就在（git 形态只认）。"""
+    return not own_herdr() and (is_release_pkg(PKG_ROOT) or bundled_herdr() is not None)
+
+
+def bundled_herdr_used() -> bool:
+    """自带的那份 herdr 用没用过：软链 HERDR_LINK 解析得到程序才算。软链不在（一直用自己的 herdr）时没有会话是它起的，
+    ~/.drover/tools/herdr/bin/herdr 这条命令也不存在——卸载时留它的原因和手动删法都按这个写（unplan_tools_keeping_herdr、
+    deps_kept、print_kept_deps）。"""
+    return is_exe(HERDR_LINK)
 
 
 def herdr_bin() -> Optional[str]:
-    found = shutil.which("herdr")
-    if found:
-        return found
-    off = herdr_off_path()
-    return str(off) if off else None
+    """drover 用哪个 herdr，顺序和 bin/drover 同一个：自己装的（own_herdr：PATH 上的 → 官方安装目录里的）→ 自带的那份。"""
+    own = own_herdr()
+    found = own.path if own else bundled_herdr()
+    return str(found) if found else None
+
+
+def herdr_missing_fix() -> str:
+    """找不到 herdr 时怎么办：发布包自带 herdr，重跑 install 会核对、取回；git 形态装官方的。"""
+    if is_release_pkg(PKG_ROOT):
+        return f"重跑 {RERUN_CMD}：它会核对发布包自带的那份，不在或对不上就重新取"
+    return f"先装 herdr（{HERDR_INSTALL_CMD}，或重跑 install 时加 --install-deps）"
 
 
 def run_herdr(args: list, timeout: int = HERDR_TIMEOUT) -> subprocess.CompletedProcess:
     exe = herdr_bin()
     if not exe:
-        raise RuntimeError(f"找不到 herdr（PATH、{'、'.join(disp(d) for d in herdr_fallback_dirs())} 都没有）："
-                           f"先装 herdr（{HERDR_INSTALL_CMD}，或重跑 install 时加 --install-deps）")
+        looked = "、".join(["PATH", *[disp(d) for d in herdr_fallback_dirs()], disp(HERDR_LINK)])
+        raise RuntimeError(f"找不到 herdr（{looked} 都没有）：{herdr_missing_fix()}")
     return subprocess.run([exe, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True, timeout=timeout)
 
@@ -564,14 +733,17 @@ def herdr_desktop() -> Optional[str]:
 
 
 def desktop_note(installed: bool) -> str:
-    """机器上有桌面版 Herdr 时的一句说明（没有是空串）；installed：命令行版 herdr 装了没有。计划里"herdr 命令"的现状、
-    "下一步"第 1 条、--check 依赖栏 herdr 那一行都用它。"""
+    """机器上有桌面版 Herdr 时的一句说明（没有是空串）；installed：命令行版 herdr 装了没有。发布包一律按装了说（同
+    plan_bundled_herdr）：herdr 跟着包走，自带那份不在、对不上（重跑 install 取回），或者包没带这个系统的（自己装一份），
+    怎么办都写在计划项的要做、--check 的装法里。计划里"herdr 命令"的现状、"下一步"第 1 条、--check 依赖栏 herdr 那一行都用它。"""
     found = herdr_desktop()
     if not found:
         return ""
     head = f"这台机器上有{found}，它和 drover 用的命令行版 herdr（官网叫 Herdr TUI）是两个互不相通的程序"
     tail = f"开主会话是在终端里运行 {START_CMD}，不是打开桌面应用"
-    return f"{head}；{tail}" if installed else f"{head}：要另装一份命令行版，和桌面版互不影响；装完{tail}"
+    if installed or is_release_pkg(PKG_ROOT):
+        return f"{head}；{tail}"
+    return f"{head}：要另装一份命令行版，和桌面版互不影响；装完{tail}"
 
 
 def with_desktop_note(state: str, installed: bool) -> str:
@@ -609,7 +781,7 @@ def plan_dep(ctx: "Ctx", step: "Step", name: str, cmd: str, where: str, profile:
     detail = f"{cmd}（装到 {where}；{profile}；{DEPS_NO_SUDO}）"
     return plan_with_consent(
         ctx, step, f"{name}：{detail}",
-        f"没自动装（不是交互终端，也没加 --install-deps）：手动执行 {detail}，或者重跑时加 --install-deps",
+        f"没自动装（不是交互终端，也没加 --install-deps）：手动执行 {detail}，或者运行 {rerun('--install-deps')}",
         (f"安装 {name}：直接执行（--install-deps） {detail}",
          f"安装 {name}：装之前问你一句（这次要装的几样一起问），同意就执行 {detail}"), run)
 
@@ -665,7 +837,8 @@ def run_dep(ctx: "Ctx", cmd: str, env: Optional[dict] = None) -> str:
     目录也放进这条命令的 PATH：Codex 的安装脚本看到目录已在 PATH 里，就不再往 profile 加它自己那段（install.sh 第 602–607 行
     比的是脚本进程的 $PATH）。"""
     if not deps_allowed(ctx):
-        raise RuntimeError(f"你选了不装。要装时手动执行 {cmd}，再重跑 install（或者加 --install-deps）")
+        raise RuntimeError(f"你选了不装。要装时手动执行 {cmd} 再重跑 {RERUN_CMD}，或者直接运行 {RERUN_CMD} --install-deps"
+                           "（copy 方式装的都再加 --mode copy）")
     if ctx.path_dirs:
         env = {**(env or {}), "PATH": os.pathsep.join([*map(str, ctx.path_dirs), os.environ.get("PATH", "")])}
     print(f"执行：{cmd}", file=sys.stderr, flush=True)
@@ -684,13 +857,95 @@ def run_herdr_installer(ctx: "Ctx") -> str:
 def install_herdr(ctx: "Ctx") -> str:
     """执行 herdr 的安装命令（默认是官方安装脚本），装完在 PATH 和官方安装目录里找到它。必需项：失败算这一项失败。"""
     tail = run_herdr_installer(ctx)
-    exe = herdr_bin()
-    if not exe:
+    own = own_herdr()
+    if not own:
         raise RuntimeError(f"安装命令跑完了，但找不到 herdr（看过 PATH 和 {'、'.join(disp(d) for d in herdr_fallback_dirs())}）：{tail[:300]}")
+    exe = str(own.path)
     ctx.herdr_status, ctx.herdr_status_error = None, None  # 之前"找不到 herdr"的结果作废
     ctx.herdr_installed = ctx.deps_installed["herdr"] = exe
-    on_path = shutil.which("herdr") or Path(exe).parent in ctx.path_dirs
+    on_path = own.on_path or own.path.parent in ctx.path_dirs
     return f"装好了：{disp(exe)}" + ("" if on_path else "（这个目录不在 PATH 里，见汇总里的提示）")
+
+
+def fetch_cmd() -> list:
+    """回头调入口去取的命令：包里的 install.sh --fetch --version <这份包的版本>（不跑 install.py；钉的 herdr 不在就下全包、
+    放到 HERDR_HOME/<版本>/herdr，返回 0 就保证它在）。"""
+    return ["sh", str(PKG_ROOT / ENTRY_SCRIPT), "--fetch", "--version", release_field("version") or ""]
+
+
+def fetch_env(ctx: "Ctx") -> dict:
+    """调入口时多带的环境。状态目录指明是这一个（入口默认也是 ~/.drover，HOME 被换过时两边才不会对不上）。发布页前缀：入口
+    不读 config.json，config 写了 release_base（镜像）而环境里没设 DROVER_RELEASE_BASE 时带上，和 bin/drover 的更新同一个
+    规矩；环境里设了的原样传下去。"""
+    env = {"DROVER_STATE_DIR": str(STATE_HOME)}
+    base = (ctx.config_existing or {}).get("release_base")
+    if isinstance(base, str) and base and not os.environ.get("DROVER_RELEASE_BASE"):
+        env["DROVER_RELEASE_BASE"] = base
+    return env
+
+
+def link_bundled_herdr(ctx: "Ctx", pin: HerdrPin) -> str:
+    """钉的那份核对通过之后：软链 HERDR_LINK 不在或断了就建（相对软链 ../<版本>/herdr，原子换）；解析得到可执行文件就不动
+    （指向别的版本时由 drover start 换，见 HERDR_HOME 上面的说明）。"""
+    ctx.herdr_status, ctx.herdr_status_error = None, None  # 之前"找不到 herdr"的结果作废
+    if is_exe(HERDR_LINK):
+        return f"软链 {disp(HERDR_LINK)} 不用动"
+    relink(HERDR_LINK, Path("..") / pin.version / "herdr")
+    return f"建了软链 {disp(HERDR_LINK)} → ../{pin.version}/herdr"
+
+
+def restore_bundled_herdr(ctx: "Ctx", pin: HerdrPin) -> str:
+    """钉的那份不在或对不上：对不上的挪到旁边（不删），回头调入口去取，取回来再核对；还不对、入口失败都算这一项失败。"""
+    moved = ""
+    if not release_field("version"):  # 不带版本的 --fetch 取的是最新一版，钉的 herdr 可能是另一个
+        raise StepFailed(f"{PKG_ROOT / RELEASE_FILE} 里没有 version，没法告诉入口取哪一版", HERDR_FETCH_HINT)
+    if os.path.lexists(pin.path):
+        aside = backup_target(pin.path)
+        os.replace(pin.path, aside)
+        moved = f"原来那份挪到了 {disp(aside)}；"
+    cmd = fetch_cmd()
+    try:
+        tool_cmd(cmd, shlex.join(cmd), env=fetch_env(ctx))
+    except RuntimeError as exc:
+        raise StepFailed(f"{moved}{exc}", HERDR_FETCH_HINT)
+    if pin_state(pin) != "ok":
+        raise StepFailed(f"{moved}入口取回来的 {disp(pin.path)} {PIN_PROBLEM[pin_state(pin)]}（{RELEASE_FILE} 里这个系统的 "
+                         f"sha256 是 {pin.sha256}）", HERDR_FETCH_HINT)
+    return f"{moved}重新取了一份，校验值对得上；{link_bundled_herdr(ctx, pin)}"
+
+
+def bundled_blocker() -> Optional[str]:
+    """这份发布包的清单核对不了自带的 herdr 的原因（核对得了返回 None）：没钉版本，或者没有这个系统的校验值。"""
+    pin = herdr_pin()
+    if pin and pin.sha256:
+        return None
+    what = "没有钉 herdr 的版本" if pin is None else f"没有这个系统（{herdr_platform()}）的 herdr 校验值"
+    return f"{PKG_ROOT / RELEASE_FILE} 里{what}：这份发布包没带这个系统能用的 herdr"
+
+
+def plan_bundled_herdr(ctx: "Ctx", key: str, label: str) -> "Step":
+    """发布包形态、机器上没有自己的 herdr：用自带的那份（HERDR_HOME 上面的说明）。钉的那份在、对得上：软链不在就建。不在或
+    对不上：挪开、回头调入口去取。清单核对不了：这一项失败，不回落到官方安装脚本（包没带这个系统的 herdr 是包的问题）。"""
+    blocker = bundled_blocker()
+    if blocker:
+        return Step(key, label, disp(HERDR_LINK), with_desktop_note(f"核对不了自带的 herdr：{blocker}", True), level="fail",
+                    action=f"不动。自己装一份命令行版 herdr（{HERDR_INSTALL_CMD}，或 {HERDR_BREW_CMD}）再重跑 {RERUN_CMD}")
+    pin = herdr_pin()
+    name, state = f"drover 自带的 herdr {pin.version}", pin_state(pin)
+    if state != "ok":
+        step = Step(key, label, disp(pin.path), with_desktop_note(f"{name} {PIN_PROBLEM[state]}", True), level="fail",
+                    action=("把它挪到旁边（不删），" if state == "changed" else "") + f"回头调入口重新取：{shlex.join(fetch_cmd())}"
+                           f"（只写 {disp(STATE_HOME)}），取回来再核对",
+                    run=lambda: restore_bundled_herdr(ctx, pin))
+    elif not is_exe(HERDR_LINK):
+        step = Step(key, label, disp(HERDR_LINK), with_desktop_note(f"{name} 在、校验值对得上，正在用的那个软链还没有", True),
+                    action=f"建软链 → ../{pin.version}/herdr", run=lambda: link_bundled_herdr(ctx, pin), level="fail")
+    else:
+        using = HERDR_LINK.resolve()
+        other = "" if using == pin.path.resolve() else f"；正在用的还是 {disp(using)}，{START_SHORT} 下次起 Herdr 后台之前换过去"
+        return Step(key, label, disp(HERDR_LINK), with_desktop_note(f"已装（{name}，校验值对得上{other}）", True))
+    ctx.herdr_planned = True
+    return step
 
 
 def herdr_integration_status(ctx: Ctx) -> Optional[dict]:
@@ -806,7 +1061,7 @@ def missing_workspace() -> InstallError:
         _, err = read_json(CONFIG_FILE)
         msg += f"{disp(CONFIG_FILE)} 在，但里面没有可用的 workspace（{err or '没有这个键'}），也按首次安装算。"
     msg += ("重跑时加上 --workspace <目录>。--repo-dir（按名字找仓库的目录）默认就是 workspace，"
-            "仓库不都放在主工作台下时再加。在终端里直接跑 ./install.sh 会问你。")
+            "仓库不都放在主工作台下时再加。在终端里重跑安装命令会问你。")
     return InstallError(msg, missing="workspace")
 
 
@@ -977,7 +1232,7 @@ def plan_link(ctx: Ctx, key: str, label: str, dest: Path, target: Path, source: 
             good = dest.resolve() == target.resolve()
         if good:
             if ctx.checking and not dest.exists():
-                return Step(key, label, disp(dest), f"软链 → {tdisp}，但目标不存在", action="重跑 install",
+                return Step(key, label, disp(dest), f"软链 → {tdisp}，但目标不存在", action=f"重跑 {rerun()}",
                             level="fail")
             return Step(key, label, disp(dest), f"已是软链 → {tdisp}")
         same = dest.exists() and same_content(dest, source)
@@ -998,8 +1253,28 @@ def plan_link(ctx: Ctx, key: str, label: str, dest: Path, target: Path, source: 
     return Step(key, label, disp(dest), state, action=action, run=run, level="fail", fs=dest, backup=backup)
 
 
+def release_field(name: str) -> Optional[str]:
+    """包根 RELEASE.json 里的一个字符串键；清单读不了、没有这个键返回 None。"""
+    data, _ = read_json(PKG_ROOT / RELEASE_FILE)
+    value = (data or {}).get(name)
+    return value if isinstance(value, str) and value else None
+
+
+def release_commit() -> Optional[str]:
+    """这份发布包的提交：包根 RELEASE.json 的 commit。清单读不了、里面没有 commit 返回 None（安装时按包不完整退出，见
+    check_package）。"""
+    return release_field("commit")
+
+
 def pkg_commit() -> Optional[str]:
-    """包所在 git 仓库（clone 或 worktree）的 HEAD，记进副本标记：bin/drover 的 drover_version 在 copy 模式读它（副本没有 .git；
+    """这份包的提交，记进安装记录的 installed_commit 和 copy 副本的标记。发布包没有 .git，取 RELEASE.json 的 commit
+    （release_commit）：bin/drover 的自动更新拿 installed_commit 和装着那一版的 commit 比，对不上就每次检查都重跑 install。
+    别的取包所在 git 仓库的 HEAD（clone_head）。"""
+    return release_commit() if is_release_pkg(PKG_ROOT) else clone_head()
+
+
+def clone_head() -> Optional[str]:
+    """包所在 git 仓库（clone 或 worktree）的 HEAD：bin/drover 的 drover_version 在 copy 模式读副本标记里的它（副本没有 .git；
     update 先快进 clone、再重装副本，中间 clone 的 HEAD 比副本新，不能拿 clone 的）。包不是 git 仓库的根目录、git 跑不了返回 None。"""
     try:
         p = subprocess.run(["git", "-C", str(PKG_ROOT), "rev-parse", "--show-toplevel", "HEAD"],
@@ -1026,30 +1301,77 @@ def copy_package(dest: Path) -> str:
     return f"复制了 {len(tree_files(dest))} 个文件"
 
 
+# ~/.drover/pkg 是实体目录、又正好是当前运行的这份包：软链模式下不能把它换成指向自己的软链（那要先删掉正在运行的这一份）。
+# 模式 → (现状, 该怎么办)。
+PKG_IN_PLACE = {
+    "link": ("就是当前运行的这份副本（copy 安装）", "link 模式要从 git clone 里运行 install.py；或者加 --mode copy"),
+    "release": ("就是当前运行的这份发布包（解在了安装位置上）",
+                f"发布包要解到 {disp(RELEASES_DIR)}/<版本>/ 再跑 python3 {disp(RELEASES_DIR)}/<版本>/install.py"
+                "（用安装命令装会放好）"),
+}
+
+
+def left_release_note(ctx: Ctx) -> str:
+    """从 git clone 装、~/.drover/pkg 原来指向发布包（改回 git 形态）时这一项的提示：releases/ 不删（已经在跑的看板、watch 还从
+    旧目录读文件，和换成发布包时不删 clone 一样）；更新通道没写 main 时，bin/drover 的 update 之后可能把安装再换回发布包——
+    换不换由它按当时的情况定，这里不说一定会换。config.json 只读 update_channel 这一个键，读不了当成没写。"""
+    note = f"{disp(RELEASES_DIR)} 不再使用，可以删"
+    if (ctx.config_existing or {}).get("update_channel") != "main":
+        note += (f"；更新通道是默认的 release，之后的更新可能把安装再换回发布包：要留在 git 形态，在 {disp(CONFIG_FILE)} 写 "
+                 '"update_channel": "main"')
+    return note
+
+
+def plan_pkg_link(ctx: Ctx, key: str, label: str, dest: Path, in_place: bool) -> Step:
+    """link 和 release 模式：~/.drover/pkg 是指向当前这份包（git clone / 解开的发布包）的软链。"""
+    if in_place:
+        state, action = PKG_IN_PLACE[ctx.mode]
+        return Step(key, label, disp(dest), state, action=action, level="fail")
+    if ctx.checking and dest.is_symlink() and is_drover_pkg(dest):
+        pointed = dest.resolve()
+        note = "" if pointed == PKG_ROOT else f"指向的不是当前运行的这份包（{PKG_ROOT}）"
+        return Step(key, label, disp(dest), f"已是软链 → {pointed}", note=note)
+    if not dest.is_symlink() and (dest / COPY_MARKER).is_file():
+        # 从 copy 换过来：旧副本是 drover 自己复制的，直接换掉，不备份。
+        return Step(key, label, disp(dest), "drover 复制的旧副本（copy 安装）",
+                    action=f"删掉副本，换成软链 → {PKG_ROOT}",
+                    run=lambda: relink(dest, PKG_ROOT), level="fail")
+    if pkg_swaps_directly(ctx, dest):
+        return plan_pkg_swap(ctx, key, label, dest)
+    return plan_link(ctx, key, label, dest, PKG_ROOT, PKG_ROOT, by_resolve=True)
+
+
+def pkg_swaps_directly(ctx: Ctx, dest: Path) -> bool:
+    """~/.drover/pkg 是软链、指向的不是当前这份包，而且这次直接换指向、不备份（plan_pkg_swap）：装的是发布包，或者原来指向的
+    是发布包。"""
+    elsewhere = dest.is_symlink() and not (dest.exists() and dest.resolve() == PKG_ROOT)
+    return elsewhere and (ctx.mode == "release" or is_release_pkg(dest))
+
+
+def plan_pkg_swap(ctx: Ctx, key: str, label: str, dest: Path) -> Step:
+    """~/.drover/pkg 这个软链直接换成指向当前这份包，不走 plan_link 的"指向别处、内容不同就备份"：软链是 install 自己建的，
+    换掉不丢东西，原来指向的目录不动。两种情形：装的是发布包——每次更新都换一次指向（原来指向 clone、旧版本目录都一样），备份的话
+    每次留一个 pkg.bak-*；从 git clone 装、原来指向发布包——改回 git 形态（left_release_note）。"""
+    left_release = ctx.mode != "release"
+    return Step(key, label, disp(dest), f"软链 → {os.readlink(dest)}" + ("（发布包）" if left_release else ""),
+                action=f"换成软链 → {PKG_ROOT}（不备份，原来指向的目录不动）", run=lambda: relink(dest, PKG_ROOT),
+                level="fail", note=left_release_note(ctx) if left_release else "")
+
+
 def plan_pkg(ctx: Ctx) -> Step:
     key, label, dest = "pkg", "包目录", INSTALL_ROOT
-    running_from_copy = not dest.is_symlink() and dest.is_dir() and dest.resolve() == PKG_ROOT
-    if ctx.mode == "link":
-        if running_from_copy:
-            return Step(key, label, disp(dest), "就是当前运行的这份副本（copy 安装）",
-                        action="link 模式要从 git clone 里运行 install.py；或者加 --mode copy", level="fail")
-        if ctx.checking and dest.is_symlink() and is_drover_pkg(dest):
-            pointed = dest.resolve()
-            note = "" if pointed == PKG_ROOT else f"指向的不是当前运行的这份包（{PKG_ROOT}）"
-            return Step(key, label, disp(dest), f"已是软链 → {pointed}", note=note)
-        if not dest.is_symlink() and (dest / COPY_MARKER).is_file():
-            # 从 copy 换成 link：旧副本是 drover 自己复制的，直接换掉，不备份。
-            return Step(key, label, disp(dest), "drover 复制的旧副本（copy 安装）",
-                        action=f"删掉副本，换成软链 → {PKG_ROOT}",
-                        run=lambda: relink(dest, PKG_ROOT), level="fail")
-        return plan_link(ctx, key, label, dest, PKG_ROOT, PKG_ROOT, by_resolve=True)
-
-    if running_from_copy:
+    in_place = not dest.is_symlink() and dest.is_dir() and dest.resolve() == PKG_ROOT
+    if ctx.mode != "copy":
+        return plan_pkg_link(ctx, key, label, dest, in_place)
+    if in_place:
         return Step(key, label, disp(dest), "就是当前运行的这份副本")
+    note = ""
     if dest.is_symlink():
         same = dest.exists() and same_tree(dest, PKG_ROOT)
-        state = f"软链 → {os.readlink(dest)}（link 安装）"
-        backup, level = (None if same else backup_target(dest)), "fail"
+        left_release = is_release_pkg(dest)  # 原来装的是发布包（改回 git 形态）：软链是 install 建的，不备份
+        state = f"软链 → {os.readlink(dest)}（{'发布包' if left_release else 'link 安装'}）"
+        backup, level = (None if same or left_release else backup_target(dest)), "fail"
+        note = left_release_note(ctx) if left_release else ""
     elif dest.is_dir():
         marker = (dest / COPY_MARKER).exists()
         same = same_tree(dest, PKG_ROOT)
@@ -1066,14 +1388,14 @@ def plan_pkg(ctx: Ctx) -> Step:
         state, backup, level = "不存在", None, "fail"
     action = "复制包内容（排除 .git、__pycache__ 等）" + ("，替换旧副本" if state.startswith("旧的") else "")
     return Step(key, label, disp(dest), state, action=action, run=lambda: copy_package(dest), level=level,
-                fs=dest, backup=backup)
+                fs=dest, backup=backup, note=note)
 
 
 def plan_config(ctx: Ctx) -> Step:
     key, label, path = "config", "本机配置", CONFIG_FILE
     if not ctx.workspace:  # 只有 --check 会走到这里：install 之前已经问过主工作台，或者按缺参数退出了
         state = ctx.config_error or ("不存在" if ctx.config_existing is None else "没有 workspace（主工作台）")
-        return Step(key, label, disp(path), state, action="重跑 install，用 --workspace 指定主工作台", level="fail")
+        return Step(key, label, disp(path), state, action=f"运行 {rerun('--workspace <目录>')}指定主工作台", level="fail")
     if ctx.config_error:
         if not ctx.config_update:
             return Step(key, label, disp(path), ctx.config_error,
@@ -1121,7 +1443,7 @@ def plan_profile(ctx: Ctx) -> Step:
         return Step(key, label, disp(d), f"profile={ctx.profile}，目录在")
     return Step(key, label, disp(d),
                 f"profile={ctx.profile}，目录不存在：drover playbook 会报错，团队规则（迁移流程、编码规范）读不到",
-                action="python3 install.py --profile <名字|目录> 改成存在的，或 --profile none 去掉", level="fail")
+                action=f"运行 {rerun('--profile <名字|目录>')}改成存在的（写 --profile none 是去掉）", level="fail")
 
 
 # ---------------------------------------------------------------- 计划项：依赖（herdr、claude / codex 命令）
@@ -1139,7 +1461,7 @@ def path_note(d: Path, name: str = "herdr") -> str:
     if rc:
         return f"{name} 装在 {disp(d)}：drover 已把这个目录加进 {disp(rc)}，这个终端还没生效，开一个新终端就好"
     return (f"{name} 装在 {disp(d)}，这个目录不在 PATH 里：drover 按名字调用 {name}，不在 PATH 里会报找不到。"
-            "重跑 install 加 --install-deps 会替你往 shell 配置里加；也可以自己把 "
+            f"运行 {rerun('--install-deps')}会替你往 shell 配置里加；也可以自己把 "
             f"export PATH=\"{shell_dir(d)}:$PATH\" 加进 ~/.zshrc（bash 用 ~/.bashrc），开一个新终端再运行 {START_CMD}")
 
 
@@ -1149,18 +1471,21 @@ def off_path_step(key: str, label: str, exe: Path) -> Step:
                 note=f"{disp(exe.parent)} 不在 PATH 里：见\"{PATH_STEP_LABEL}\"那一项")
 
 
-def plan_herdr(ctx: Ctx) -> Step:
-    """herdr 是必需依赖。没装时按 ctx.deps_mode 决定：直接装、先问一句、还是只给命令；装失败算这一项失败（退出码 1，其余照装）。
-    机器上有桌面版 Herdr 时在"现状"里接一句说明（不进提示：提示每次重跑、每次 drover update 都会带出来）。"""
-    key, label = "herdr", "herdr 命令"
-    found = shutil.which("herdr")
-    if found:
-        return Step(key, label, disp(found), with_desktop_note("已装", True))
-    off = herdr_off_path()
-    if off:
-        step = off_path_step(key, label, off)
-        step.state = with_desktop_note(step.state, True)
-        return step
+def plan_own_herdr(key: str, label: str) -> Optional[Step]:
+    """自己装的 herdr（own_herdr：PATH 上的、官方安装目录里的）：有就是这一项，没有返回 None。"""
+    own = own_herdr()
+    if not own:
+        return None
+    if own.on_path:
+        return Step(key, label, disp(own.path), with_desktop_note("已装", True))
+    step = off_path_step(key, label, own.path)
+    step.state = with_desktop_note(step.state, True)
+    return step
+
+
+def plan_official_herdr(ctx: Ctx, key: str, label: str) -> Step:
+    """哪里都没有 herdr（git 形态）：按 ctx.deps_mode 决定官方安装脚本直接装、先问一句、还是只给命令；装失败算这一项失败
+    （退出码 1，其余照装）。"""
     cmd = herdr_install_cmd()
     alt = f"或者 {HERDR_BREW_CMD}，见 {HERDR_INSTALL_DOCS}"
     target = herdr_fallback_dirs()[0] / "herdr"
@@ -1176,6 +1501,22 @@ def plan_herdr(ctx: Ctx) -> Step:
     return step
 
 
+def plan_herdr(ctx: Ctx) -> Step:
+    """herdr 是必需依赖，按找它的顺序（herdr_bin）一档一档看：自己装了的用自己的（plan_own_herdr）；没有时发布包用自带的那份
+    （plan_bundled_herdr），git 形态软链 HERDR_LINK 在就用它（只认不核对）；都没有走官方安装脚本（plan_official_herdr）。
+    机器上有桌面版 Herdr 时在"现状"里接一句说明（不进提示：提示每次重跑、每次 drover update 都会带出来）。"""
+    key, label = "herdr", "herdr 命令"
+    own = plan_own_herdr(key, label)
+    if own:
+        return own
+    if is_release_pkg(PKG_ROOT):
+        return plan_bundled_herdr(ctx, key, label)
+    if bundled_herdr():
+        return Step(key, label, disp(HERDR_LINK),
+                    with_desktop_note(f"已装（drover 自带的那份，→ {disp(HERDR_LINK.resolve())}）", True))
+    return plan_official_herdr(ctx, key, label)
+
+
 def host_cli_dir(host: str) -> Path:
     """宿主命令行的官方安装目录：都是 ~/.local/bin（Codex 设了 CODEX_INSTALL_DIR 时用它）。"""
     custom = os.environ.get("CODEX_INSTALL_DIR") if host == "codex" else None
@@ -1185,7 +1526,7 @@ def host_cli_dir(host: str) -> Path:
 def host_cli_off_path(host: str) -> Optional[Path]:
     """PATH 里没有、但官方安装目录里有时，返回那个可执行文件（刚装完、PATH 没刷新）。"""
     exe = host_cli_dir(host) / host
-    return exe if not shutil.which(host) and exe.is_file() and os.access(str(exe), os.X_OK) else None
+    return exe if not shutil.which(host) and is_exe(exe) else None
 
 
 def codex_profile_change(ctx: Ctx) -> str:
@@ -1278,11 +1619,18 @@ def shell_rc() -> Optional[Path]:
                 HOME / ".bash_profile")
 
 
+def path_export(d: Path) -> str:
+    """把目录 d 加进 PATH 的那一句。自带 herdr 的目录加在末尾：以后自己装了 herdr，按名字敲到的是自己那份（和 herdr_bin 的
+    顺序一致）；别的目录加在最前。加在哪头只在这里定。"""
+    s = shell_dir(d)
+    return f'export PATH="$PATH:{s}"' if d == HERDR_LINK.parent else f'export PATH="{s}:$PATH"'
+
+
 def path_block(dirs: list) -> str:
     """shell 配置里 drover 那一段：每个目录一行，已在 PATH 里就不加（同一个文件被 source 两次也不会叠加）。sh / bash / zsh 都认。"""
     lines = [PATH_BLOCK_BEGIN, PATH_BLOCK_NOTE]
     for d in dirs:
-        lines.append(f'case ":$PATH:" in *":{shell_dir(d)}:"*) ;; *) export PATH="{shell_dir(d)}:$PATH" ;; esac')
+        lines.append(f'case ":$PATH:" in *":{shell_dir(d)}:"*) ;; *) {path_export(d)} ;; esac')
     return "\n".join(lines + [PATH_BLOCK_END])
 
 
@@ -1313,7 +1661,8 @@ def strip_path_block(text: str) -> str:
     return (before[:-1] if before.endswith("\n\n") else before) + text[span[1]:]
 
 
-PATH_LINE_RE = re.compile(r'export PATH="([^"]+):\$PATH"')
+# path_export 的两种写法（目录在 $PATH 前面或后面），目录都在同一组里
+PATH_LINE_RE = re.compile(r'export PATH="(?:\$PATH:)?((?:\$HOME)?[^"$:]+)(?::\$PATH)?"')
 
 
 def block_dirs(text: str) -> list:
@@ -1341,15 +1690,28 @@ def off_path(dirs: list) -> list:
     return [d for d in dict.fromkeys(dirs) if str(d) not in on_path]
 
 
+def dep_candidates(ctx: Ctx) -> list:
+    """要看目录在不在 PATH 上的外部依赖：(命令, 装了但不在 PATH 上的那个文件, 官方安装脚本会装到哪)。herdr、选定宿主的
+    命令行；用自带的那份 herdr 时没有东西往官方安装目录里装，herdr 不算（它的目录见 own_dirs）。"""
+    herdr = [] if bundled_in_use() else [("herdr", herdr_off_path(), herdr_fallback_dirs()[0] / "herdr")]
+    return [*herdr, *[(h, host_cli_off_path(h), host_cli_dir(h) / h) for h in ctx.hosts]]
+
+
 def dep_dirs_needed(ctx: Ctx) -> list:
     """装依赖的目录里要加进 PATH 的：herdr、选定宿主的命令行要装进去的（还没装，不管这次是 drover 装还是你照提示自己装），
     或者已经装在里面、但不在 PATH 里的。"""
     found = []
-    for name, off, target in [("herdr", herdr_off_path(), herdr_fallback_dirs()[0] / "herdr"),
-                              *[(h, host_cli_off_path(h), host_cli_dir(h) / h) for h in ctx.hosts]]:
+    for name, off, target in dep_candidates(ctx):
         if off or not shutil.which(name):
             found.append((off or target).parent)
     return off_path(found)
+
+
+def own_dirs() -> dict:
+    """drover 自己的目录 → (在里面的命令怎么敲, 完整写法)：入口目录，用自带的那份 herdr 时还有它的软链所在的目录。它们不在
+    PATH 上只影响能不能按名字敲（drover 自己按完整路径找得到），不算警告，见 PATH_STEP_LABEL 上面的说明。"""
+    herdr = {HERDR_LINK.parent: ("herdr", disp(HERDR_LINK))} if bundled_in_use() else {}
+    return {**herdr, BIN_DIR: (START_SHORT, START_CMD)}
 
 
 def read_if_exists(path: Path) -> str:
@@ -1380,9 +1742,10 @@ def add_path_block(ctx: Ctx, rc: Path, dirs: list, manual: str) -> str:
 
 
 def path_state(deps: list, own: list) -> tuple:
-    """PATH 那一项的 (现状, 为什么要加)。deps 是装依赖的目录里不在 PATH 上的，own 是 drover 自己的入口目录不在 PATH 上时的
-    [BIN_DIR]（见 PATH_STEP_LABEL 上面的说明：两种目录缺了后果不一样）。"""
-    own_why = f"{disp(BIN_DIR)} 不在 PATH 里：不影响使用，只是 {START_SHORT} 要敲完整路径 {START_CMD}"
+    """PATH 那一项的 (现状, 为什么要加)。deps 是装依赖的目录里不在 PATH 上的，own 是 drover 自己的目录（own_dirs）里不在
+    PATH 上的（见 PATH_STEP_LABEL 上面的说明：两种目录缺了后果不一样）。"""
+    names = own_dirs()
+    own_why = "。".join(f"{disp(d)} 不在 PATH 里：不影响使用，只是 {names[d][0]} 要敲完整路径 {names[d][1]}" for d in own)
     if not deps:
         return own_why, own_why
     shown = "、".join(disp(d) for d in deps)
@@ -1393,24 +1756,26 @@ def path_state(deps: list, own: list) -> tuple:
 def path_ask(deps: list, own: list, detail: str) -> list:
     """交互终端里这次要问的只有 PATH 那一段时，提问前面的几行（deps_question）：这一问不装东西，照实说往哪个文件加什么
     （detail）、加了以后怎样、不加会怎样。deps、own 同 path_state：两种目录不加的后果不一样。"""
-    gain = [*(["找得到 herdr、claude / codex"] if deps else []), *([f"能直接敲 {START_SHORT}"] if own else [])]
+    names = own_dirs()
+    gain = [*(["找得到 herdr、claude / codex"] if deps else []),
+            *([f"能直接敲 {'、'.join(names[d][0] for d in own)}"] if own else [])]
     skip = ("drover 在 Herdr 里按名字调用 herdr、claude / codex 会报找不到，得自己把目录加进 PATH" if deps
-            else f"也能用，{START_SHORT} 敲完整路径 {START_CMD}")
+            else "也能用，" + "、".join(f"{names[d][0]} 敲完整路径 {names[d][1]}" for d in own))
     return [f"这次不装东西，只有一处要改：{detail}", f"  加了以后：新开的终端里{'、'.join(gain)}", f"  不加：{skip}"]
 
 
 def plan_shell_path(ctx: Ctx) -> Step:
-    """命令所在的目录不在 PATH 里（装依赖的目录、drover 自己的入口目录，见 PATH_STEP_LABEL 上面的说明）：和装依赖共用一次
+    """命令所在的目录不在 PATH 里（装依赖的目录、drover 自己的目录，见 PATH_STEP_LABEL 上面的说明）：和装依赖共用一次
     同意，往 shell 启动文件末尾加 drover 那一段（改之前备份）。没同意、非交互、认不出 shell 时只提示。已经加过（PATH 还没
-    刷新）的不重复写。只缺 drover 自己的入口目录时不算警告、不带提示（level ok、note 空）：非交互重跑不多出提示。"""
+    刷新）的不重复写。只缺 drover 自己的目录时不算警告、不带提示（level ok、note 空）：非交互重跑不多出提示。"""
     key, label = "shell-path", PATH_STEP_LABEL
     deps = dep_dirs_needed(ctx)
-    own = off_path([BIN_DIR])
+    own = off_path(list(own_dirs()))
     dirs = list(dict.fromkeys([*deps, *own]))
     if not dirs:
         return Step(key, label, "PATH", "不用加（herdr、claude / codex、drover 所在的目录都在 PATH 里）")
     shown = "、".join(disp(d) for d in dirs)
-    exports = "、".join(f'export PATH="{shell_dir(d)}:$PATH"' for d in dirs)
+    exports = "、".join(path_export(d) for d in dirs)
     state, why = path_state(deps, own)
     manual = f"{why}。要自己加：把 {exports} 加进 shell 的启动文件，开一个新终端"
     level, note = ("warn", manual) if deps else ("ok", "")
@@ -1435,7 +1800,7 @@ def plan_shell_path(ctx: Ctx) -> Step:
     ctx.path_ask = path_ask(deps, own, detail)
     return plan_with_consent(
         ctx, step, f"PATH：{detail}",
-        f"没自动加（不是交互终端，也没加 --install-deps）：重跑时加 --install-deps 会{detail}",
+        f"没自动加（不是交互终端，也没加 --install-deps）：运行 {rerun('--install-deps')}会{detail}",
         (f"直接加（--install-deps）：{detail}", f"加之前问你一句（和要装的几样一起问），同意就加：{detail}"),
         lambda: add_path_block(ctx, rc, want, manual))
 
@@ -1462,7 +1827,7 @@ def plan_claude_herdr_skill(ctx: Ctx) -> Step:
         return Step(key, label, disp(path), "已有（不覆盖）")
     state = "坏软链" if path.is_symlink() else "不存在"
     if not herdr_bin() and not ctx.herdr_planned:
-        return Step(key, label, disp(path), state, action="用 herdr --skill 的输出写一份：但 herdr 没装，装好后重跑",
+        return Step(key, label, disp(path), state, action=f"用 herdr --skill 的输出写一份：但 herdr 没装，装好后重跑 {rerun()}",
                     level="fail")
     action = "用 herdr --skill 的输出写一份" if herdr_bin() else "装好 herdr 后，用 herdr --skill 的输出写一份"
     return Step(key, label, disp(path), state, action=action,
@@ -1475,7 +1840,7 @@ def plan_rules(ctx: Ctx, key: str, label: str, path: Path, rules: list, retired:
     在就删掉。改之前先备份。"""
     data, err = read_json(path)
     if err:
-        return Step(key, label, disp(path), err, action="不动：先修好这个文件再重跑", level="fail")
+        return Step(key, label, disp(path), err, action=f"不动：先修好这个文件再重跑 {rerun()}", level="fail")
     perms = (data or {}).get("permissions", {})
     allow = perms.get("allow", []) if isinstance(perms, dict) else None
     if not isinstance(allow, list):
@@ -1639,7 +2004,7 @@ def plan_hook(ctx: Ctx, spec: HookSpec) -> Step:
     want = spec.command()
     data, err = read_json(path)
     if err:
-        return Step(key, label, disp(path), err, action="不动：先修好这个文件再重跑", level="fail")
+        return Step(key, label, disp(path), err, action=f"不动：先修好这个文件再重跑 {rerun()}", level="fail")
     groups, err = event_groups(data or {}, spec.event)
     if err:
         return Step(key, label, disp(path), err, action="不动：先手动修好", level="fail")
@@ -1647,7 +2012,7 @@ def plan_hook(ctx: Ctx, spec: HookSpec) -> Step:
     if has_hook(groups, spec):
         if ctx.checking and not spec.script.is_file():
             return Step(key, label, disp(path), f"hook 在，但脚本 {disp(spec.script)} 不存在（这时 hook 什么都不做）",
-                        action="重跑 install", level="fail")
+                        action=f"重跑 {rerun()}", level="fail")
         return Step(key, label, disp(path), f"已有（{spec.where()} → {want}）")
     stale = [h.get("command") for _, h in iter_hooks(groups) if drover_hook(h, recorded, spec)]
 
@@ -1738,8 +2103,8 @@ def plan_integration(ctx: Ctx, agent: str) -> Step:
                     run=lambda: ensure_integration(ctx, agent))
     status = herdr_integration_status(ctx)
     if status is None:
-        return Step(key, label, path, ctx.herdr_status_error or "查不到", action=f"装好 herdr 后重跑（要执行 herdr integration install {agent}）",
-                    level="fail")
+        return Step(key, label, path, ctx.herdr_status_error or "查不到",
+                    action=f"装好 herdr 后重跑 {rerun()}（要执行 herdr integration install {agent}）", level="fail")
     cur = status.get(agent, "没列出")
     if cur.startswith("current"):
         return Step(key, label, path, cur)
@@ -1792,7 +2157,7 @@ def plan_codex_herdr_skill(ctx: Ctx, claude_skill_planned: bool) -> Step:
     elif ctx.herdr_planned:
         action = "装好 herdr 后，用 herdr --skill 的输出写 SKILL.md"
     else:
-        return Step(key, label, disp(dest), state, action="要用 herdr --skill 生成：但 herdr 没装，装好后重跑",
+        return Step(key, label, disp(dest), state, action=f"要用 herdr --skill 生成：但 herdr 没装，装好后重跑 {rerun()}",
                     level="fail")
     return Step(key, label, disp(dest), state, action=action, run=run, level="fail", fs=dest, backup=backup)
 
@@ -1895,7 +2260,7 @@ def plan_oncall_node(ctx: Ctx) -> Step:
     exe, version = node_info(ctx)
     problem = node_problem(ctx)
     if problem:
-        step = Step(key, label, disp(exe) if exe else "node", problem, action=f"只提示：{NODE_INSTALL_HINT}，再重跑",
+        step = Step(key, label, disp(exe) if exe else "node", problem, action=f"只提示：{NODE_INSTALL_HINT}，再重跑 {rerun()}",
                     level="fail", note=f"{problem}：插件跑不了。{NODE_INSTALL_HINT}；{ONCALL_SKIP_HINT}")
         if exe or ctx.checking:
             return step
@@ -1925,7 +2290,7 @@ def oncall_plugins(ctx: Ctx) -> Optional[list]:
         return None
     if res.returncode != 0:
         ctx.oncall_list_error = (f"herdr plugin list 退出码 {res.returncode}：{(res.stderr or res.stdout).strip()[:200]}"
-                                 f"（herdr 没在运行时，装完后先在终端里运行 {START_CMD} 把它开起来，再重跑 install）")
+                                 f"（herdr 没在运行时，装完后先在终端里运行 {START_CMD} 把它开起来，再重跑 {rerun()}）")
         return None
     try:
         data = json.loads(res.stdout)
@@ -1965,6 +2330,13 @@ def oncall_enabled(ctx: Ctx) -> bool:
     return bool(ctx.state.get("oncall")) or oncall_plugin(ctx) is not None
 
 
+def plugin_env() -> dict:
+    """跑插件脚本的环境。插件找 herdr 是 HERDR_BIN_PATH、没有才按名字找（herdr-oncall 的 src/lib/paths.mjs）；只有自带那份
+    herdr 的机器上按名字找不到，所以环境里没有 HERDR_BIN_PATH 时带上 drover 找到的那一份。"""
+    exe = None if os.environ.get("HERDR_BIN_PATH") else herdr_bin()
+    return {**os.environ, **({"HERDR_BIN_PATH": exe} if exe else {})}
+
+
 def oncall_switch_off(plugin: dict) -> bool:
     """插件自己的开关（drover oncall off）关着没有：只有带 status 脚本的版本才看得到，看不到就当开着。"""
     root = plugin.get("plugin_root") or ""
@@ -1972,7 +2344,7 @@ def oncall_switch_off(plugin: dict) -> bool:
         return False
     try:
         res = subprocess.run(["/bin/bash", str(Path(root) / "bin" / "run-node.sh"), ONCALL_STATUS_SCRIPT], cwd=root,
-                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+                             env=plugin_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
         lines = [line for line in res.stdout.splitlines() if line.strip()]
         data = json.loads(lines[-1]) if res.returncode == 0 and lines else {}
     except (OSError, subprocess.SubprocessError, ValueError):
@@ -2035,7 +2407,7 @@ def plugin_waiting_node(ctx: Ctx, problem: str, install_text: str, legacy_note: 
         return Step(*ONCALL_PLUGIN_STEP, "没装", run=lambda: ensure_oncall_plugin(ctx), level="fail", note=legacy_note,
                     action=f"装好 Node 后执行 {install_text}（从 GitHub 装，之后插件每几个小时自己跟 stable 更新）")
     return Step(*ONCALL_PLUGIN_STEP, "没装", action=f"没法装：{problem}", level="fail",
-                note=f"飞书 oncall 没装：{problem}。{NODE_INSTALL_HINT}，再重跑；{ONCALL_SKIP_HINT}")
+                note=f"飞书 oncall 没装：{problem}。{NODE_INSTALL_HINT}，再重跑 {rerun()}；{ONCALL_SKIP_HINT}")
 
 
 def plan_oncall_plugin(ctx: Ctx) -> Step:
@@ -2051,7 +2423,7 @@ def plan_oncall_plugin(ctx: Ctx) -> Step:
     plugins = oncall_plugins(ctx)
     if plugins is None:
         return Step(key, label, path, f"查不了：{ctx.oncall_list_error}",
-                    action=f"装好 herdr、装完后用 {START_CMD} 把它开起来，再重跑",
+                    action=f"装好 herdr、装完后用 {START_CMD} 把它开起来，再重跑 {rerun()}",
                     level="fail", note=f"查不了插件：{ctx.oncall_list_error}。{ONCALL_SKIP_HINT}")
     legacy = [p.get("plugin_id") for p in plugins if p.get("plugin_id") in ONCALL_LEGACY_IDS]
     legacy_note = (f"还装着旧的插件 id（{'、'.join(legacy)}）：新插件装好后会自己解除它们；没解除的话 herdr plugin uninstall "
@@ -2071,7 +2443,7 @@ def plan_oncall_plugin(ctx: Ctx) -> Step:
     if plugin.get("enabled") is False:
         return Step(key, label, path, desc + "，在 herdr 里被禁用了", action="不替你打开（也不更新）", level="warn",
                     note="；".join(filter(None, [f"插件被禁用了，飞书和桌面面板都不会响；要用就 herdr plugin enable "
-                                                f"{ONCALL_PLUGIN_ID}，再重跑 install", legacy_note])))
+                                                f"{ONCALL_PLUGIN_ID}，再重跑 {rerun()}", legacy_note])))
     notes = [legacy_note] if legacy_note else []
     if not low and oncall_switch_off(plugin):
         notes.append("插件自己的开关关着（不推送、不收飞书消息）：要用就 ~/.drover/bin/drover oncall on")
@@ -2124,7 +2496,7 @@ def plan_oncall_env(ctx: Ctx, plugin_step: Step) -> Step:
         if plugin_step.run is not None:
             return Step(key, label, placeholder, "插件还没装", run=lambda: write_oncall_env(ctx), level="fail",
                         action=f"插件装好后写入（路径：herdr plugin config-dir {ONCALL_PLUGIN_ID} 的输出下）")
-        return Step(key, label, placeholder, "插件没装，写不了", action="插件装好后重跑", level="fail")
+        return Step(key, label, placeholder, "插件没装，写不了", action=f"插件装好后重跑 {rerun()}", level="fail")
     try:
         path = oncall_config_dir() / ONCALL_ENV_NAME
     except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
@@ -2378,12 +2750,30 @@ def plan_quality_tools(ctx: Ctx) -> list:
 
 
 def unplan_tools() -> Step:
-    """卸载：~/.drover/tools 整个是 drover 的（两个工具、它们用的 Python / uv、语法包），一起删。"""
+    """卸载：~/.drover/tools 里验收工具那一套（两个工具、它们用的 Python / uv、语法包）是 drover 的，删。自带的 herdr
+    （HERDR_HOME）在的话留着它（unplan_tools_keeping_herdr）。"""
     key, label = "quality-tools", "验收工具（crapper、dryer）"
+    what = "两个工具、它们用的 Python / uv、语法包"
     if not TOOLS_DIR.exists():
         return Step(key, label, disp(TOOLS_DIR), "不存在")
-    return Step(key, label, disp(TOOLS_DIR), "在", action="删除整个目录（两个工具、它们用的 Python / uv、语法包）",
-                run=lambda: shutil.rmtree(TOOLS_DIR))
+    if os.path.lexists(HERDR_HOME):
+        return unplan_tools_keeping_herdr(key, label, what)
+    return Step(key, label, disp(TOOLS_DIR), "在", action=f"删除整个目录（{what}）", run=lambda: shutil.rmtree(TOOLS_DIR))
+
+
+def unplan_tools_keeping_herdr(key: str, label: str, what: str) -> Step:
+    """~/.drover/tools 里有自带的 herdr：只删别的。herdr 留着——删了会断掉正在跑的会话，和 drover 替你装的 herdr 不删是同一个
+    规矩，手动删法由 deps_kept 列出来。没用过的那份（bundled_herdr_used 为假）照样留着，只是不说会断掉会话。"""
+    why = "：删了会断掉正在跑的会话" if bundled_herdr_used() else ""
+    kept = f"自带的 herdr（{disp(HERDR_HOME)}）留着{why}，手动删法见下面\"没删的工具\""
+    others = [p for p in TOOLS_DIR.iterdir() if p != HERDR_HOME]
+    if not others:
+        return Step(key, label, disp(TOOLS_DIR), "只有自带的 herdr", action=f"不动：{kept}")
+
+    def run() -> None:
+        for p in others:
+            remove_path(p)
+    return Step(key, label, disp(TOOLS_DIR), "在", action=f"删除里面除 herdr 以外的（{what}）；{kept}", run=run)
 
 
 # ---------------------------------------------------------------- 装完当场引导配对飞书（只在交互终端里）
@@ -2603,13 +2993,13 @@ def plan_chain() -> Step:
     """只在 --check 里：从 ~/.drover/bin/drover 一路解析下去，确认 bin/drover 算出的 PKG_ROOT 是一份完整的包。"""
     key, label = "chain", "drover 链路"
     if not BIN_LINK.exists():
-        return Step(key, label, disp(BIN_LINK), "解析不到脚本", action="重跑 install", level="fail")
+        return Step(key, label, disp(BIN_LINK), "解析不到脚本", action=f"重跑 {rerun()}", level="fail")
     real = BIN_LINK.resolve()
     root = real.parent.parent
     if not os.access(str(real), os.X_OK):
-        return Step(key, label, disp(BIN_LINK), f"{real} 没有执行权限", action="chmod +x 或重跑 install", level="fail")
+        return Step(key, label, disp(BIN_LINK), f"{real} 没有执行权限", action=f"chmod +x 或重跑 {rerun()}", level="fail")
     if not (root / "flow" / "dispatch.md").is_file():
-        return Step(key, label, disp(BIN_LINK), f"PKG_ROOT={root} 下没有 flow/dispatch.md", action="重跑 install",
+        return Step(key, label, disp(BIN_LINK), f"PKG_ROOT={root} 下没有 flow/dispatch.md", action=f"重跑 {rerun()}",
                     level="fail")
     return Step(key, label, disp(BIN_LINK), f"→ {real}；PKG_ROOT={root}，flow/dispatch.md 在")
 
@@ -2620,7 +3010,7 @@ def plan_chain() -> Step:
 def plan_no_workspace(key: str, label: str, name: str) -> Step:
     """--check 时没有主工作台（config.json 里没有 workspace）：主工作台里的文件查不了，算没装对。"""
     return Step(key, label, f"<主工作台>/{name}", "没有配置主工作台（config.json 里没有 workspace），查不了",
-                action="重跑 install，用 --workspace 指定主工作台", level="fail")
+                action=f"运行 {rerun('--workspace <目录>')}指定主工作台", level="fail")
 
 
 def plan_workspace_location(ctx: Ctx) -> Step:
@@ -2629,7 +3019,7 @@ def plan_workspace_location(ctx: Ctx) -> Step:
     problem = home_problem(ctx.workspace)
     if problem:
         return Step(key, label, ctx.workspace, "是家目录（或它的上级目录）", level="warn",
-                    note=problem + "重跑 install 时加上 --workspace <目录>。")
+                    note=problem + f"换一个目录：运行 {rerun('--workspace <目录>')}。")
     return Step(key, label, ctx.workspace, "不是家目录")
 
 
@@ -2689,7 +3079,7 @@ def build_plan(ctx: Ctx) -> list:
             state_step.state, state_step.action, state_step.run = "已是最新", "无需改动", None
         steps.append(state_step)
     # 验收工具（宿主无关）最慢、装不上也只是警告（StepWarning，不影响退出码），放最后，被打断时（drover update 给 install 的时限
-    # 到了）drover 自己的各项已经装好。排在安装记录后面：它们不进记录（--uninstall 整个删 ~/.drover/tools），前面也没有哪一项
+    # 到了）drover 自己的各项已经装好。排在安装记录后面：它们不进记录（--uninstall 按目录删，见 unplan_tools），前面也没有哪一项
     # 用它们的结果（ctx.tools_python 只有它们自己读），被打断时记录已经写好。
     return steps + plan_quality_tools(ctx)
 
@@ -2798,8 +3188,16 @@ def recorded_hosts(ctx: Ctx) -> list:
 
 
 def manual_path(dirs: list) -> str:
-    fix = "、".join(f'export PATH="{shell_dir(d)}:$PATH"' for d in dirs)
+    fix = "、".join(path_export(d) for d in dirs)
     return f"把 {fix} 写进 ~/.zshrc（bash 用 ~/.bashrc）"
+
+
+def herdr_shown(ctx: Ctx) -> str:
+    """给用户照着敲的 herdr 怎么写：一般按名字。用的是自带的那份、它的目录既不在这个终端的 PATH 上、也不在 drover 加进 shell
+    配置的那一段里时，按名字敲不到，写完整路径。"""
+    d = HERDR_LINK.parent
+    by_name = not bundled_in_use() or not off_path([d]) or d in ctx.path_dirs
+    return "herdr" if by_name else disp(HERDR_LINK)
 
 
 def start_blockers(ctx: Ctx) -> list:
@@ -2865,8 +3263,8 @@ def next_steps(ctx: Ctx) -> list:
     lines.append(f"  2. 要你自己做的：{'；'.join(login[h] for h in recorded_hosts(ctx))}。MCP 之类的其他弹窗 drover 不认，"
                  "接进去之后自己点掉（以后起编排者才不会卡在这里）")
     lines.append(f"  3. 离开时按 ctrl+b 再按 q：agent 接着跑，下次回来还是敲 {START_SHORT}（不在 PATH 上就敲完整路径）；"
-                 "herdr server stop 才是全部停掉")
-    lines.append("  4. python3 install.py --check（或 ./install.sh --check）检查安装状态和依赖")
+                 f"{herdr_shown(ctx)} server stop 才是全部停掉")
+    lines.append(f"  4. {RERUN_CMD} --check 检查安装状态和依赖")
     if ctx.oncall and ctx.feishu == "paired":
         lines.append("  5. 飞书已配对：离开电脑时主会话需要你会推到飞书（~/.drover/bin/drover oncall test 可以发一条试试）")
     elif ctx.oncall and ctx.feishu != "unpaired":  # unpaired：汇总之后当场问要不要配对
@@ -2874,8 +3272,8 @@ def next_steps(ctx: Ctx) -> list:
                      "（Mac 桌面会弹二维码，没弹就用它给的链接），再 ~/.drover/bin/drover oncall test 发一条试试"
                      "（不配也行，macOS 上桌面面板照样提醒）")
     elif not ctx.oncall and oncall_choice(ctx) is None:  # 没选过（--no-oncall 过的不再提）
-        lines.append("  5. 飞书 oncall 没装（选装）：想离开电脑时在飞书里收主会话的提问、给它下命令，重跑 install 加 "
-                     f"--oncall（要 Node {ONCALL_NODE_MIN}+，见 docs/oncall.md）")
+        lines.append("  5. 飞书 oncall 没装（选装）：想离开电脑时在飞书里收主会话的提问、给它下命令，运行 "
+                     f"{rerun('--oncall')}（要 Node {ONCALL_NODE_MIN}+，见 docs/oncall.md）")
     return lines
 
 
@@ -2926,13 +3324,32 @@ def pick_hosts(args: argparse.Namespace) -> tuple[list, str]:
     return found, f"自动判断（{why}）"
 
 
-def cmd_install(args: argparse.Namespace) -> int:
-    hosts, why = pick_hosts(args)
-    mode = args.mode or "link"
+def pick_mode(asked: Optional[str], default: str) -> str:
+    """这次用哪种模式（asked 是 --mode）。发布包（包根有 RELEASE.json）固定 release：不传和传 --mode release 是一回事；
+    git clone 用 link 或 copy，不传时是 default。--mode 和这份包的形态对不上是参数错误（退出码 2）。"""
+    packaged = is_release_pkg(PKG_ROOT)
+    if asked and (asked == "release") != packaged:
+        raise InstallError(
+            f"--mode {asked} 用不了：这是发布包（包根有 {RELEASE_FILE}），固定用 release 模式，去掉 --mode 重跑" if packaged else
+            f"--mode release 用不了：这是 git clone（包根没有 {RELEASE_FILE}），用 link（默认）或 copy；"
+            "release 模式是发布包里的 install.py 用的")
+    return "release" if packaged else asked or default
+
+
+def check_package(mode: str) -> None:
+    """包完整才装：几个入口文件都在；发布包的清单读得出 commit（装着的是哪个提交只能从它来）。"""
     for need in [PKG_ROOT / "bin" / "drover", PKG_ROOT / "flow" / "dispatch.md", ROUTING_TEMPLATE,
                  PKG_ROOT / "codex" / "skills" / "drover" / "SKILL.md", PKG_ROOT / HOOK_SCRIPT_REL]:
         if not need.is_file():
             raise InstallError(f"包不完整：缺 {need}")
+    if mode == "release" and not release_commit():
+        raise InstallError(f"包不完整：{PKG_ROOT / RELEASE_FILE} 读不了，或者里面没有 commit")
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    hosts, why = pick_hosts(args)
+    mode = pick_mode(args.mode, "link")
+    check_package(mode)
     check_profile_arg(args)
     ensure_workspace(args)
     check_workspace(args)
@@ -2960,19 +3377,37 @@ def cmd_install(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------- --check
 
 
+def herdr_dep(official: str) -> tuple:
+    """--check 依赖栏 herdr 那一行的 (路径, 装法)。自己装的（own_herdr）在 PATH 上：就是它。只在官方安装目录里、不在 PATH 上：
+    照旧算缺，装法说 PATH。没有自己装的：自带的那份能用就是它（软链）；用不了时，发布包说它哪里不对、重跑 install 会处理，
+    git 形态给官方装法。"""
+    own = own_herdr()
+    if own:
+        return (str(own.path), None) if own.on_path else (None, path_note(own.path.parent))
+    bundled = bundled_herdr()
+    if bundled or not is_release_pkg(PKG_ROOT):
+        return (str(bundled), None) if bundled else (None, official)
+    blocker = bundled_blocker()
+    if blocker:
+        # 发布包不走官方安装脚本（plan_bundled_herdr），--install-deps 替你装那半句在这里不成立：只给官方命令，同 plan_bundled_herdr
+        return None, f"{blocker}。自己装一份命令行版：{HERDR_INSTALL_CMD}（或 {HERDR_BREW_CMD}）"
+    pin = herdr_pin()
+    wrong = PIN_PROBLEM.get(pin_state(pin), f"在、校验值对得上，但软链 {disp(HERDR_LINK)} 不在")
+    return None, (f"drover 自带的 herdr {pin.version}（{disp(pin.path)}）{wrong}：重跑 install（{RERUN_CMD}，或 "
+                  "~/.drover/bin/drover update）会处理——对不上的挪到旁边、重新取一份，软链不在就建")
+
+
 def check_deps(hosts: list) -> list:
     """依赖一览。缺的给出官方装法：herdr、选定宿主缺的命令行，重跑 install 加 --install-deps 会替你装；git、python3 要管理员
-    权限或弹系统框，只给命令。claude / codex 照旧至少有一个才算齐，选定的宿主缺了在那一行的装法里写出来。"""
-    hints = {"herdr": f"{HERDR_INSTALL_CMD}（或 {HERDR_BREW_CMD}；重跑 install 加 --install-deps 会替你装）",
+    权限或弹系统框，只给命令。claude / codex 照旧至少有一个才算齐，选定的宿主缺了在那一行的装法里写出来。herdr 那一行见
+    herdr_dep。"""
+    hints = {"herdr": f"{HERDR_INSTALL_CMD}（或 {HERDR_BREW_CMD}；运行 {rerun('--install-deps')}会替你装）",
              "git": GIT_HINT.get(platform.system(), "用系统的包管理器装 git"),
              "python3": "xcode-select --install、brew install python，或 https://www.python.org/downloads/"}
     rows = []
     for t in REQUIRED_TOOLS:
-        row = {"name": t, "required": True, "path": shutil.which(t), "hint": None, "note": None}
-        if not row["path"]:
-            off = herdr_off_path() if t == "herdr" else None
-            row["hint"] = path_note(off.parent) if off else hints[t]
-        rows.append(row)
+        path, hint = herdr_dep(hints[t]) if t == "herdr" else (shutil.which(t), None)
+        rows.append({"name": t, "required": True, "path": path, "hint": hint or (None if path else hints[t]), "note": None})
     # 机器上有桌面版 Herdr 时在 herdr 那一行下面说明（note：每行都有这个键，没有要说的是 None）
     rows[REQUIRED_TOOLS.index("herdr")]["note"] = desktop_note(bool(herdr_bin())) or None
     agents = [f"{t}（{shutil.which(t)}）" for t in HOSTS if shutil.which(t)]
@@ -3006,7 +3441,7 @@ def host_missing_hint(host: str) -> str:
     """选定的宿主命令行不在 PATH 上：装了只是目录不在 PATH 里的说 PATH，没装的给官方命令。"""
     off, info = host_cli_off_path(host), AGENT_INSTALL[host]
     return (path_note(off.parent, host) if off else
-            f"选定的宿主 {host} 没装：{info['cmd']}（或 {info['alt']}；重跑 install 加 --install-deps 会替你装）")
+            f"选定的宿主 {host} 没装：{info['cmd']}（或 {info['alt']}；运行 {rerun('--install-deps')}会替你装）")
 
 
 def verdict_of(st: Step) -> str:
@@ -3023,7 +3458,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     why = f"--host {args.host}" if args.host else f"安装记录 {disp(STATE_FILE)}"
     if not hosts:
         hosts, why = pick_hosts(args)
-    mode = args.mode or state.get("mode") or ("copy" if (INSTALL_ROOT / COPY_MARKER).is_file() else "link")
+    mode = pick_mode(args.mode, state.get("mode") or ("copy" if (INSTALL_ROOT / COPY_MARKER).is_file() else "link"))
     ctx = make_ctx(args, hosts, mode, checking=True)
     steps = build_plan(ctx)
     deps = check_deps(hosts)
@@ -3047,7 +3482,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         print("结果：安装完整" + (f"；有提示：{'、'.join(warn)}" if warn else "") + "。")
     else:
         parts = ([f"缺必需依赖：{'、'.join(missing)}"] if missing else []) + ([f"没装对：{'、'.join(bad)}"] if bad else [])
-        print("结果：" + "；".join(parts) + "。按上面每项的「要做」处理，或重跑 python3 install.py。")
+        print("结果：" + "；".join(parts) + f"。按上面每项的「要做」处理，或重跑 {rerun()}。")
     return 0 if ok else 1
 
 
@@ -3250,14 +3685,26 @@ def unplan_claude_md(ws: Path, state: dict) -> Step:
     return Step(key, label, disp(path), "原来就有或改过", action="不动（@AGENTS.md 这行留着无害）")
 
 
+def pkg_target_fate(link: Path) -> str:
+    """卸载删 ~/.drover/pkg 这个软链时，它指向的目录会怎样（写进那一项的动作里，说的要和实际做的一样）：落在 unplan_releases
+    整个删的目录里的（发布包解在 ~/.drover/releases/<版本>/）随那一项一起删，那一项紧跟在这一项后面；别处的（git clone、解在
+    别处的发布包）不动。那两个目录本身是软链时那一项只删软链，指向的东西不算在里面。"""
+    real = Path(os.path.realpath(link))
+    for d in RELEASE_DIRS:
+        inside = Path(os.path.realpath(d))
+        if d.is_dir() and not d.is_symlink() and (real == inside or inside in real.parents):
+            return f"指向的目录在 {disp(d)} 里，随下一项整个删"
+    return "指向的目录不动"
+
+
 def unplan_pkg(state: dict) -> Step:
     key, label, path = "pkg", "包目录", INSTALL_ROOT
     if not (path.exists() or path.is_symlink()):
         return Step(key, label, disp(path), "不存在")
     if path.is_symlink():
         if drover_link(path, state):
-            return Step(key, label, disp(path), f"软链 → {disp(os.readlink(path))}", action="删除软链（clone 本身不动）",
-                        run=path.unlink)
+            return Step(key, label, disp(path), f"软链 → {disp(os.readlink(path))}",
+                        action=f"删除软链（{pkg_target_fate(path)}）", run=path.unlink)
         return Step(key, label, disp(path), "软链指向的不是 drover", action="不动", level="warn")
     if (path / COPY_MARKER).is_file() and path.resolve() != PKG_ROOT:
         return Step(key, label, disp(path), "drover 复制的副本（copy 安装）", action="删除副本",
@@ -3266,6 +3713,26 @@ def unplan_pkg(state: dict) -> Step:
         return Step(key, label, disp(path), "就是当前运行的这份副本", action="不动：从 clone 运行 --uninstall，或手动删除",
                     level="warn")
     return Step(key, label, disp(path), "实体目录，不是 drover 复制的", action="不动", level="warn")
+
+
+def unplan_releases() -> Step:
+    """卸载：解开的各版发布包（~/.drover/releases）和下到一半的文件（~/.drover/downloads）。这两个目录只有 drover 往里写，
+    整个删；不看现在是哪种模式，改回 git 形态后留下的也删。发布包装的机器上没有 clone，卸载就是从包里跑的，正在运行的这一份
+    也在里面，照删：脚本已经整个读进内存，这一项排在删 ~/.drover/pkg 软链之后，后面只剩删安装记录。"""
+    key, label = "releases", "发布包目录"
+    path = "、".join(disp(d) for d in RELEASE_DIRS)
+    found = [d for d in RELEASE_DIRS if d.exists() or d.is_symlink()]
+    if not found:
+        return Step(key, label, path, "不存在")
+
+    def how(d: Path) -> str:  # 说的和 remove_path 做的一样：软链只删软链，目录整个删
+        return f"删除软链 {disp(d)}（指向的目录不动）" if d.is_symlink() else f"删除整个目录 {disp(d)}"
+
+    def run() -> None:
+        for d in found:
+            remove_path(d)
+    return Step(key, label, path, "在：" + "、".join(disp(d) for d in found),
+                action="；".join(how(d) for d in found) + "（解开的各版发布包、下到一半的文件）", run=run)
 
 
 def unplan_oncall_env(ctx: Ctx, state: dict) -> Step:
@@ -3346,27 +3813,42 @@ def pruned_state(state: dict, hosts: list) -> dict:
     return out
 
 
+def dep_remove_hint(name: str, path: str) -> str:
+    """drover 替你装过的一样外部依赖怎么手动删。"""
+    if name == "herdr":
+        return f"先 herdr server stop（会结束所有正在跑的会话），再 rm {disp(path)}"
+    if name in AGENT_INSTALL:
+        return AGENT_INSTALL[name]["remove"].format(dir=disp(Path(path).parent))
+    if name == "nvm":
+        return NODE_REMOVE
+    # node：nvm 原来就有，drover 只往里装了一个 Node
+    return f". ~/.nvm/nvm.sh && nvm uninstall {NODE_INSTALL_VERSION}（nvm 原来就有，只删 drover 装的这个 Node）"
+
+
 def deps_kept(state: dict) -> list:
-    """drover 替你装过、--uninstall 不删的外部依赖（你也可能单独用它们；删 herdr 还会断掉正在跑的会话）：名字、路径、手动删法。"""
-    out = []
-    for name, path in (state.get("deps_installed") or {}).items():
-        if name == "herdr":
-            how = f"先 herdr server stop（会结束所有正在跑的会话），再 rm {disp(path)}"
-        elif name in AGENT_INSTALL:
-            how = AGENT_INSTALL[name]["remove"].format(dir=disp(Path(path).parent))
-        elif name == "nvm":
-            how = NODE_REMOVE
-        else:  # node：nvm 原来就有，drover 只往里装了一个 Node
-            how = f". ~/.nvm/nvm.sh && nvm uninstall {NODE_INSTALL_VERSION}（nvm 原来就有，只删 drover 装的这个 Node）"
-        out.append({"name": name, "path": disp(path), "remove": how})
+    """--uninstall 不删的工具（你也可能单独用它们；删 herdr 还会断掉正在跑的会话）：名字、路径、手动删法。drover 替你装过的
+    外部依赖（安装记录里的），加上发布包自带的那份 herdr（unplan_tools 不删它；没用过的那份手动删法只有 rm 那一步）。"""
+    out = [{"name": name, "path": disp(path), "remove": dep_remove_hint(name, path)}
+           for name, path in (state.get("deps_installed") or {}).items()]
+    if os.path.lexists(HERDR_HOME):
+        stop = f"先 {disp(HERDR_LINK)} server stop（会结束所有正在跑的会话），再 " if bundled_herdr_used() else ""
+        out.append({"name": "herdr（drover 自带的那份）", "path": disp(HERDR_HOME),
+                    "remove": f"{stop}rm -rf {disp(HERDR_HOME)}"})
     return out
+
+
+def kept_deps_why(state: dict) -> str:
+    """"没删的工具"那一行括号里的原因。"删 herdr 还会断掉正在跑的会话"只在列出来的 herdr 可能正跑着会话时才说：drover 替你
+    装的那份，或者用过的自带那份（bundled_herdr_used）。"""
+    stops = "herdr" in (state.get("deps_installed") or {}) or bundled_herdr_used()
+    return "你也可能单独用它们" + ("；删 herdr 还会断掉正在跑的会话" if stops else "")
 
 
 def print_kept_deps(state: dict, kept_deps: list, dry_run: bool) -> None:
     """卸载的文字输出里：drover 替你装过、没删的那几样和手动删法；PATH 那一段按记录删了（或 dry-run 里会删）也提一句。"""
     if not kept_deps:
         return
-    print("drover 替你装过、没删的工具（你也可能单独用它们；删 herdr 还会断掉正在跑的会话）。不要了就手动删：")
+    print(f"drover 替你装过、没删的工具（{kept_deps_why(state)}）。不要了就手动删：")
     for d in kept_deps:
         print(f"  {d['name']}（{d['path']}）：{d['remove']}")
     if state.get("path_block"):
@@ -3440,6 +3922,7 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
         steps.append(unplan_tools())
         steps.append(unplan_bin(state))
         steps.append(unplan_pkg(state))
+        steps.append(unplan_releases())
         steps.append(Step("config", "本机配置", disp(CONFIG_FILE), "存在" if CONFIG_FILE.exists() else "不存在",
                           action="保留（重装时沿用；不要了可以手动删）"))
         if STATE_FILE.exists():
@@ -3478,12 +3961,16 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
 
 # ---------------------------------------------------------------- 命令行
 
-USAGE = ("python3 install.py [--host claude|codex|both] [--mode link|copy] [--workspace DIR] [--repo-dir DIR]... "
+USAGE = ("python3 install.py [--host claude|codex|both] [--mode link|copy|release] [--workspace DIR] [--repo-dir DIR]... "
          "[--profile NAME|DIR] [--oncall|--no-oncall] [--install-deps] [--dry-run] [--check] [--uninstall] [--json]")
 
 EPILOG = f"""\
-一键安装：clone 之后在包根目录跑 ./install.sh [同样的参数]。它先检查 macOS / Linux 和 git、python3（3.9+），
-  缺了就给出官方安装命令并停下；都在就把参数原样交给 install.py。
+一键安装，两种形态（入口都是 install.sh：先检查 macOS / Linux 和 git、python3（3.9+），缺了就给出官方安装命令并停下；
+  都在就把参数原样交给 install.py）：
+  发布包（不用 clone）  curl -fsSL https://github.com/fulanto/drover/releases/latest/download/install.sh | sh -s -- [同样的参数]
+                       下最新的发布包、对校验值，解到 ~/.drover/releases/<版本>/，把钉住版本的 herdr 放到
+                       ~/.drover/tools/herdr/<版本>/herdr，再跑包里的 install.py（固定 release 模式）。不用自己装 herdr。
+  git clone            clone 之后在包根目录跑 ./install.sh [同样的参数]（开发 drover、跟 main 的用它；link / copy 模式）。
 
 主工作台（--workspace）：你平时放各个仓库、开主会话的目录，没有默认值，也不给建议值。首次安装（config.json 里还没有
   workspace）不传 --workspace 时：交互终端里问一句（空输入再问；Ctrl-D 退出码 2，Ctrl-C 退出码 130，都是什么都不装）；
@@ -3497,8 +3984,9 @@ EPILOG = f"""\
 系统：这一版完整支持 macOS；Linux 能装，但没有实测；Windows 暂不支持（原生 Windows 上 drover 起不来：用到了只有 Unix 才有的
   文件锁和终端控制），想先试的可以在 WSL2 的 Ubuntu 里按 Linux 的方式装（未实测）。
 
-缺依赖时（一次装齐）：往 ~/.drover 以外装的几样——herdr、选定宿主缺的那个命令行（claude / codex）、接飞书（--oncall）时
-  没有的 Node——共用一次同意：交互终端里正式安装前一句 [Y/n] 问完（列出这次要装的几样，直接回车算同意；答 n 只给命令）；
+缺依赖时（一次装齐）：往 ~/.drover 以外装的几样——herdr（只在从 git clone 装、link / copy 方式时；用发布包装的 herdr 跟着
+  包走，见下面 herdr 那一条，不用 --install-deps）、选定宿主缺的那个命令行（claude / codex）、接飞书（--oncall）时没有的
+  Node——共用一次同意：交互终端里正式安装前一句 [Y/n] 问完（列出这次要装的几样，直接回车算同意；答 n 只给命令）；
   加 --install-deps 不问直接装；非交互（agent 的 shell、管道、CI、--json，drover update 重跑 install 也是）不装、只给命令。
   都是官方安装脚本、都装在家目录、都不用 sudo；dry-run 里每一样写清要跑的命令、装到哪、改不改 shell 配置。
   顺序：这几样和 PATH 放在计划最前面（PATH → herdr → claude / codex → Node），再 drover 自己的各项（最后一项是安装记录）；
@@ -3517,11 +4005,26 @@ EPILOG = f"""\
                        drover 自己的入口目录 ~/.drover/bin 不在 PATH 里时也加进同一段（同一次同意），新开的终端里就能直接敲
                        {START_SHORT}。只缺它时不算提示：完整路径 {START_CMD} 照样能用，非交互重跑（drover update）的
                        退出码不变、也不多出提示，--check 不查它，"下一步"里给完整路径和自己加 PATH 的写法。
+                       用发布包自带的那份 herdr 时，它的软链所在的 ~/.drover/tools/herdr/bin 也进同一段，同样只缺它不算提示，
+                       而且写成加在 PATH 末尾（export PATH="$PATH:…"，别的目录是加在最前）：以后自己装了 herdr，按名字敲到
+                       的是自己那份。没加时"下一步"里的 herdr 写完整路径 ~/.drover/tools/herdr/bin/herdr。
                        交互终端里这次要问的只有这一段（没有要装的）时，问的是"现在加吗"：写明往哪个文件加哪几行、加了以后
                        怎样、不加会怎样
   herdr                drover 用的是命令行版 herdr（官网叫 Herdr TUI，命令 herdr），不是桌面版（Herdr app）：两个互不相通，
                        装了桌面版机器上也没有 herdr 命令。认出机器上有桌面版（或只有它的内核 herdr-core）时，计划里这一项的
-                       现状、"下一步"、--check 的依赖栏会说明，照旧另装命令行版，不动桌面版。
+                       现状、"下一步"、--check 的依赖栏会说明，不动桌面版：从 git clone 装时照旧另装命令行版（官方脚本，见
+                       下面），用发布包装的用包自带的那份。
+                       用哪一份（和 drover CLI 同一个顺序）：PATH 上的 → 官方安装目录里的 → drover 自带的那份（软链
+                       ~/.drover/tools/herdr/bin/herdr）。自己装了 herdr 的机器用自己那份，自带的放着不用、不核对。
+                       发布包、机器上没有自己的 herdr：用包自带的，不跑官方脚本、不用问。入口脚本已经把钉的版本放在
+                       ~/.drover/tools/herdr/<版本>/herdr，这一项只核对（RELEASE.json 里这个系统的 sha256），对得上就建软链
+                       bin/herdr → ../<版本>/herdr（软链已经指向别的版本、那个文件还在就不动，换版本由 {START_SHORT} 在起
+                       Herdr 后台之前做）。不在或对不上（比如手工跑过 herdr update）：把它挪到旁边
+                       （herdr.bak-drover-<时间>，不删），回头调包里的 install.sh --fetch --version <这一版> 重新取，取回来
+                       再核对；还不对、取不回来算这一项失败（退出码 1），提示里写怎么办。--check 只看不取：不在或对不上时
+                       依赖栏 herdr 那一行算缺，装法写重跑 {RERUN_CMD}。RELEASE.json 里没有这个系统的校验值：这一项失败，
+                       不回落到官方脚本。
+                       git clone、没有 herdr：上面那个软链在就用它（只认不核对）；都没有才走官方脚本——
                        官方脚本 curl -fsSL https://herdr.dev/install.sh | sh：装到 ~/.local/bin（或 $HERDR_INSTALL_DIR），
                        脚本本身不改 shell 配置（PATH 见上一条）。装完在同一次运行里接着生成 herdr 技能、装状态 hook。
                        必需项：没装上（或没让装）算这一项失败，其余照装，退出码 1。安装命令失败时这一项的提示里写怎么办
@@ -3544,8 +4047,9 @@ EPILOG = f"""\
   开着就直接接进去。要你自己做的：第一次登录（claude 按浏览器提示，codex 先 codex login）、MCP 之类它不认的弹窗、
   ctrl+b q 离开、下次回来敲同一条命令）。
 
-安装布局（link / copy 只有第一项不同）：
-  ~/.drover/pkg                          包根目录。link：软链到这份 clone；copy：复制一份（排除 .git、__pycache__ 等）
+安装布局（link / copy / release 只有第一项不同）：
+  ~/.drover/pkg                          包根目录。link：软链到这份 clone；copy：复制一份（排除 .git、__pycache__ 等）；
+                                         release：软链到这份发布包（install.sh 解在 ~/.drover/releases/<版本>/）
   ~/.drover/bin/drover                   drover CLI，软链到 ~/.drover/pkg/bin/drover
   ~/.drover/config.json                  workspace、repo_dirs、profile、oncall（--oncall 记 true、--no-oncall 记 false）。首次安装时写入（workspace 见上文）；已有时
                                          不覆盖，除非显式传 --workspace / --repo-dir / --profile / --oncall / --no-oncall（只改传了的那个键，
@@ -3606,6 +4110,9 @@ EPILOG = f"""\
     配上后发一条测试消息。已经配对过的只说一句"飞书已配对"。非交互（agent 帮装、管道、--json）不问，只在"下一步"里
     提示 ~/.drover/bin/drover oncall pair；没接飞书、也没选过的，"下一步"里提示可以加 --oncall
   ~/.claude/commands/、~/.codex/skills/ 下别的命令和技能（包括你自己写的）install 和 --uninstall 都不碰，也不备份。
+  发布包自带的 herdr（只在发布包形态、机器上没有自己的 herdr 时用，见上文"缺依赖时"的 herdr）：
+    ~/.drover/tools/herdr/<版本>/herdr   钉住版本的 herdr 程序，入口脚本放的；install 只核对
+    ~/.drover/tools/herdr/bin/herdr      正在用的那一份：相对软链 → ../<版本>/herdr
   验收工具（默认装；config.json 写 "quality_tools": false 或环境变量 DROVER_QUALITY_TOOLS=0 就不装、验收也不跑）：
     ~/.drover/tools/crapper、dryer       Robert C. Martin 的 crapper（圈复杂度）、dryer（重复代码），0BSD，钉提交：git clone 后切到
                                          钉的提交，用 Python 3.11+ 建 .venv、pip install -e，跑一次 --help。条目验收跑 crapper，
@@ -3617,13 +4124,20 @@ EPILOG = f"""\
                                          连 uv 也没有就用官方脚本装一份到 ~/.drover/tools/bin（UV_NO_MODIFY_PATH=1，不改 shell 配置）
     多大、多久                           本机有 3.11+：两个工具各约 18MB、十几秒。本机没有 3.11+：再加 drover 自己的 Python 和 uv，
                                          全新环境实测 ~/.drover/tools 共 137MB、安装 114 秒（含 pip、uv 的下载，随网速变）
-    装不上（没网、没 Python、pip 失败）只记警告：删掉半截的 .venv，install 退出码不变，验收时报"测不了"；重跑 install 或
-    drover update 会按钉的版本补装。这几项排在计划的最后（安装记录之后，它们不进安装记录；--uninstall 整个删 ~/.drover/tools）。
+    装不上（没网、没 Python、pip 失败）只记警告：删掉半截的 .venv，install 退出码不变，验收时报"测不了"；
+    ~/.drover/bin/drover update 或重跑 {rerun()}会按钉的版本补装。
+    这几项排在计划的最后（安装记录之后，它们不进安装记录；--uninstall 把 ~/.drover/tools 里这几样都删掉）。
 
 --host 不给时自动判断：PATH 里有 claude 命令、或 ~/.claude 存在 → claude；PATH 里有 codex 命令、或 $CODEX_HOME
   （默认 ~/.codex）存在 → codex；都满足就都装。--check 不给 --host 时按安装记录里的宿主查。
---mode 默认 link：clone 留在本地，git pull 就是更新（flow/routing.md 变了要重跑 install 刷新区块）；
-  copy 给不想保留 clone 的人，更新要拉新版本后重跑 install。
+--mode link / copy 是从 git clone 装时的方式（用发布包装的固定是 release，见下）。默认 link：~/.drover/pkg 软链到 clone，
+  clone 留在本地；copy 复制一份副本，给不想保留 clone 的人。更新用 ~/.drover/bin/drover update：config.json 写了
+  "update_channel": "main" 的拉 clone 的上游（只快进，clone 得还在）再重跑 install；没写的是默认的 release 通道，可能把安装
+  换成发布包。
+  release 是发布包（包根有 RELEASE.json，没有 .git）里的 install.py 固定用的，不用传：~/.drover/pkg 软链到这份包，换版本就是
+  把软链换个指向（原子替换，不备份；原来指向的 clone、旧版本目录不动），安装记录的 installed_commit 取 RELEASE.json 的 commit。
+  发布包里传 link / copy、git clone 里传 release 都是参数错误（退出码 2）。从 git clone 装、~/.drover/pkg 原来指向发布包时
+  （改回 git 形态）也是直接换、不备份，~/.drover/releases 留着，这一项的提示里说它可以删。
 --profile 团队 profile（团队规则、编码规范、各仓库的 playbook，见包里的 profiles/README.md）：写名字用包里的
   profiles/<名>/，写路径（带 / 或以 ~ 开头）用那个目录；解析不到目录时直接报错、不写。--profile none 去掉这个键。
   不传时不动已有的 profile。个人覆盖目录（config 的 playbook_dirs）没有参数，手动编辑 config.json。
@@ -3646,11 +4160,15 @@ EPILOG = f"""\
   必需依赖缺失或有项没装对时退出码 1；
   没有 config.json（没装过）时主工作台里的几项报"查不了"、算没装对；
   路由区块过期、copy 副本过期、沙箱设置、主工作台是家目录只算提示。
---uninstall：删指向 drover 的软链（指向别处的不动）、copy 模式的副本、AGENTS.md 里的区块；install 新建的 herdr 技能、
+--uninstall：删指向 drover 的软链（指向别处的不动）、copy 模式的副本、发布包的两个目录（~/.drover/releases、
+  ~/.drover/downloads，整个删）、AGENTS.md 里的区块；install 新建的 herdr 技能、
   CLAUDE.md（内容没改过时）一并删；~/.drover/bin 删完是空目录时一并删；权限规则只删安装记录里 install 加的那几条，
   原来就有的不删；cd+git 拦截 hook、主会话登记 hook、读新规则 hook 也只删安装记录里的那一项（别的 hook 不动，PreToolUse、
   SessionStart、UserPromptSubmit、hooks 撤空了就去掉）。飞书 oncall：删 drover.env；插件只在安装记录里记着是 drover 装的才
-  herdr plugin uninstall，原来就有的不动；插件的 .env（飞书配对）不删。验收工具：删整个 ~/.drover/tools。
+  herdr plugin uninstall，原来就有的不动；插件的 .env（飞书配对）不删。验收工具：删 ~/.drover/tools 里除 herdr/ 以外的。
+  发布包自带的 herdr（~/.drover/tools/herdr）留着：删了会断掉正在跑的会话，和 drover 替你装过的 herdr、claude / codex 一样
+  列在"没删的工具"里，附手动删法（先 ~/.drover/tools/herdr/bin/herdr server stop，再 rm -rf ~/.drover/tools/herdr；一直用自己
+  的 herdr、自带那份没用过——软链不在——时只有 rm 那一步，也不说会断掉会话）。
   主工作台按安装记录和 config.json 找，都没有时不碰任何主工作台。保留：~/.drover/config.json、
   任务记录 ~/.drover/<slug>/、worktree、herdr 的 agent 状态 hook。.bak-drover-* 备份不自动还原，只列出来。
   drover 替你装过的 herdr、claude / codex、nvm / Node 不删（你也可能单独用它们，删 herdr 还会断掉正在跑的会话），
@@ -3667,7 +4185,9 @@ def build_parser() -> argparse.ArgumentParser:
                     "只用 python3 标准库。")
     p.add_argument("--host", choices=["claude", "codex", "both"],
                    help="装到哪个宿主；不给时按本机装了什么自动判断（规则见下文）")
-    p.add_argument("--mode", choices=["link", "copy"], help="link（默认）：软链到这份 clone；copy：复制一份")
+    p.add_argument("--mode", choices=["link", "copy", "release"],
+                   help="git clone 里：link（默认）软链到这份 clone，copy 复制一份。发布包（包根有 RELEASE.json）里固定是 "
+                        "release（软链到这份包），不用传")
     p.add_argument("--workspace", metavar="DIR",
                    help="主工作台目录（你平时放各个仓库、开主会话的目录；主会话和编排者的工作目录，也是可信仓库根目录）。"
                         "没有默认值，不能是家目录或它的上级目录：首次安装不传时，交互终端里会问你，非交互时退出码 2；"
@@ -3677,8 +4197,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--profile", metavar="NAME|DIR",
                    help="团队 profile：名字用包里的 profiles/<名>/，路径用那个目录；none 去掉。不传时不动已有配置")
     p.add_argument("--install-deps", action="store_true",
-                   help="缺的外部依赖（herdr、选定宿主的 claude / codex 命令、接飞书时的 Node）不问、直接用官方安装脚本装；"
-                        "只对安装有效。不带时交互终端里一句 [Y/n] 问完，非交互只给命令")
+                   help="缺的外部依赖（选定宿主的 claude / codex 命令、接飞书时的 Node；从 git clone 装时还有 herdr，用发布包"
+                        "装的 herdr 跟着包走、不看这个参数）不问、直接用官方安装脚本装；只对安装有效。不带时交互终端里一句 [Y/n] "
+                        "问完，非交互只给命令")
     oncall = p.add_mutually_exclusive_group()
     oncall.add_argument("--oncall", action="store_true",
                         help="接飞书 oncall（选装）：从 GitHub 装 herdr-oncall 插件（要 Node 18+）、写 drover.env，终端里装完引导扫码"
