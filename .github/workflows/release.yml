@@ -1,0 +1,55 @@
+# 发版：推 v* 的 tag → 打包（scripts/pack.py）→ 建 Release、传附件、发布。
+# 推 tag 触发时用的是 tag 指向的那个提交里的这份配置，所以 tag 要打在已经带着它的提交上；
+# 一次推的 tag 不要超过三个（超过了 GitHub 不触发），不要 git push --tags。
+name: release
+
+on:
+  push:
+    tags: ['v*']  # vfoo 这样的名字也会进来，scripts/pack.py 只认 vX.Y.Z 和 vX.Y.Z-后缀，不合规的在建 Release 之前就失败
+
+permissions:
+  contents: write  # 建 Release、传附件要它；没写的权限都是 none
+
+jobs:
+  release:
+    # 写死 24.04：python3、git、gh、curl 在它的镜像清单里核对过；ubuntu-latest 现在指 26.04，那份清单没查
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # RELEASE.json 的 history 要全部 tag 和提交
+
+      - name: 打包（从 herdr 官方发布页取四个文件，对 third_party/herdr/pin.json 的校验值）
+        run: python3 scripts/pack.py --version "$GITHUB_REF_NAME" --out dist
+
+      - name: 建 Release、传附件、发布
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        # 带后缀的 tag（名字里有 -）是预发布版，不设为最新；正式版明确设为最新，发布后匿名取一次 latest 的 VERSION 核对。
+        # gh release create 带附件时自己先建草稿、传完再发布。tag 名只经环境变量进脚本，不拼进命令文本。
+        run: |
+          set -eu
+          notes="drover $GITHUB_REF_NAME。安装和更新见仓库的 README。"
+          case "$GITHUB_REF_NAME" in
+            *-*)
+              gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "$GITHUB_REF_NAME" --notes "$notes" \
+                --prerelease --latest=false
+              ;;
+            *)
+              gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "$GITHUB_REF_NAME" --notes "$notes" \
+                --latest
+              url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/latest/download/VERSION"
+              for attempt in 1 2 3 4 5 6; do
+                got="$(curl -fsSL "$url" | head -n 1)" || got=""
+                if [ "$got" = "version=$GITHUB_REF_NAME" ]; then
+                  echo "latest 已经是 $GITHUB_REF_NAME（第 $attempt 次取到）"
+                  exit 0
+                fi
+                sleep 10
+              done
+              echo "发布了 $GITHUB_REF_NAME，但 $url 的第一行是 \"$got\"，不是 version=$GITHUB_REF_NAME（取了 6 次，每次隔 10 秒）" >&2
+              exit 1
+              ;;
+          esac
