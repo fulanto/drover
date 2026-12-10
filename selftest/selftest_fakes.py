@@ -20,7 +20,14 @@
     state["worktree_root"] 下；list 带 open_workspace_id（记录里 closed 为真时是 null）；remove --workspace W [--force]
     真的 `git worktree remove [--force]`（有改动不带 --force 会被 git 拒，同真的 herdr），删掉记录、关掉 workspace_id 是 W
     的 agent，W 记进 state["removed_workspaces"]
-  - pane list：返回固定的假 ID；workspace list：state["workspaces"]（默认空列表）；status：server 在运行
+  - pane list：返回固定的假 ID，state["pane_info"][pane] 里写的（cwd、workspace_id、agent）并进那一条；workspace list：
+    state["workspaces"]（默认空列表）；status：server 在运行
+  - server 没开（drover start 用）：state["server"] = "stopped" 时 status 报 not running，别的命令都报 server_not_running
+    （同真的 herdr）。裸 herdr（不带参数）每次往 state["attaches"] 记一条 {cwd, tty, size, started_server}：server 没开就
+    把它开起来（state["on_server_start"] 并进 state：恢复出来的 workspace / pane / agent），然后像真的界面进程一样开着，
+    到终端关掉才退出；state["server_start_fail"] 为真时开不起来、退出码 1。server 开着时打印一行 FAKE-HERDR-UI 就退出。
+  - workspace create [--cwd D] [--label L] [--focus|--no-focus]：workspaces 里加一个（没给 label 用目录名），根 pane 是一个
+    shell，参数记进 state["workspace_creates"]；agent focus <名字或 pane> / workspace focus <id>：记进 state["focus"]
   - pane read <pane>：打印 state["pane_output"][pane]（pane 里最近的输出，没设就是空的）
   - 按 pane 登记的 agent（main-register 用）：state["panes"][pane_id] = {name（没有 = 没名字）, workspace_id, agent,
     session（agent_session.value，没有就不输出）, present（False = herdr 里还没有这个 agent）, pending（每次 agent get
@@ -49,7 +56,10 @@
     plugin config-dir ID：建 state["plugin_config_dir"] 并打印它（和真的一样会建目录）
   - 起 agent（agent-start / orch-start 用）：agent start <名> --pane P -- <参数> 把 state["starting"][名] 挪进 agents
     （记下 pane_id 和 args，starting 里没有就报错；--kind claude 的没写 session 时给一个 fake-session-<名>（装了状态 hook 的
-    样子），写 session: "" 就是没有；P 从 state["shells"] 里拿掉；返回里带 agent list 那些字段）；agent send-keys <名> <键> 把键记进这个 agent 的 keys，按到现在的整串
+    样子），写 session: "" 就是没有；P 从 state["shells"] 里拿掉；返回里带 agent list 那些字段）。慢启动（drover start 用）：
+    spec 里 takes: N 是等 N 秒才返回；有 times_out 是等到上限程序也没起来——报 timeout（同真的 herdr：名字不留、敲进去的
+    启动命令不管），值是 {pgid, procs} 时那条命令还在 P 里跑（记进 state["pane_procs"][P]），值是 null 时 P 已经回到 shell；
+    agent send-keys <名> <键> 把键记进这个 agent 的 keys，按到现在的整串
     （空格连起来，如 "down enter"）命中 on_keys 里的键时把对应的值合进 agent（换 screen / status；gone 为真表示 agent 退出了，
     删掉）；agent wait 直接返回当前状态；agent prompt <名> <文字> 记进 state["prompts"]、agent 变 working——agent 里
     stall_prompts: N 时接下来 N 次不提交：文字记进这个 agent 的 pending_input（留在输入框里的样子）、报
@@ -92,6 +102,7 @@ FAKE_HERDR = r'''#!{python}
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -127,6 +138,39 @@ def opt(name, default=None):
     return default
 
 
+def attach_ui():
+    """裸 herdr：server 没开先开，再接界面。"""
+    tty = sys.stdin.isatty() and sys.stdout.isatty()
+    attach = {"cwd": os.getcwd(), "tty": tty, "size": list(os.get_terminal_size(sys.stdout.fileno())) if tty else None,
+              "started_server": state.get("server", "running") != "running" and not state.get("server_start_fail")}
+    state.setdefault("attaches", []).append(attach)
+    if state.get("server", "running") == "running":
+        save()
+        print("FAKE-HERDR-UI focus=%s" % state.get("focus"))
+        sys.exit(0)
+    if not attach["started_server"]:
+        save()
+        print("fake herdr: server failed to start", file=sys.stderr)
+        sys.exit(1)
+    state["server"] = "running"
+    state.update(state.pop("on_server_start", {}))
+    save()
+    signal.alarm(30)  # 没人关终端也不一直挂着
+    try:
+        while sys.stdin.buffer.read(1):
+            pass
+    except OSError:
+        pass
+    sys.exit(0)
+
+
+if not args:
+    attach_ui()
+if state.get("server", "running") != "running":
+    if args == ["status"]:
+        print("server:\n  status: not running")
+        sys.exit(0)
+    fail("server_not_running", "no herdr server is running at fake/herdr.sock; run `herdr` to start or attach it")
 agents = state.setdefault("agents", {})
 worktrees = state.setdefault("worktrees", [])
 panes = state.setdefault("panes", {})
@@ -274,6 +318,12 @@ if cmd == ["agent", "start"]:
     spec = state.get("starting", {}).pop(name, None)
     if spec is None:
         fail("agent_start_failed", "fake herdr: nothing in state.starting for " + name)
+    time.sleep(spec.pop("takes", 0))
+    if "times_out" in spec:
+        if spec["times_out"]:
+            state.setdefault("pane_procs", {})[opt("--pane")] = spec["times_out"]
+        save()
+        fail("timeout", "timed out waiting for agent startup")
     agents[name] = dict(spec, pane_id=opt("--pane"), args=args[args.index("--") + 1:] if "--" in args else [])
     if opt("--kind") == "claude":  # 装了状态 hook 的 claude 一开始会话 herdr 就有会话 ID；没装的样子：spec 里写 session: ""
         agents[name].setdefault("session", "fake-session-" + name)
@@ -378,7 +428,7 @@ if cmd == ["worktree", "open"]:
             ok({"workspace": {"workspace_id": w["workspace_id"], "label": w["label"]}, "worktree": w})
     fail("worktree_not_found", "fake herdr: no such worktree")
 if cmd == ["pane", "list"] and opt("--workspace") is None:
-    ok({"panes": [{"pane_id": p} for p in dict.fromkeys(
+    ok({"panes": [dict(state.get("pane_info", {}).get(p, {}), pane_id=p) for p in dict.fromkeys(
         [*panes, *shells, *[a["pane_id"] for a in agents.values() if a.get("pane_id")]])], "type": "pane_list"})
 if cmd == ["pane", "list"]:
     ok({"panes": [{"pane_id": "%s:p1" % opt("--workspace"), "workspace_id": opt("--workspace")}]})
@@ -486,6 +536,30 @@ if cmd == ["pane", "close"]:
     ok({"type": "ok"})
 if cmd == ["workspace", "list"]:
     ok({"workspaces": state.get("workspaces", [])})
+if cmd == ["workspace", "create"]:
+    spaces = state.setdefault("workspaces", [])
+    ws = "w%d" % (100 + len(spaces))
+    cwd = opt("--cwd", os.getcwd())
+    space = {"workspace_id": ws, "label": opt("--label") or os.path.basename(cwd), "focused": "--focus" in args}
+    spaces.append(space)
+    shells.append(ws + ":p1")
+    state.setdefault("pane_info", {})[ws + ":p1"] = {"cwd": cwd, "workspace_id": ws}
+    state.setdefault("workspace_creates", []).append(args[2:])
+    if space["focused"]:
+        state["focus"] = ws
+    save()
+    ok({"workspace": space, "tab": {"tab_id": ws + ":t1"}, "root_pane": {"pane_id": ws + ":p1"},
+        "type": "workspace_created"})
+if cmd == ["agent", "focus"]:
+    if len(args) < 3 or (args[2] not in agents and not find_pane(args[2])):
+        fail("agent_not_found", "agent target %s not found" % " ".join(args[2:]))
+    state["focus"] = args[2]
+    save()
+    ok({"type": "agent_focused"})
+if cmd == ["workspace", "focus"] and len(args) > 2:
+    state["focus"] = args[2]
+    save()
+    ok({"type": "workspace_focused"})
 if args == ["status"]:  # preflight 只看 server 的 status 行
     print("server:\n  status: running")
     sys.exit(0)

@@ -82,12 +82,14 @@ import hashlib
 import itertools
 import json
 import os
+import pty
 import re
 import select
 import shlex
 import shutil
 import signal
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -856,6 +858,14 @@ def cmd_playbook_text(a: argparse.Namespace) -> int:
 
 # ---------------------------------------------------------------- preflight
 
+def herdr_server_status() -> tuple[str, str]:
+    """(herdr status 里 server 那一段 status 行的第一个词, 整段输出)：开着是 running，没开是 not（实测 herdr 0.9.5 写的是
+    "status: not running"，退出码 0），认不出是 unknown。server 没开时只有这条命令不报错，别的都报 server_not_running。"""
+    p = run(["herdr", "status"], timeout=30)
+    m = re.search(r"^server:\s*\n\s+status:\s*(\S+)", p.stdout, re.M)
+    return (m.group(1) if m else "unknown"), p.stdout
+
+
 def config_info() -> dict:
     """本机配置的情况（preflight 报出来）：有没有 config.json、主工作台和按名字找仓库的目录。
     没配置主工作台时带 warning（只是提示，不让 preflight 失败：orch-start 会单独报错）。"""
@@ -872,11 +882,9 @@ def cmd_preflight(a: argparse.Namespace) -> dict:
         raise DroverError(outside_herdr("不在 Herdr 中（HERDR_ENV 不是 1），无法派发。请在 Herdr 管理的 pane 里运行。"))
     if not shutil.which("herdr"):
         raise DroverError("找不到 herdr 命令")
-    p = run(["herdr", "status"], timeout=30)
-    m = re.search(r"^server:\s*\n\s+status:\s*(\S+)", p.stdout, re.M)
-    server_status = m.group(1) if m else "unknown"
+    server_status, output = herdr_server_status()
     if server_status != "running":
-        raise DroverError("herdr server 没在运行", server_status=server_status, output=tail(p.stdout))
+        raise DroverError("herdr server 没在运行", server_status=server_status, output=tail(output))
     tools = ["git", "jq", "uv", "bun", "pnpm", "npm", "yarn", "code-review-graph", "claude", "codex"]
     return {
         "ok": True,
@@ -3542,25 +3550,42 @@ ORCH_HOSTS = {
 }
 
 
-def orch_workspace(dry_run: bool) -> tuple[Optional[str], Optional[str], list]:
-    """找到或新建编排者的 workspace（label orch）。返回 (workspace_id, 新建时的根 pane, 计划执行的命令)。"""
+def workspace_by_label(label: str) -> Optional[str]:
+    """herdr 里 label 是这个的 workspace 的 ID，没有是 None。"""
     ok, res = herdr(["workspace", "list"], timeout=30)
     if not ok:
         raise DroverError("herdr workspace list 失败", error=res)
-    for ws in res.get("workspaces", []):
-        if ws.get("label") == ORCH_WORKSPACE_LABEL:
-            return ws.get("workspace_id"), None, []
-    cmd = ["workspace", "create", "--cwd", str(ORCH_CWD), "--label", ORCH_WORKSPACE_LABEL, "--no-focus"]
-    if dry_run:
-        return None, None, ["herdr " + shlex.join(cmd)]
+    return next((ws.get("workspace_id") for ws in res.get("workspaces", []) if ws.get("label") == label), None)
+
+
+def workspace_create_cmd(cwd: Path, label: Optional[str] = None, focus: bool = False) -> list:
+    """新建 workspace 的 herdr 命令。不给 label 时 herdr 用目录名；focus 是建完把 herdr 的焦点放过去。"""
+    return ["workspace", "create", "--cwd", str(cwd), *(["--label", label] if label else []),
+            "--focus" if focus else "--no-focus"]
+
+
+def create_workspace(cmd: list) -> tuple[str, str, Optional[str]]:
+    """执行 workspace_create_cmd 的命令，返回 (workspace_id, 根 pane, 第一个 tab)。编排者的 orch workspace、drover start
+    给主会话建的 workspace 都从这里建。"""
     ok, res = herdr(cmd)
     if not ok:
         raise DroverError("herdr workspace create 失败", error=res)
     ws_id = (res.get("workspace") or {}).get("workspace_id")
     root_pane = (res.get("root_pane") or {}).get("pane_id")
-    tab_id = (res.get("tab") or {}).get("tab_id")
     if not ws_id or not root_pane:
         raise DroverError("herdr workspace create 返回里缺 workspace_id 或 root_pane", result=res)
+    return ws_id, root_pane, (res.get("tab") or {}).get("tab_id")
+
+
+def orch_workspace(dry_run: bool) -> tuple[Optional[str], Optional[str], list]:
+    """找到或新建编排者的 workspace（label orch）。返回 (workspace_id, 新建时的根 pane, 计划执行的命令)。"""
+    found = workspace_by_label(ORCH_WORKSPACE_LABEL)
+    if found:
+        return found, None, []
+    cmd = workspace_create_cmd(ORCH_CWD, ORCH_WORKSPACE_LABEL)
+    if dry_run:
+        return None, None, ["herdr " + shlex.join(cmd)]
+    ws_id, root_pane, tab_id = create_workspace(cmd)
     return ws_id, root_pane, [tab_id] if tab_id else []
 
 
@@ -4358,6 +4383,406 @@ def cmd_main_register_hook(a: argparse.Namespace) -> int:
             board_tab_background()
     except BaseException:  # noqa: BLE001 —— hook 里任何失败（含 herdr 超时、找不到命令、Ctrl-C）都只能静默放过
         pass
+    return 0
+
+
+# ---------------------------------------------------------------- start（从普通终端开主会话 / 回到主会话）
+
+# drover start：用户在普通终端里敲这一条，就坐到主会话里。以前这几步都靠文档教人手敲：输入 herdr、关掉首次启动的两个框、
+# cd 到主工作台、启动 claude / codex。做的事按顺序：
+#   1. 这台机器还没有 herdr 配置文件：建一个只写 onboarding = false 的（skip_herdr_onboarding）；
+#   2. herdr 的后台 server 没开：开起来（start_herdr_server）；
+#   3. 找主会话（main_session_agent），没有就在主工作台起一个（launch_main_session）；起 claude 还是 codex 见 main_kind：
+#      两个都装了、没带 --kind 时问敲命令的人，程序不替他选；
+#   4. 把 herdr 的焦点放到主会话上（focus_main_session），把自己换成 herdr 接进界面。
+# 已经在 Herdr 的 pane 里敲：做第 3、4 步的前一半，不接界面（界面里再接一层界面没法用），说明主会话在哪。
+# 以下"实测"都是 herdr 0.9.5、Claude Code 2.1.341、macOS，在隔离的 herdr 环境里做的。
+#
+# 一次启动从敲进 pane 到出结果，中间可以很久（机器忙、shell 的启动脚本慢、claude 外面包了一层慢的东西），这段时间谁记得
+# "那个 pane 里有一次没出结果的启动"：
+#   - herdr 记到 agent start 的 --timeout 为止：这之前 agent list 里有一条叫 drover、launch_pending 的，再敲 drover start
+#     按名字就认到它；到点 herdr 把名字清掉，敲进去的启动命令原样留在 pane 里——还在排队的照样排队，还在跑的照样跑（实测；
+#     herdr src/terminal/state.rs 的 reconcile_managed_agent_at）。所以超时只说明 herdr 不等了，不说明没起来。
+#   - 之后由 MAIN_LAUNCH_FILE 记着敲在哪个 pane。那个 pane 的前台还不是 shell 自己，就是命令还没出结果（launch_running）：
+#     不往里再敲，也不另起一个。实测不记的话：前台是别的进程时 drover start 会另建一个 workspace 再起一个；前台是 shell
+#     自己（启动脚本在进程内慢，命令排着队）时 herdr 会把启动命令再敲一遍。
+# 分不出来的一种：过了 --timeout、前台是 shell 自己——可能是命令跑完了（命令不存在），也可能 shell 还没读到它。按跑完算
+# （说没起来；再敲一次会在那个 pane 里重起）：shell 两分钟还没读到输入的，重起一次的代价小于永远不让重起。
+
+# herdr 第一次启动（配置文件里没写 onboarding）会先弹欢迎框、再弹设置框，实测只写这一行就都不弹。
+HERDR_FIRST_RUN_CONFIG = "onboarding = false\n"
+# 等裸 herdr 把后台 server 起好的上限（秒）：herdr 自己等 15 秒（src/server/autodetect.rs 的 SERVER_READY_TIMEOUT），实测 0.3 秒内。
+HERDR_SERVER_WAIT = 20
+# 起 server 用的那个界面进程，假终端关掉后等它退出的上限（秒）：实测 0.3 秒内、退出码 0。
+HERDR_CLIENT_EXIT_WAIT = 5
+# 等主会话起来的时候隔多久（秒）对用户说一句还在等：用户对着的是还没接进界面的终端。
+MAIN_WAIT_NOTICE = 10
+# 主会话的启动命令敲在哪个 pane（{pane_id, workspace_id}）：敲之前记，出了结果或者找到了主会话就删。
+MAIN_LAUNCH_FILE = STATE_HOME / "main-launch.json"
+MAIN_STILL_STARTING = ("主会话的程序还没起来，启动命令还在那个 pane 里跑（机器忙，或者 shell、程序自己启动慢）：进去等它，"
+                       "起来了它就是主会话；不想等就在里面按 Ctrl-C 结束它，再敲一次这条命令")
+# 问用户起哪个、等他答的时候主会话已经有了（别的终端起的）：答完不起第二个，接进去之前说这一句。
+MAIN_CAME_UP_WHILE_ASKING = "等你选的这段时间里主会话已经有了（别处起的），这次没有再起，接回那一个"
+# 主工作台目录里现成的 pane 回到 shell 的等待上限（秒）：刚建出来的 pane，shell 还在跑启动脚本，前台一时不是它自己。
+MAIN_PANE_WAIT = 5
+
+
+def herdr_config_file() -> Path:
+    """herdr 读的配置文件，和 herdr 自己的算法一样（src/config/io.rs 的 config_path / config_dir）：HERDR_CONFIG_PATH，
+    没有就是 $XDG_CONFIG_HOME/herdr/config.toml，再没有是 ~/.config/herdr/config.toml。"""
+    explicit = os.environ.get("HERDR_CONFIG_PATH")
+    if explicit:
+        return Path(explicit)
+    base = os.environ.get("XDG_CONFIG_HOME")
+    return (Path(base) if base is not None else HOME / ".config") / "herdr" / "config.toml"
+
+
+def skip_herdr_onboarding() -> None:
+    """还没有 herdr 配置文件时建一个只有 HERDR_FIRST_RUN_CONFIG 的：敲 drover start 的人不该先学怎么关 herdr 首次启动的
+    两个框。已经有配置文件（哪怕里面没写 onboarding）一个字都不动。建不了（目录不可写）不拦着启动，只是框照旧会弹。"""
+    path = herdr_config_file()
+    with contextlib.suppress(OSError):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "x") as f:  # "x"：已经有了就不写（FileExistsError 是 OSError）
+            f.write(HERDR_FIRST_RUN_CONFIG)
+
+
+def read_pty(fd: int, seen: bytearray) -> bool:
+    """把假终端里攒着的输出读进 seen（不读的话对面写满缓冲会卡住）。对面还开着返回 True，已经退出返回 False。"""
+    while True:
+        try:
+            chunk = os.read(fd, 65536)
+        except BlockingIOError:
+            return True
+        except OSError:  # Linux：对面关了是 EIO
+            return False
+        if not chunk:  # macOS：对面关了读到空
+            return False
+        seen += chunk
+
+
+def reap(pid: int, wait: float) -> None:
+    """等子进程退出，最多 wait 秒；到时还在就结束它。"""
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        if os.waitpid(pid, os.WNOHANG)[0]:
+            return
+        time.sleep(0.05)
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGTERM)
+    os.waitpid(pid, 0)
+
+
+def start_herdr_server() -> None:
+    """herdr 的后台 server 没开时把它开起来：在一个假终端里跑一次裸 herdr（当前目录是主工作台、尺寸取真实终端的），等
+    herdr status 报 running 就关掉假终端，那个界面进程退出，server 留着。
+    为什么不直接跑 herdr server：macOS 上裸 herdr 起 server 走的是另一条路——交给 launchd 的用户图形域（交不成才直接起），
+    并切到按用户的系统服务上下文（herdr src/platform/mod.rs 的 launch_server_daemon_command、src/platform/macos/
+    launchd_spawn.rs 开头的说明：从终端里直接起的进程留在终端 App 名下，终端 App 退出时 server 和所有 pane 一起被杀）；显式的
+    herdr server 保留调用者的上下文（实测 pane 里 launchctl managername：裸 herdr 起的是 Background，显式起的是 Aqua）。
+    用户以前就是敲裸 herdr 的，这里让 server 的来历和那时一样。裸 herdr 还会在没有恢复出任何 workspace 时，用当前目录建
+    第一个 workspace（HERDR_STARTUP_CWD），主会话正好起在里面。
+    为什么要假终端：裸 herdr 起完 server 接着就接界面，而主会话要在接界面之前起好、出了问题要能先说一句。实测假终端关掉后
+    界面进程退出码 0、server 不受影响。"""
+    size = os.get_terminal_size(sys.stdout.fileno())
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", size.lines, size.columns, 0, 0))
+            os.chdir(TRUSTED_ROOT)
+            os.execvp("herdr", ["herdr"])
+        finally:
+            os._exit(127)
+    os.set_blocking(fd, False)
+    seen = bytearray()
+    deadline = time.time() + HERDR_SERVER_WAIT
+    try:
+        while True:
+            client_open = read_pty(fd, seen)
+            status = herdr_server_status()[0]
+            if status == "running" or not client_open or time.time() >= deadline:
+                break
+            time.sleep(0.2)
+    finally:
+        os.close(fd)
+        reap(pid, HERDR_CLIENT_EXIT_WAIT)
+    if status != "running":
+        raise DroverError("herdr 的后台 server 没起来：在终端里敲一次 herdr 看它报什么", server_status=status,
+                          output=tail(ANSI_RE.sub("", seen.decode("utf-8", "replace"))))
+
+
+def in_main_workspace(item: dict, orch_ws: Optional[str]) -> bool:
+    """herdr agent list / pane list 的一条在不在主工作台目录里（in_workspace，前台进程的目录优先），又不在编排者的 orch
+    workspace 里（那里的目录也是主工作台）。orch_ws 是 orch workspace 的 ID，没有这个 workspace 是 None。"""
+    return ((orch_ws is None or item.get("workspace_id") != orch_ws)
+            and in_workspace(item.get("foreground_cwd") or item.get("cwd")))
+
+
+def main_session_agent(agents: list, orch_ws: Optional[str]) -> Optional[dict]:
+    """herdr 里现在的主会话（agents 是 herdr agent list 的）：叫 drover 的那个。没有的话，是主工作台目录里没名字、不在 orch
+    workspace 的 claude / codex（判据同 board_reregister）：用户手敲起来、由 hook 改名的主会话，herdr 重启后会被续上，但名字
+    不恢复（实测：agent start 起的名字恢复，改名得来的不恢复），这时再起一个就成了两个；它续上后 hook / 看板会重新登记。
+    这样的有几个时取 main-session.json 记的那个 pane，没记就取第一个。都没有返回 None。"""
+    named = next((x for x in agents if x.get("name") == MAIN_AGENT_NAME), None)
+    if named:
+        return named
+    recorded = read_json_dict(MAIN_SESSION_FILE).get("pane_id")
+    unnamed = [x for x in agents if not x.get("name") and x.get("agent") in HOST_KINDS and x.get("pane_id")
+               and in_main_workspace(x, orch_ws)]
+    return min(unnamed, key=lambda x: x["pane_id"] != recorded, default=None)
+
+
+def wait_at_shell(panes: list, wait: float) -> Optional[dict]:
+    """panes（herdr pane list 的条目）里第一个回到了 shell 的（at_shell）；都没有就每半秒再看，最多等 wait 秒，还没有返回 None。"""
+    deadline = time.time() + wait
+    while panes:
+        for pane in panes:
+            if at_shell(pane_processes(pane["pane_id"]) or {}):
+                return pane
+        if time.time() >= deadline:
+            break
+        time.sleep(0.5)
+    return None
+
+
+def main_workspace_shell(orch_ws: Optional[str]) -> Optional[dict]:
+    """主工作台目录里一个现成的、能起主会话的 pane（herdr pane list 的那一条）：不在 orch workspace、里面没有 agent、回到了
+    shell。裸 herdr 起 server 时建的第一个 workspace 就是这样的；刚建出来 shell 还在跑启动脚本，前台一时不是它自己，所以
+    最多等 MAIN_PANE_WAIT 秒。一直没有（没有这样的 pane，或者里面正跑着别的）返回 None。"""
+    ok, res = herdr(["pane", "list"], timeout=30)
+    if not ok:
+        raise DroverError("herdr pane list 失败", error=res)
+    panes = [p for p in res.get("panes", []) if p.get("pane_id") and not p.get("agent") and in_main_workspace(p, orch_ws)]
+    return wait_at_shell(panes, MAIN_PANE_WAIT)
+
+
+MAIN_KIND_NAMES = {"claude": "Claude Code", "codex": "Codex"}
+
+
+def main_kind_choice(answer: str, hosts: list) -> Optional[str]:
+    """用户答的是 hosts 里的第几项（从 1 数）就是那一项；别的（空的、不是数字、不在范围里）是 None。"""
+    return {str(i): host for i, host in enumerate(hosts, 1)}.get(answer.strip())
+
+
+def ask_main_kind(hosts: list) -> str:
+    """装了不止一个宿主时，在终端里问敲命令的人主会话起哪个：按 hosts 的顺序列出来，答第几项。没有默认项——直接回车、
+    认不出的输入都重新问。问不了（输入或输出不是终端：agent 在 pane 里用工具跑、重定向、管道）和不答（Ctrl-C、输入结束）
+    都抛 DroverError：起哪个由人定，程序不替他选。"""
+    names = " 和 ".join(MAIN_KIND_NAMES[h] for h in hosts)
+    flags = " 或 ".join(f"--kind {h}" for h in hosts)
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise DroverError(f"{names} 都装了，主会话起哪个由用户定，程序不替他选；现在的输入或输出不是终端，没法问："
+                          f"问清楚用户要哪个，带上 {flags} 再敲一次")
+    print(f"{names} 都装了，主会话起哪个？", flush=True)
+    for number, host in enumerate(hosts, 1):
+        print(f"  {number}. {MAIN_KIND_NAMES[host]}", flush=True)
+    numbers = " 或 ".join(str(number) for number in range(1, len(hosts) + 1))
+    while True:
+        try:  # 提示也放在里面：打完提示到开始读之间按的 Ctrl-C 一样算不答
+            print(f"输入 {numbers} 后回车：", end="", flush=True)
+            answer = sys.stdin.readline()
+        except KeyboardInterrupt:
+            answer = ""
+        if not answer:  # 输入结束（行首的 Ctrl-D）读到的是空串；直接回车读到的是 "\n"
+            print(flush=True)
+            raise DroverError(f"没选起哪个，主会话没起：要起就再敲一次这条命令，或者带上 {flags}")
+        kind = main_kind_choice(answer, hosts)
+        if kind:
+            return kind
+
+
+def main_kind(asked: Optional[str]) -> tuple:
+    """新起的主会话用 claude 还是 codex，和为了定它是不是等过用户：(kind, 等过没有)。--kind 指定的；没指定时，安装记录里
+    只有一个宿主就是它，不止一个由敲命令的人定（ask_main_kind，只有这种等过）。只在确定要新起主会话时调
+    （open_main_session）：已经有主会话、上一次启动还没出结果的都问不到。"""
+    if asked:
+        return asked, False
+    hosts = installed_hosts(read_json_dict(INSTALL_STATE_FILE))
+    if not hosts:
+        raise DroverError(f"安装记录（{home_path(INSTALL_STATE_FILE)}）里没写装的是 claude 还是 codex："
+                          "加 --kind claude 或 --kind codex 指定主会话用哪个")
+    if len(hosts) == 1:
+        return hosts[0], False
+    return ask_main_kind(hosts), True
+
+
+def main_agent_args(kind: str) -> list:
+    """起主会话的参数。claude 不带（和用户手敲 claude 一样，模型用它自己的默认）；codex 带 -s danger-full-access（主会话要
+    能写 ~/.drover、调 herdr，安装说明里一直让这么起）和 CODEX_BASE_ARGS。"""
+    return ["-s", "danger-full-access", *CODEX_BASE_ARGS] if kind == "codex" else []
+
+
+def main_start_note(kind: str, result: dict) -> Optional[str]:
+    """主会话没有起到"可以直接说话"时，接进界面之前对用户说的那句话（result 是 start_main_agent 的返回）；起好了是 None。
+    Claude Code 起好的标志是会话开始了（有 session_id）：没登录时 herdr 也报 idle（实测，停在选主题 / 登录的界面上），只是
+    一直没有会话。"""
+    if result.get("ok"):
+        if kind != "claude" or result.get("session_id"):
+            return None
+        return "主会话起来了，但对话还没开始：多半停在第一次登录、选主题或 MCP 确认的界面上，进去照屏幕上的提示操作"
+    if result.get("status") == "starting":
+        return MAIN_STILL_STARTING
+    if result.get("status") == "failed":
+        return (f"主会话没起来（{result['error']}）：进去看那个 pane 里是什么情况，处理好后在里面再敲一次 "
+                f"{DROVER_CMD} start")
+    if result.get("status") == "gone":
+        return "主会话的程序启动后又退出了：进去看它留在屏幕上的报错"
+    return "主会话停在一个要你操作的界面上（多半是第一次登录或 MCP 确认）：进去照屏幕上的提示操作"
+
+
+def launch_running(pane_id: str) -> bool:
+    """敲进这个 pane 的启动命令还没出结果：pane 还在，前台不是 shell 自己（命令还在跑；程序起来了、herdr 还没认出它的那
+    一会儿也是这样）。"""
+    info = pane_processes(pane_id)
+    return info is not None and not at_shell(info)
+
+
+def announce_waiting(stop: threading.Event) -> None:
+    waited = 0
+    while not stop.wait(MAIN_WAIT_NOTICE):
+        waited += MAIN_WAIT_NOTICE
+        print(f"还在等主会话起来（{waited} 秒了；机器忙、启动脚本慢的时候要久一些）……", flush=True)
+
+
+def start_main_agent(kind: str, pane_id: str) -> dict:
+    """往 pane 里敲启动命令、等主会话起来，等的时候每 MAIN_WAIT_NOTICE 秒说一句。返回 start_agent 的结果；herdr agent start
+    失败的不抛：herdr 等到上限报超时、而命令还没出结果（launch_running）是 {status: starting}，别的是 {status: failed, error}。"""
+    stop = threading.Event()
+    notice = threading.Thread(target=announce_waiting, args=(stop,), daemon=True)
+    notice.start()
+    try:
+        return start_agent(MAIN_AGENT_NAME, kind, pane_id, main_agent_args(kind), False)
+    except DroverError as exc:
+        error = exc.extra.get("error") or {}
+        if error.get("code") == "timeout" and launch_running(pane_id):
+            return {"status": "starting"}
+        detail = error.get("message")
+        return {"status": "failed", "error": f"{exc.message}：{detail}" if detail else exc.message}
+    finally:
+        stop.set()
+        notice.join()
+
+
+def launch_main_session(kind: str, orch_ws: Optional[str]) -> dict:
+    """在主工作台起主会话（名字直接是 drover，之后 hook / 第一条消息跑的 main-register 走"已经叫 drover"那一支）：用目录里
+    现成的 shell pane（main_workspace_shell），没有就新建一个 workspace。碰到不认识的界面、起失败、还没出结果都不抛：照样
+    返回，note 是要对用户说的话。返回 {target（herdr agent focus 的目标）, pane_id, workspace_id, note}。"""
+    pane = main_workspace_shell(orch_ws)
+    if pane:
+        ws_id, pane_id = pane.get("workspace_id"), pane["pane_id"]
+    else:
+        ws_id, pane_id, _ = create_workspace(workspace_create_cmd(TRUSTED_ROOT, focus=True))
+    print(f"正在起主会话（{kind}）……", flush=True)
+    write_json_atomic(MAIN_LAUNCH_FILE, {"pane_id": pane_id, "workspace_id": ws_id})
+    result = start_main_agent(kind, pane_id)
+    if result.get("status") != "starting":  # 出结果了（起好了、没起来、停在哪个界面上）：这次启动不用再记着
+        MAIN_LAUNCH_FILE.unlink(missing_ok=True)
+    if kind == "codex" and result.get("ok"):
+        board_tab_background("drover start 起了 Codex 主会话")
+    return {"target": MAIN_AGENT_NAME, "pane_id": pane_id, "workspace_id": ws_id, "note": main_start_note(kind, result)}
+
+
+def adopt_main_session(found: dict) -> dict:
+    """herdr 里已经有主会话（main_session_agent 找到的）：不起新的。还没名字的顺手起名 drover——超过 herdr 的等待上限才
+    起来的程序没有名字，起了名它才是 agent list 里的主会话；起不了（herdr 重启后还没续上的那种）不管，hook / 看板会登记。"""
+    MAIN_LAUNCH_FILE.unlink(missing_ok=True)
+    if not found.get("name"):
+        herdr(["agent", "rename", found["pane_id"], MAIN_AGENT_NAME], timeout=30)
+    return {"target": found.get("name") or found["pane_id"], "pane_id": found.get("pane_id"),
+            "workspace_id": found.get("workspace_id"), "note": None}
+
+
+def find_main_session() -> tuple:
+    """看 herdr 现在的样子：(不用起的主会话, orch workspace 的 ID)。不用起的主会话是已经有的那个（main_session_agent，
+    接回去），或者上一次敲进去的启动命令还没出结果的那个 pane（MAIN_LAUNCH_FILE 记的，launch_running：不起，指给用户
+    看），格式同 launch_main_session 的返回；都没有是 None。没有 orch workspace 时它的 ID 是 None。"""
+    agents = list_agents()
+    if agents is None:
+        raise herdr_unreachable()
+    orch_ws = workspace_by_label(ORCH_WORKSPACE_LABEL)
+    found = main_session_agent(agents, orch_ws)
+    if found:
+        return adopt_main_session(found), orch_ws
+    pending = read_json_dict(MAIN_LAUNCH_FILE)
+    if pending.get("pane_id") and launch_running(pending["pane_id"]):
+        return {"target": pending["pane_id"], "pane_id": pending["pane_id"], "workspace_id": pending.get("workspace_id"),
+                "note": MAIN_STILL_STARTING}, orch_ws
+    return None, orch_ws
+
+
+def open_main_session(asked_kind: Optional[str]) -> dict:
+    """找到主会话，没有就起一个。起哪个要问用户时（main_kind），他想多久都行，这段时间别的终端可能已经把主会话起起来了、
+    或者正在起：答完重新找一次，有了就接回去、不起第二个，说一句这次没再起。没问过的不重找。返回同 launch_main_session。"""
+    main, orch_ws = find_main_session()
+    if main:
+        return main
+    kind, waited = main_kind(asked_kind)  # 可能要问用户：放在找现成的 pane、新建 workspace、敲启动命令之前
+    if waited:
+        main, orch_ws = find_main_session()
+        if main:
+            return {**main, "note": main["note"] or MAIN_CAME_UP_WHILE_ASKING}
+    return launch_main_session(kind, orch_ws)
+
+
+def focus_main_session(main: dict) -> None:
+    """把 herdr 的焦点放到主会话上：之后接进来的界面落在它上面，已经接着的界面也跟过去（实测 herdr agent focus；herdr 的
+    焦点是整个会话一份，src/server/headless/client_views.rs）。pane 里没有 agent（没起来）时聚焦它的 workspace。"""
+    ok, _ = herdr(["agent", "focus", main["target"]], timeout=30)
+    if not ok and main.get("workspace_id"):
+        herdr(["workspace", "focus", main["workspace_id"]], timeout=30)
+
+
+def start_preconditions() -> None:
+    if TRUSTED_ROOT is None:
+        raise DroverError(NO_WORKSPACE_ERROR)
+    if not TRUSTED_ROOT.is_dir():
+        raise DroverError(f"主工作台 {home_path(TRUSTED_ROOT)}（{CONFIG_FILE} 的 workspace）不是一个目录")
+    if not shutil.which("herdr"):
+        raise DroverError(f"找不到 herdr 命令：先照 {HERDR_INSTALL_URL} 装命令行版 Herdr，再敲一次 {DROVER_CMD} start")
+
+
+def prepare_attach() -> None:
+    """普通终端里敲的：接界面之前把 herdr 备好——关掉首次启动的框、后台 server 没开就开。输入输出不是终端的直接拒绝
+    （agent 用工具跑、管道里跑）：接不了界面，也不该悄悄起一个没人看的主会话。"""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise DroverError(f"{DROVER_CMD} start 要把终端接进 herdr 的界面，得在终端里直接敲（现在的输入或输出不是终端）")
+    skip_herdr_onboarding()
+    if herdr_server_status()[0] != "running":
+        print("herdr 的后台 server 没开，正在开……", flush=True)
+        start_herdr_server()
+
+
+def inside_herdr_text(main: dict) -> str:
+    """已经在 Herdr 的 pane 里敲 drover start 时说的话：不嵌套，主会话在哪。"""
+    label = workspace_label(main["workspace_id"]) if main.get("workspace_id") else None
+    where = f"workspace「{label}」的 pane {main['pane_id']}" if label else f"pane {main['pane_id']}"
+    note = f"\n{main['note']}。" if main["note"] else ""
+    return f"现在就在 Herdr 里，不用再接一次。主会话在 {where}，焦点已经放过去了。{note}"
+
+
+def attach_herdr(note: Optional[str]) -> None:
+    """把这个进程换成裸 herdr：接进界面，落在刚才聚焦的主会话上。note 是接进去之前要说的话：herdr 的界面一接上就占满
+    屏幕，所以说完等用户按回车。"""
+    if note:
+        print(f"{note}。\n按回车进去。", flush=True)
+        sys.stdin.readline()
+    try:
+        os.execvp("herdr", ["herdr"])
+    except OSError as exc:
+        raise DroverError(f"接不进 herdr 的界面（{exc}）：在终端里敲 herdr 试试")
+
+
+def cmd_start(a: argparse.Namespace) -> int:
+    start_preconditions()
+    inside = os.environ.get("HERDR_ENV") == "1"
+    if not inside:
+        prepare_attach()
+    main = open_main_session(a.kind)
+    focus_main_session(main)
+    if inside:
+        print(inside_herdr_text(main), flush=True)
+    else:
+        attach_herdr(main["note"])
     return 0
 
 
@@ -7254,14 +7679,15 @@ def board_tab_locked(a: argparse.Namespace) -> dict:
         return board_tab(a)
 
 
-def board_tab_background() -> None:
-    """main-register --hook 登记成功后调：在后台起一条 board --tab（spawn_background：独立进程，不等它），结果和主会话自己跑
+def board_tab_background(why: str = "main-register --hook 登记成功") -> None:
+    """main-register --hook 登记成功后调（drover start 起了 Codex 主会话之后也调，Codex 没有这个 hook；why 是写进日志的
+    来由）：在后台起一条 board --tab（spawn_background：独立进程，不等它），结果和主会话自己跑
     的一样，已有就复用。放后台：这个 hook 只有 15 秒，Claude Code 又要等同步的 SessionStart hook 跑完才发第一条消息（hooks
     文档 "Claude Code sends your prompt once the synchronous SessionStart hooks finish"），board --tab 要调好几次 herdr，
     不能让它拖慢启动、拖垮登记。开失败的原因在 BOARD_TAB_LOG 里；主会话照规则再跑 board --tab 时也会看到。不抛异常。"""
     with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
         spawn_background(BOARD_TAB_ARGV, BOARD_TAB_LOG, "drover-board-tab",
-                         head=f"# {clock(time.time())} main-register --hook 登记成功，后台开看板 tab")
+                         head=f"# {clock(time.time())} {why}，后台开看板 tab")
 
 
 def board_live_problem(pane: str) -> Optional[str]:
@@ -13087,6 +13513,11 @@ def read_json_dict(path: Path) -> dict:
     return {}
 
 
+def installed_hosts(state: dict) -> list:
+    """安装记录（INSTALL_STATE_FILE 的内容）里装了哪些宿主，按 claude、codex 的顺序。"""
+    return [h for h in HOST_KINDS if h in (state.get("hosts") or [])]
+
+
 def update_target() -> dict:
     """从安装记录找 clone、模式、宿主。mode 用记录里的，没有就按 .drover-copy 标记推断（同 install.py --check）；
     clone：link 取 ~/.drover/pkg 软链实际指向的目录，copy 取记录里的 source，没有再看 .drover-copy 里的 source。"""
@@ -13100,8 +13531,7 @@ def update_target() -> dict:
         clone = os.path.realpath(INSTALL_PKG) if INSTALL_PKG.is_symlink() else state.get("source")
     else:
         clone = state.get("source") or marker.get("source")
-    hosts = [h for h in ("claude", "codex") if h in (state.get("hosts") or [])]
-    return {"clone": clone, "mode": mode, "hosts": hosts}
+    return {"clone": clone, "mode": mode, "hosts": installed_hosts(state)}
 
 
 def update_host_args(hosts: list) -> list:
@@ -14491,6 +14921,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--all", action="store_true", help="也列出 agent 已经退出（gone）的编排者")
     p.add_argument("--with-sub", action="store_true", help="也列出子编排者（默认不列：子编排者由上层追踪）")
 
+    p = sub.add_parser("start", help="从普通终端开主会话 / 回到主会话：herdr 的后台 server 没开就开，主会话没有就在主工作台起一个，然后接进 herdr 的界面",
+                       description="在普通终端里敲（不是 Herdr 的 pane 里）。按顺序：这台机器还没有 herdr 配置文件时建一个只写 "
+                                   "onboarding = false 的（已有的不动）；herdr 的后台 server 没开就开；herdr 里已经有主会话"
+                                   "（叫 drover 的 agent，或者 herdr 重启后续上的、在主工作台目录里还没重新登记的那个）就不起"
+                                   "新的，否则在主工作台起一个，名字直接是 drover；把焦点放到主会话上，接进 herdr 的界面。"
+                                   "要新起主会话、Claude Code 和 Codex 两个都装了、又没带 --kind 时，先在终端里问起哪个，"
+                                   "选了才起（没有默认项；Ctrl-C 或输入结束就不起；等你选的时候别处已经把主会话起了，就不起"
+                                   "第二个、接回那一个）；输入或输出不是终端问不了的（比如 "
+                                   "agent 在 Herdr 的 pane 里用工具跑）报错、什么都不起，要带 --kind。"
+                                   "主会话停在要人操作的界面上（第一次登录、MCP 确认）或者没起来时照样接进去，先说一句是"
+                                   "什么情况、等你按回车。已经在 Herdr 的 pane 里敲：不再接一层界面，只找 / 起主会话、放焦点、"
+                                   "说明它在哪。输出是给人看的文字（出错时是 JSON）。")
+    p.add_argument("--kind", choices=HOST_KINDS,
+                   help="新起的主会话用 claude 还是 codex。不带时：只装了一个就用它；两个都装了在终端里问你（问不了就报错，"
+                        "要带这个参数）。已经有主会话时不起新的，这个参数不生效")
+
     p = sub.add_parser("main-register", help="把当前 pane 的 agent 登记成主会话：herdr 里改名为 drover（飞书 oncall 按这个名字认主会话）",
                        description="条件：在 Herdr 的 pane 里；当前 agent 还没有名字（已经叫 drover 就什么都不做）；不在编排者的 orch "
                                    "workspace 里；没有别的 agent 已经叫 drover（有就不动，报出那个 pane）。--hook 给 Claude Code 的 "
@@ -14702,6 +15148,8 @@ def main() -> int:
             return cmd_playbook_text(args)
         if args.command == "update":
             return cmd_update(args)
+        if args.command == "start":
+            return cmd_start(args)
         result = HANDLERS[args.command](args)
     except DroverError as exc:
         emit({"ok": False, "error": exc.message, **exc.extra})
