@@ -4631,7 +4631,7 @@ def main_start_note(kind: str, result: dict) -> Optional[str]:
         return MAIN_STILL_STARTING
     if result.get("status") == "failed":
         return (f"主会话没起来（{result['error']}）：进去看那个 pane 里是什么情况，处理好后在里面再敲一次 "
-                f"{DROVER_CMD} start")
+                f"{START_CMD}")
     if result.get("status") == "gone":
         return "主会话的程序启动后又退出了：进去看它留在屏幕上的报错"
     return "主会话停在一个要你操作的界面上（多半是第一次登录或 MCP 确认）：进去照屏幕上的提示操作"
@@ -4745,14 +4745,14 @@ def start_preconditions() -> None:
     if not TRUSTED_ROOT.is_dir():
         raise DroverError(f"主工作台 {home_path(TRUSTED_ROOT)}（{CONFIG_FILE} 的 workspace）不是一个目录")
     if not shutil.which("herdr"):
-        raise DroverError(f"找不到 herdr 命令：先照 {HERDR_INSTALL_URL} 装命令行版 Herdr，再敲一次 {DROVER_CMD} start")
+        raise DroverError(f"找不到 herdr 命令：先照 {HERDR_INSTALL_URL} 装命令行版 Herdr，再敲一次 {START_CMD}")
 
 
 def prepare_attach() -> None:
     """普通终端里敲的：接界面之前把 herdr 备好——关掉首次启动的框、后台 server 没开就开。输入输出不是终端的直接拒绝
     （agent 用工具跑、管道里跑）：接不了界面，也不该悄悄起一个没人看的主会话。"""
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        raise DroverError(f"{DROVER_CMD} start 要把终端接进 herdr 的界面，得在终端里直接敲（现在的输入或输出不是终端）")
+        raise DroverError(f"{START_CMD} 要把终端接进 herdr 的界面，得在终端里直接敲（现在的输入或输出不是终端）")
     skip_herdr_onboarding()
     if herdr_server_status()[0] != "running":
         print("herdr 的后台 server 没开，正在开……", flush=True)
