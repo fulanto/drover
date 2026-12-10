@@ -369,7 +369,7 @@ footer.end { margin-top: 64px; font-size: 13px; color: var(--muted); display: fl
 <div class="layout">
 
 <header class="hero" id="top">
-  <p class="eyebrow">技术架构与流程说明 · 11-19 更新</p>
+  <p class="eyebrow">技术架构与流程说明 · 12-10 更新</p>
   <h1>drover<span>.</span></h1>
   <p class="tagline">把“一个人盯一个 agent”，变成“人只提需求、看一页汇报、拍板”。离开电脑，在飞书里也一样。</p>
   <div class="lead prose">
@@ -1575,7 +1575,7 @@ footer.end { margin-top: 64px; font-size: 13px; color: var(--muted); display: fl
   </header>
   <div class="prose">
     <p>从上往下是一层层往下交活、往上只交结论。主会话和编排者之间只有两样东西：往下一份 <code>request.md</code>，往上一页 <code>rollup.md</code>，主会话先按依据审过再转给你。所有建 worktree、起 agent、发任务书、看状态的动作都走 drover CLI（<code>bin/drover</code>，装好后是 <code>~/.drover/bin/drover</code>），CLI 再通过 herdr CLI 指挥 herdr server。右边一列是落在磁盘上的文件，和左边同一高度的那一层对应。</p>
-    <p>左上角是主会话自己的两样：看板 tab（和主对话同级的一个 tab，<code>board --live</code> 按各任务 rollup 的开头几行和时间线画表，上面的 [收尾] 按钮经 herdr-oncall 送进主会话），和后台自动更新（主会话那边的命令每 30 分钟顺带查一次新版本，能快进就装，新规则用 <code>drover rules</code> 读进主会话）。主会话追踪编排者用 <code>watch --main</code>，只在有要处理的事时被叫醒。</p>
+    <p>左上角是主会话自己的两样：看板 tab（和主对话同级的一个 tab，<code>board --live</code> 按各任务 rollup 的开头几行和时间线画表，上面的 [收尾] 按钮经 herdr-oncall 送进主会话），和后台自动更新（主会话那边的命令每 30 分钟顺带查一次发布页，有新版本就下载新的发布包、对过校验值再换上，新规则用 <code>drover rules</code> 读进主会话）。主会话追踪编排者用 <code>watch --main</code>，只在有要处理的事时被叫醒。</p>
     <p>右上角是离开电脑时的那条路：herdr-oncall 插件跑在 herdr 里，按名字认出主会话（<code>drover</code>）、编排者（<code>orch-*</code>）和 worker。主会话需要你时推到飞书，你在飞书里直接发的话送回主会话；编排者和 worker 的确认框平时由上一层批，卡久了插件才升级到你。</p>
   </div>
   <figure class="fig">
@@ -2120,7 +2120,7 @@ footer.end { margin-top: 64px; font-size: 13px; color: var(--muted); display: fl
         <tr><td><span class="ev stop">stalled(Nm)</span></td><td>编排者停了 N 分钟，rollup 还是进行中，或者转过答复之后一直没更新</td><td>看一眼屏幕，分清是在等后台任务还是卡住了。</td></tr>
         <tr><td><span class="ev meta2">herdr unreachable</span></td><td>herdr 连不上</td><td>跑 <code>drover preflight</code>：herdr server 还在就再挂，不在就告诉你。</td></tr>
         <tr><td><span class="ev ok">drover updated(a..b)</span></td><td>后台自动更新装上了新版本（名字那一栏是 <code>drover</code>）；带 <code>rules</code> 的是主会话的规则也变了</td><td>跑 <code>drover rules</code> 把改动读进来，不用 <code>/clear</code>；再跑 <code>board --tab</code> 换掉旧代码的看板；终端里一句话告诉你更新到哪了。</td></tr>
-        <tr><td><span class="ev meta2">drover update-blocked</span><br><span class="ev meta2">update-unreachable(24h)</span></td><td>自动更新被挡住（clone 里有本地改动、和上游分叉）；连续 24 小时连不上更新源（网络、代理或认证的问题）</td><td>各说一句原因；同一个原因只报一次。</td></tr>
+        <tr><td><span class="ev meta2">drover update-blocked</span><br><span class="ev meta2">update-unreachable(24h)</span></td><td>自动更新被挡住（发布页上还没有发布的版本、下载的包校验值对不上；从 git clone 装的机器还有 clone 里有本地改动、和上游分叉）；连续 24 小时连不上更新源（网络、代理或认证的问题）</td><td>各说一句原因；同一个原因只报一次。</td></tr>
         <tr><td><span class="ev ok">drover session-restarted</span></td><td>Claude Code 的主会话 <code>/clear</code> 了：之前挂着的 watch 看到会话换了</td><td>新对话不等你开口就接上：先处理看板最底下“主会话在处理”那一行的事，重新挂 watch，一两句话告诉你现在有哪些任务、各自在等谁。</td></tr>
       </tbody>
     </table>
@@ -2457,12 +2457,18 @@ footer.end { margin-top: 64px; font-size: 13px; color: var(--muted); display: fl
 │   ├── review.md        <span class="cm"># 同上：复审</span>
 │   └── routing.md       <span class="cm"># 主工作台路由规则模板</span>
 ├── profiles/            <span class="cm"># 团队 profile</span>
+├── third_party/         <span class="cm"># herdr 钉的版本和许可证、ub-mode</span>
 ├── codex/skills/drover/
 │   └── SKILL.md         <span class="cm"># Codex 入口壳</span>
 ├── hooks/
 │   └── cd_git_guard.py  <span class="cm"># cd+git 拦截 hook</span>
-├── install.sh           <span class="cm"># 一键安装入口：先查 git / python3，再交给 install.py</span>
+├── install.sh           <span class="cm"># 安装入口：curl 下来跑时</span>
+│                        <span class="cm">#   下发布包、对校验值、解开，</span>
+│                        <span class="cm">#   再交给包里的 install.py</span>
 ├── install.py           <span class="cm"># 安装 / 检查 / 卸载（含飞书 oncall）</span>
+├── scripts/pack.py      <span class="cm"># 打发布包</span>
+├── .github/workflows/
+│   └── release.yml      <span class="cm"># 推版本 tag 自动打包、发布</span>
 ├── tests/               <span class="cm"># install、hook、update 的测试</span>
 ├── selftest/            <span class="cm"># CLI 自测，run.py 并行跑</span>
 ├── README.md
@@ -2476,9 +2482,10 @@ footer.end { margin-top: 64px; font-size: 13px; color: var(--muted); display: fl
     <div>
       <h3>安装后</h3>
       <pre class="code"><code>~/.drover/
-├── src/                 <span class="cm"># 默认的 clone 位置</span>
-├── pkg → 包（link 软链到 clone / copy 副本）
+├── releases/&lt;版本&gt;/     <span class="cm"># 解开的发布包，只留新装的和上一版</span>
+├── pkg → releases/&lt;版本&gt;  <span class="cm"># 正在用的那一版</span>
 ├── bin/drover → pkg/bin/drover
+├── tools/herdr/         <span class="cm"># 发布包自带的 herdr</span>
 ├── config.json          <span class="cm"># workspace、repo_dirs、oncall、</span>
 │                        <span class="cm">#   auto_update、heavy_* 等</span>
 ├── drover-install.json  <span class="cm"># 安装记录，--uninstall 按它撤</span>
@@ -2502,7 +2509,7 @@ footer.end { margin-top: 64px; font-size: 13px; color: var(--muted); display: fl
 &lt;主工作台&gt;/AGENTS.md
   <span class="cm">&lt;!-- drover:routing:begin --&gt; … end</span>
 &lt;主工作台&gt;/CLAUDE.md   <span class="cm"># @AGENTS.md</span></code></pre>
-      <p class="small">另外还有 <code>&lt;主工作台&gt;/.claude/settings.local.json</code> 的权限规则、两边的 herdr 状态 hook，以及 herdr-oncall 插件本身（由 herdr 管理）。</p>
+      <p class="small">另外还有 <code>&lt;主工作台&gt;/.claude/settings.local.json</code> 的权限规则、两边的 herdr 状态 hook，以及 herdr-oncall 插件本身（由 herdr 管理）。开发 drover、从 git clone 装的人才有 <code>~/.drover/src/</code>（那份 clone），<code>pkg</code> 默认软链到它，见 <code>docs/development.md</code>。</p>
     </div>
     <div>
       <h3>运行时：一个任务一个目录</h3>
@@ -2558,20 +2565,21 @@ footer.end { margin-top: 64px; font-size: 13px; color: var(--muted); display: fl
     <div>
       <h3>安装</h3>
       <p>把下面这段话发给你正在用的 Claude Code 或 Codex：</p>
-      <pre class="code wrap"><code>帮我安装 drover：https://github.com/fulanto/drover 。先 clone 到临时目录里读说明，按仓库 README 开头给 agent 的说明来，问完问题先停下等我回答，安装前把演练结果原样给我看。</code></pre>
-      <p class="small">为什么要整段发：实测 Claude Code 只给地址也能按说明装好；Codex 不带后半句，容易不等你确认就装。它会按 <code>docs/agent-install.md</code> 先检查环境，再问你几个问题（drover 默认放在 <code>~/.drover/src</code>；以后在哪个文件夹打开 agent 提需求，会让你选），把演练（dry-run）结果原样给你看，你确认后才装。</p>
+      <pre class="code wrap"><code>帮我安装 drover：https://github.com/fulanto/drover 。按仓库 README 开头给 agent 的说明来，问完问题先停下等我回答，安装前把演练结果原样给我看。</code></pre>
+      <p class="small">为什么要整段发：实测 Claude Code 只给地址也能按说明装好；Codex 不带后半句，容易不等你确认就装。它会按 <code>docs/agent-install.md</code> 先检查环境，再问你几个问题（以后在哪个文件夹打开 agent 提需求、用 Claude Code 还是 Codex，会让你选），把演练（dry-run）结果原样给你看，你确认后才装。</p>
       <p class="small"><strong>也可以自己在终端装：</strong>一条命令，不用 git clone：</p>
       <pre class="code"><code>curl -fsSL https://github.com/fulanto/drover/releases/latest/download/install.sh | sh
 curl -fsSL https://github.com/fulanto/drover/releases/latest/download/install.sh | sh -s -- --dry-run   <span class="cm"># 先看计划</span></code></pre>
       <p class="small">第一次安装会问主工作台：用你放代码仓库的那个上级目录（比如 <code>~/code</code>），没有默认值，不能是家目录。这条命令先检查是不是 macOS / Linux、有没有 git 和 python3（3.9 及以上），缺了就打印官方装法后停下；都在就下载最新的发布包、对过校验值，解到 <code>~/.drover/releases/&lt;版本&gt;</code>，再跑包里的 <code>install.py</code>。参数接在 <code>sh -s --</code> 后面（<code>--host</code>、<code>--oncall</code>、<code>--version</code> 等）；装好以后检查、卸载用 <code>python3 ~/.drover/pkg/install.py --check</code>、<code>--uninstall</code>，见 <code>docs/install.md</code>。想改 drover 的代码、跟 main 分支，才用 git clone 来装，见 <code>docs/development.md</code>。</p>
-      <p class="small"><strong>缺的依赖一次装齐：</strong>herdr、你选的那个 claude / codex、要飞书时一个都没有的 Node，install 都用官方安装脚本装到你的家目录（不用 sudo），计划里写清每一样要跑的命令、装到哪、改不改 shell 配置；装的目录不在 PATH 里时，同一次同意里往 shell 启动文件加一段带标记的 PATH（新开的终端、herdr 的 pane 里都能按名字找到它们，卸载时删掉）。自己在终端装时，正式安装前一句 <code>[Y/n]</code> 问完；加 <code>--install-deps</code> 就不问直接装；让 agent 装时，你看过演练说“装”，它就加 <code>--install-deps</code>。登录 claude / codex 要你自己来。这一版完整支持 macOS，Linux 能装但没实测，Windows 暂不支持（可以在 WSL2 里试，见 <code>docs/install.md</code> 的“依赖”）。</p>
-      <p class="small"><strong>要飞书就加 <code>--oncall</code>：</strong>飞书 oncall 是选装的，默认不装。在终端里跑 <code>./install.sh --oncall</code> 的，汇总之后会问一句“现在用飞书扫码配对吗？[Y/n]”，回车就配，扫完自动发一条测试消息（见<a href="#oncall">离开电脑</a>）；让 agent 帮你装的，跟它说要飞书，它最后会给配对链接带你配。之后补配是 <code>~/.drover/bin/drover oncall pair</code>。</p>
-      <p class="small">依赖：herdr、git、python3，claude 和 / 或 codex；选装的飞书 oncall 要 Node 22+（装的时候加 <code>--oncall</code> 才装插件和配对）；可选 code-review-graph、uv、bun、pnpm。</p>
-      <p class="small"><strong>装好之后自己更新：</strong>主会话活着时，drover 每 30 分钟在后台查一次新版本，能快进就装，新规则不用重开会话就读进来（<code>drover rules</code>），看板 tab 也自己换成新代码。clone 里有本地改动、和上游分叉时什么都不动，只告诉主会话一次。<code>~/.drover/config.json</code> 里写 <code>"auto_update": false</code> 可以关掉。想马上更新就跑 <code>~/.drover/bin/drover update</code>：拉新代码、按原来的模式重跑安装、检查，告诉你下一步。</p>
+      <p class="small"><strong>缺的依赖一次装齐：</strong>你选的那个 claude / codex、要飞书时一个都没有的 Node，install 都用官方安装脚本装到你的家目录（不用 sudo），计划里写清每一样要跑的命令、装到哪、改不改 shell 配置；装的目录不在 PATH 里时，同一次同意里往 shell 启动文件加一段带标记的 PATH（新开的终端、herdr 的 pane 里都能按名字找到它们，卸载时删掉）。自己在终端装时，正式安装前一句 <code>[Y/n]</code> 问完；加 <code>--install-deps</code> 就不问直接装；让 agent 装时，你看过演练说“装”，它就加 <code>--install-deps</code>。登录 claude / codex 要你自己来。这一版完整支持 macOS，Linux 能装但没实测，Windows 暂不支持（可以在 WSL2 里试，见 <code>docs/install.md</code> 的“依赖”）。</p>
+      <p class="small"><strong>要飞书就加 <code>--oncall</code>：</strong>飞书 oncall 是选装的，默认不装。在终端里跑 <code>curl … | sh -s -- --oncall</code> 的，汇总之后会问一句“现在用飞书扫码配对吗？[Y/n]”，回车就配，扫完自动发一条测试消息（见<a href="#oncall">离开电脑</a>）；让 agent 帮你装的，跟它说要飞书，它最后会给配对链接带你配。之后补配是 <code>~/.drover/bin/drover oncall pair</code>。</p>
+      <p class="small">依赖：git、python3，claude 和 / 或 codex；herdr 不用装，发布包里自带一份钉住版本的，你自己装了就用你那份；选装的飞书 oncall 要 Node 22+（装的时候加 <code>--oncall</code> 才装插件和配对）；可选 code-review-graph、uv、bun、pnpm。</p>
+      <p class="small"><strong>装好之后自己更新：</strong>主会话活着时，drover 每 30 分钟在后台查一次发布页，有新版本就下载新的发布包、对过校验值再换上，新规则不用重开会话就读进来（<code>drover rules</code>），看板 tab 也自己换成新代码。发布页上还没有发布的版本、下载的包校验值对不上时什么都不换，只告诉主会话一次。以前用 git clone 装的，之后的更新会自动换成发布包（原来的 clone 不删）；只有开发 drover、跟 main 分支的才照旧从 git 拉。<code>~/.drover/config.json</code> 里写 <code>"auto_update": false</code> 可以关掉。想马上更新就跑 <code>~/.drover/bin/drover update</code>：下新的发布包、重跑安装、检查，告诉你下一步。</p>
     </div>
     <div class="prose">
       <h3>日常用法</h3>
       <ul>
+        <li>开主会话：在终端里运行 <code>drover start</code>（装完的那个终端里 PATH 还没生效，用完整路径 <code>~/.drover/bin/drover start</code>）。它把 Herdr 开起来、在主工作台起好主会话（Claude Code 和 Codex 都装了，先问你这次用哪个），再把终端接进去；主会话已经开着就直接接进去。离开时按 <code>ctrl+b</code> 再按 <code>q</code>，agent 照样在跑；下次回来还是 <code>drover start</code>。</li>
         <li>在主工作台的会话里直接说需求，不用写 <code>/drover</code>。可以带 <code>@仓库</code>、<code>--agent codex</code>、<code>--orch codex</code>、<code>--review</code>、<code>--effort</code>；<code>--agent</code> / <code>--orch</code> 不写就跟主会话用同一个宿主。调研、排查、写方案也直接说，一样交给编排者。</li>
         <li>主会话第一条回复就是它对目标的复述，看到不对直接纠正，它会转给编排者。</li>
         <li>想直接跟编排者聊：<code>herdr agent focus orch-xxx</code>。</li>
