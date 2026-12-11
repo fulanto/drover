@@ -84,7 +84,19 @@ brew install herdr                               # 或者 Homebrew
 
 `drover preflight` 报"不在 Herdr 中（HERDR_ENV 不是 1）"、"herdr server 没在运行"或"找不到 herdr 命令"。
 
-主会话必须开在 Herdr 的 pane 里：在终端里运行 `drover start`（不在 PATH 上就用 `~/.drover/bin/drover start`），它把 Herdr 开起来、在主工作台起好主会话并把你带进去，已经开着就直接接进去（见[开主会话](usage.md#开主会话)）。在普通终端里直接启动 claude / codex 开的会话起不了编排者。报"找不到 herdr 命令"是机器上找不到能用的 herdr（PATH、herdr 的官方安装目录、发布包自带的那份都没有），那句话里写着怎么办：用发布包装的见[自带的 herdr 坏了，或者不见了](#自带的-herdr-坏了或者不见了)，从 git clone 装的见[没装 herdr](#没装-herdr)。
+主会话必须开在 Herdr 的 pane 里：在终端里运行 `drover start`（不在 PATH 上就用 `~/.drover/bin/drover start`），它把 Herdr 开起来、在主工作台起好主会话并把你带进去，已经开着就直接接进去（见[开主会话](usage.md#开主会话)）。在普通终端里直接启动 claude / codex 开的会话起不了编排者。报"找不到 herdr 命令"是机器上找不到能用的 herdr（PATH、herdr 的官方安装目录、发布包自带的那份都没有），那句话里写着怎么办：用发布包装的见[自带的 herdr 坏了，或者不见了](#自带的-herdr-坏了或者不见了)，从 git clone 装的见[没装 herdr](#没装-herdr)。明明在 Herdr 里、主会话是 Codex，却报这一条的，见[下一节](#在-herdr-里drover-却说不在-herdr-中或认错窗口codex)。
+
+## 在 Herdr 里，drover 却说不在 Herdr 中或认错窗口（Codex）
+
+现象：主会话是 Codex，开在 Herdr 的窗格里，可 drover 报"这个 Codex 会话连着 Codex 的共享后台服务……drover 认不出它是哪个窗口"（`reason` 是 `codex_server`），派不出编排者；旧版 drover 在这种情况下报"不在 Herdr 中""不在 Herdr 的 pane 里"，或者悄悄认错：把别的窗格登记成主会话、改别的窗格的名字。Codex 自己查会看到命令环境里没有 `HERDR_ENV`、`HERDR_PANE_ID`（或者是别的窗格的），线程 ID 和 herdr 给这个窗格记的会话 ID 对不上。
+
+原因：这个 Codex 不是带 `--no-daemon` 起的，连的是 Codex 的共享后台服务。命令在后台服务的进程里跑，用的是后台服务启动那一刻的环境（官方 [app-server-daemon/README.md](https://github.com/openai/codex/blob/main/codex-rs/app-server-daemon/README.md)："Shared clients use the environment inherited when the daemon started … per-client environment isolation is not provided"），不是这个窗格的：后台服务在 Herdr 外起的，环境里没有 Herdr 的变量；在别的窗格里起的，记着那个窗格。herdr 的会话钩子也就报不上这个会话。drover 起的 Codex 都带 `--no-daemon`；不带的多半是自己手敲的 `codex`，或者 herdr 重启后自己拉回来的主会话。桌面版 Codex 也是这样跑命令的。
+
+怎么办（报错里也写着）：
+1. 在这个 Codex 里输入 `/quit` 退出。
+2. 在同一个窗格里敲 `~/.drover/bin/drover start --kind codex`：它在主工作台起一个新的主会话（带 `--no-daemon`，用主工作台里空着的窗格，没有就新开一个 workspace），焦点跟过去，原来这个窗格留在 shell 里。
+3. 要接着刚才那段对话的，第 1 步之后改敲 `codex fork --no-daemon -s danger-full-access <会话 ID>`（会话 ID 报错里填好了；没填的在 Codex 里输入 `/status` 看）。不用 `codex resume`：退出后原来那份还被后台服务占着，resume 停在 "This conversation is open in another app"；fork 出的新会话带着原来的对话。
+用的是桌面版 Codex 的：drover 只能在 Herdr 里用，在终端里运行 `~/.drover/bin/drover start`。
 
 ## agent 状态不对、一直是 unknown
 
@@ -119,7 +131,7 @@ herdr integration status                          # claude、codex 要是 curren
 
 ## codex 编排者 / 主会话连不上 Herdr
 
-报 `Operation not permitted`：跑在 `workspace-write` 沙箱里了，见[Codex 注意事项](usage.md#codex-注意事项)。Codex 编排者（主会话是 Codex 时默认就是，或者写了 `--orch codex`）由 `orch-start` 起，会自动带 `danger-full-access`；主会话用 `drover start` 开的也自动带，自己手动启动的要用 `codex -s danger-full-access`。`python3 ~/.drover/pkg/install.py --check` 也会提示 `sandbox_mode`。
+报 `Operation not permitted`：跑在 `workspace-write` 沙箱里了，见[Codex 注意事项](usage.md#codex-注意事项)。Codex 编排者（主会话是 Codex 时默认就是，或者写了 `--orch codex`）由 `orch-start` 起，会自动带 `danger-full-access`；主会话用 `drover start` 开的也自动带，自己手动启动的要用 `codex --no-daemon -s danger-full-access`（不带 `--no-daemon` 的见[上面](#在-herdr-里drover-却说不在-herdr-中或认错窗口codex)）。`python3 ~/.drover/pkg/install.py --check` 也会提示 `sandbox_mode`。
 
 ## 启动卡在信任 / MCP 弹窗
 

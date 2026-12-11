@@ -2238,7 +2238,8 @@ def plan_codex_sandbox(ctx: Ctx) -> Step:
                 note="主会话和编排者要连 herdr 的 unix socket、写 ~/.drover 和 ~/.herdr、git 联网，workspace-write 沙箱下"
                      f"连不上 herdr（Operation not permitted）。用 {START_SHORT} 开的 Codex 主会话、orch-start 起的编排者都自带 "
                      f"-s danger-full-access，不受影响；不经 {START_SHORT}、自己敲 codex 开主会话的才要自己带：敲 "
-                     "codex -s danger-full-access，或者把 config.toml 顶层设成 sandbox_mode = \"danger-full-access\"。")
+                     "codex --no-daemon -s danger-full-access，或者把 config.toml 顶层设成 sandbox_mode = \"danger-full-access\""
+                     "（照样带 --no-daemon：不带的 codex 连共享后台服务，命令不在 Herdr 的窗格里跑，drover 认不出它是哪个窗口）。")
 
 
 # ---------------------------------------------------------------- 计划项：飞书 oncall（内置的 herdr-oncall 插件）

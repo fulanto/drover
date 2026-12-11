@@ -679,6 +679,95 @@ def outside_herdr(plain: str) -> str:
     return desktop_terminal_text() if desktop_terminal() else plain
 
 
+# Codex 的共享后台服务（app-server）。Codex 的交互界面默认连一个共享的后台服务（codex features list 的 daemon_auto_start），
+# 命令在后台服务的进程里执行，用的是后台服务启动时的环境：官方 codex-rs/app-server-daemon/README.md 原文 "Shared clients
+# use the environment inherited when the daemon started. Opening a new terminal or clearing variables there does not
+# clear the running daemon's environment; per-client environment isolation is not provided."。后台服务不是哪个 pane 里
+# shell 的后代（本机实测它的父进程是 codex app-server daemon pid-update-loop，再往上是 launchd）：在 Herdr 外起的，环境里
+# 没有 HERDR_*；在别的 pane 里起的，HERDR_PANE_ID 是那个 pane 的。drover 认"调用方是哪个 pane"靠的就是这些变量，所以
+# 认调用方一律经 pane_var 读：命令跑在 app-server 下就不认，报 codex_server_text、reason 是 CODEX_SERVER_REASON。
+# 桌面版 Codex（ChatGPT.app 里的 codex … app-server）、编辑器插件起的 app-server 同理。drover 起的 Codex 都带 --no-daemon
+# （CODEX_BASE_ARGS）：服务在界面进程里，命令是界面的子进程，环境是 pane 的。
+# 已知没覆盖的同类：tmux / screen 这类自带 server 的复用器在 pane 里用时，环境同样来自它们的 server 启动的那一刻。
+CODEX_SERVER_REASON = "codex_server"
+# codex 子命令前面带值的选项（codex --help）：跳过它们的值才认得出子命令，桌面版就是 codex -c features.…=true app-server …
+CODEX_VALUE_OPTIONS = frozenset({"-c", "--config", "--enable", "--disable", "-p", "--profile"})
+ANCESTRY_MAX = 64  # 祖先链最多读多少层（防 ps 输出异常时转圈）
+
+
+def is_codex_app_server(command: str) -> bool:
+    """这条命令行（ps 的 command 列）是不是 Codex 的 app-server：第一个文件名叫 codex 的词（原生二进制；npm 装的是
+    node …/bin/codex）后面，跳过选项（CODEX_VALUE_OPTIONS 连同它的值），第一个位置参数是 app-server。按本机真实进程核对过：
+    受管后台服务 …/app-server-daemon/releases/<版本>/bin/codex app-server --listen unix:// … --managed-daemon 和它的
+    父进程 … app-server daemon pid-update-loop、桌面版 …/CodexCLI.app/Contents/MacOS/codex -c … app-server … 是；
+    drover 起的 codex -s danger-full-access --no-daemon …、codex resume …、提示词里带 app-server 字样的界面都不是。"""
+    words = command.split()
+    start = next((i for i, word in enumerate(words) if Path(word).name == "codex"), None)
+    rest = iter(words[start + 1:] if start is not None else [])
+    for word in rest:
+        if word in CODEX_VALUE_OPTIONS:
+            next(rest, None)
+        elif not word.startswith("-"):
+            return word == "app-server"
+    return False
+
+
+def ancestry() -> list:
+    """这个进程和它的祖先的命令行，从自己往上，到 launchd / init 之前。每层一次 ps -p（本机实测一次 0.02 秒内；ps -A 带命令行
+    一次要 0.2 秒）；macOS 没有 /proc，Linux 的 procps 认同样的参数。ps 用不了（Codex 沙箱不让执行 setuid 的 /bin/ps，见
+    ps_table；机器上没有 ps）时读到哪算哪，一层都没读到是 []。"""
+    commands, pid = [], os.getpid()
+    while pid > 1 and len(commands) < ANCESTRY_MAX:
+        try:
+            p = subprocess.run(["ps", "-p", str(pid), "-ww", "-o", "ppid=,command="], capture_output=True, text=True,
+                               timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            break
+        ppid, _, command = p.stdout.strip().partition(" ")
+        if p.returncode != 0 or not ppid.isdigit():
+            break
+        commands.append(command.strip())
+        pid = int(ppid)
+    return commands
+
+
+@functools.lru_cache(maxsize=None)
+def codex_server() -> bool:
+    """这条命令是不是跑在 Codex 的 app-server 下（祖先里有，is_codex_app_server）。读不到祖先链时算不是，行为照旧：
+    主会话、编排者跑在 danger-full-access 下，ps 能用。一个进程里祖先不变，只读一次。"""
+    return any(is_codex_app_server(command) for command in ancestry())
+
+
+def codex_server_text() -> str:
+    """命令跑在 Codex 的 app-server 下时说的话：是什么、怎么恢复。一行、句末不带标点，嵌得进"不是主会话（原因）"。
+    恢复步骤先说重新起主会话：在那个 pane 里敲 START_CMD（实测：那个 pane 正跑着它，不算空着的 shell，主会话起在主工作台
+    另一个 pane 或新建的 workspace，焦点跟过去；起的 Codex 带 --no-daemon）。再说要接着对话怎么办：用 codex fork 不用
+    resume——实测界面 /quit 之后后台服务还占着这个会话，resume 停在 "This conversation is open in another app"，等 30 秒
+    重试照旧；fork 出的新会话带着原来的对话、在界面进程里跑。会话 ID 环境里有（CODEX_THREAD_ID）就填上。"""
+    session = os.environ.get("CODEX_THREAD_ID") or "<会话 ID>（在 Codex 里输入 /status 能看到）"
+    return ("这个 Codex 会话连着 Codex 的共享后台服务（桌面版 Codex 也是），命令在后台服务里跑、不在 Herdr 的窗格里，"
+            "drover 认不出它是哪个窗口：在这个 Codex 里输入 /quit 退出，再在那个窗格里敲 "
+            f"{START_CMD} --kind codex，它在主工作台起一个不连共享后台服务的新主会话、把焦点带过去；要接着这段对话，"
+            f"退出后改敲 codex fork --no-daemon -s danger-full-access {session}（原来那份还被后台服务占着、resume 打不开，"
+            f"fork 出一份带着原来的对话）；用的是桌面版 Codex 的，在终端里运行 {START_CMD}")
+
+
+def pane_var(name: str) -> Optional[str]:
+    """herdr 给 pane 注入的变量（HERDR_ENV、HERDR_PANE_ID、HERDR_WORKSPACE_ID、HERDR_TAB_ID）：认"调用方在哪个 pane"一律经
+    这里读（看板 --live 跑在自己开的 pane 里，不经这里）。命令跑在 Codex 的 app-server 下时是 None：那是后台服务启动时的
+    环境，不是这个会话所在 pane 的。"""
+    value = os.environ.get(name)
+    return None if value is None or codex_server() else value
+
+
+def outside_pane(plain: str, **extra: Any) -> DroverError:
+    """认不出调用方在哪个 pane（pane_var 拿不到）时的错：跑在 Codex 的 app-server 下是 codex_server_text，reason 是
+    CODEX_SERVER_REASON；别的照旧是 outside_herdr(plain)，extra 原样带上。"""
+    if codex_server():
+        return DroverError(codex_server_text(), **{**extra, "reason": CODEX_SERVER_REASON})
+    return DroverError(outside_herdr(plain), **extra)
+
+
 def is_under(path: str, root: Path) -> bool:
     try:
         Path(path).resolve().relative_to(root.resolve())
@@ -984,9 +1073,9 @@ def config_info() -> dict:
 
 
 def cmd_preflight(a: argparse.Namespace) -> dict:
-    if os.environ.get("HERDR_ENV") != "1":
-        raise DroverError(outside_herdr(f"不在 Herdr 中（HERDR_ENV 不是 1），无法派发。在终端里运行 {START_CMD} 开主会话"
-                                        "（已经开着的会直接接进去），在主会话里再派发。"))
+    if pane_var("HERDR_ENV") != "1":
+        raise outside_pane(f"不在 Herdr 中（HERDR_ENV 不是 1），无法派发。在终端里运行 {START_CMD} 开主会话"
+                           "（已经开着的会直接接进去），在主会话里再派发。")
     if not herdr_bin():
         raise DroverError(f"找不到 herdr 命令：{herdr_missing_fix()}")
     server_status, output = herdr_server_status()
@@ -997,9 +1086,9 @@ def cmd_preflight(a: argparse.Namespace) -> dict:
         "ok": True,
         "server": server_status,
         "caller": {
-            "workspace": os.environ.get("HERDR_WORKSPACE_ID"),
-            "tab": os.environ.get("HERDR_TAB_ID"),
-            "pane": os.environ.get("HERDR_PANE_ID"),
+            "workspace": pane_var("HERDR_WORKSPACE_ID"),
+            "tab": pane_var("HERDR_TAB_ID"),
+            "pane": pane_var("HERDR_PANE_ID"),
         },
         "tools": {t: bool(shutil.which(t)) for t in tools},
         # 本机配置：没有 config.json / 没配置主工作台时带 warning（不影响 ok），按提示先跑 install.py。
@@ -2489,7 +2578,9 @@ def select_affirmative(name: str) -> bool:
     return False
 
 
-# codex 0.157 起交互模式默认连共享后台 server，本机配置下会直接报错退出，必须加 --no-daemon。
+# --no-daemon：codex 的交互界面默认连共享后台服务（daemon_auto_start），命令在后台服务里跑、用的是后台服务启动时的环境，
+# 不是 agent 所在 pane 的（见 codex_server 那一节）：herdr 的会话钩子报不上会话 ID，drover 认不出调用方是哪个 pane。
+# 带上它，服务在界面进程里，命令是界面的子进程。
 # check_for_update_on_startup=false：codex 有新版本时，新起和续上都先弹 "Update available" 升级框、停在那里等按键（herdr 重启后
 # 按续命令拉回的 codex 没人按就一直卡着）。这个开关关掉启动时的版本检查（openai/codex codex-rs/tui/src/updates.rs 的
 # get_upgrade_version / get_upgrade_version_for_popup 先看它）；实测 codex 0.170.0（有 0.171.0）带上它新起、续上都不弹，
@@ -2710,8 +2801,9 @@ NO_CALLER_KIND = "认不出调用方的宿主（不在 Herdr 的 pane 里，或�
 
 def no_caller_kind(plain: str) -> DroverError:
     """没给 --kind、又认不出调用方的宿主时抛的错。plain 是原来那句（带 NO_CALLER_KIND，让加 --kind）；桌面版 Herdr 的终端里
-    换成说明这是桌面版的终端（outside_herdr）：加了 --kind 也没有 pane 可起 agent，不提它。明确给了 --kind 的不到这里。"""
-    return DroverError(outside_herdr(plain), caller_pane=os.environ.get("HERDR_PANE_ID"))
+    换成说明这是桌面版的终端、Codex 的 app-server 下换成 codex_server_text（outside_pane）：加了 --kind 也没有 pane 可起
+    agent / 认不出是哪个窗口，不提它。明确给了 --kind 的不到这里。"""
+    return outside_pane(plain, caller_pane=pane_var("HERDR_PANE_ID"))
 
 
 def agent_kind(target: str) -> Optional[str]:
@@ -2722,7 +2814,7 @@ def agent_kind(target: str) -> Optional[str]:
 
 def caller_kind() -> Optional[str]:
     """调用这条命令的 agent 的宿主：主会话跑 orch-start、编排者跑 agent-start 时就是它们自己。"""
-    pane = os.environ.get("HERDR_PANE_ID")
+    pane = pane_var("HERDR_PANE_ID")
     return agent_kind(pane) if pane else None
 
 
@@ -4382,12 +4474,12 @@ def main_register(hook: bool, info: dict) -> dict:
         cwd = str(info.get("cwd") or os.getcwd())
         if not in_workspace(cwd):
             raise DroverError(f"工作目录 {cwd} 不是主工作台 {TRUSTED_ROOT}，不是主会话", reason="not_workspace")
-    pane = os.environ.get("HERDR_PANE_ID")
-    if os.environ.get("HERDR_ENV") != "1" or not pane:
+    pane = pane_var("HERDR_PANE_ID")
+    if pane_var("HERDR_ENV") != "1" or not pane:
         plain = ("不在 Herdr 的 pane 里（HERDR_ENV 不是 1 或没有 HERDR_PANE_ID）：主会话要开在 Herdr 里才能登记，"
                  f"在终端里运行 {START_CMD} 开")
-        raise DroverError(outside_herdr(plain), reason="not_in_herdr")
-    env_ws = os.environ.get("HERDR_WORKSPACE_ID")
+        raise outside_pane(plain, reason="not_in_herdr")
+    env_ws = pane_var("HERDR_WORKSPACE_ID")
     check_not_orch(env_ws)
     # 认出是主会话之后：记下"载入时"的规则、触发自动更新检查（main_session_seen）。hook 里越早越好：下面等 herdr 换 session
     # 最多 MAIN_REGISTER_WAIT 秒，这段时间里别处触发的自动更新要是改了 AGENTS.md，记下的就成了会话没载入过的新版本。
@@ -4925,8 +5017,10 @@ def attach_herdr(note: Optional[str]) -> None:
 
 
 def cmd_start(a: argparse.Namespace) -> int:
+    if codex_server():  # 认不出在哪个 pane，也不是普通终端：不聚焦、不起会话、不接界面，只说怎么恢复
+        raise DroverError(codex_server_text(), reason=CODEX_SERVER_REASON)
     start_preconditions()
-    inside = os.environ.get("HERDR_ENV") == "1"
+    inside = pane_var("HERDR_ENV") == "1"
     if not inside:
         prepare_attach()
     main = open_main_session(a.kind)
@@ -8164,10 +8258,10 @@ def main_caller() -> tuple[bool, Optional[str]]:
     的 pane 比：pane 挪进别的 workspace 后 herdr 给它新 ID，主会话进程继承的还是旧 ID（herdr 技能文档："A pane moved into
     another workspace receives a new workspace-qualified pane ID … only the moved process's inherited caller context keeps
     resolving that old ID"），main-register 写下的也是旧 ID，两边一致。herdr 的 pane ID 不复用，旧记录不会认错别的 pane。
-    已知限制：主会话退出后，同一个 pane 的 shell 里跑的也认成主会话。"""
-    pane = os.environ.get("HERDR_PANE_ID")
+    已知限制：主会话退出后，同一个 pane 的 shell 里跑的也认成主会话。跑在 Codex 的 app-server 下的不认（pane_var）。"""
+    pane = pane_var("HERDR_PANE_ID")
     if not pane:
-        return False, outside_herdr("不在 herdr 的 pane 里")
+        return False, outside_pane("不在 herdr 的 pane 里").message
     main_pane = read_json_dict(MAIN_SESSION_FILE).get("pane_id")
     if not main_pane:
         return False, f"还没有登记过主会话（{MAIN_SESSION_FILE} 里没有 pane_id）"

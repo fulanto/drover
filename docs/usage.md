@@ -183,7 +183,7 @@ rollup 的状态：
 - **主会话和编排者要跑在 `danger-full-access`**。它们要连 Herdr 的 unix socket、写 `~/.drover`、git 联网；`workspace-write` 沙箱挡住 unix socket，herdr 命令会报 `Operation not permitted`。
 - **主会话在第一条消息时登记**：drover 不给 Codex 装 SessionStart hook（codex 的这个 hook 第一条消息时才跑，新 hook 还要手动信任，信任前所有 codex 会话启动都卡在 "Hooks need review" 上）。Codex 主会话按路由规则在你的第一条消息时跑 `drover main-register`，在这之前飞书里不引用发的消息找不到它。
   - Codex 编排者（主会话是 Codex 时默认就是，或者写了 `--orch codex`）由 `orch-start` 起，脚本自动带 `-s danger-full-access -a on-request`，不用你管。
-  - 主会话：用 `drover start` 开的自动带 `-s danger-full-access`。自己手动启动 codex 当主会话的，用 `codex -s danger-full-access`，或者把 `~/.codex/config.toml` 的 `sandbox_mode` 设成 `danger-full-access`。install 发现不是时只打印提示，不替你改。
+  - 主会话：用 `drover start` 开的自动带 `-s danger-full-access --no-daemon`。自己手动启动 codex 当主会话的，用 `codex --no-daemon -s danger-full-access`（续以前的对话是 `codex resume --no-daemon -s danger-full-access <会话 ID>`），或者把 `~/.codex/config.toml` 的 `sandbox_mode` 设成 `danger-full-access`、启动时照样带 `--no-daemon`。不带 `--no-daemon` 的 codex 连的是共享后台服务，命令不在 Herdr 的窗格里跑，drover 认不出它是哪个窗口（[排障](troubleshooting.md#在-herdr-里drover-却说不在-herdr-中或认错窗口codex)）。install 发现 `sandbox_mode` 不是时只打印提示，不替你改。
 - **worker 用 `workspace-write`**（`-a on-request -s workspace-write`）。worker 只在自己的 worktree 和任务目录里写文件，不碰 herdr；联网或写沙箱外路径会弹审批，由编排者处理。`agent-start` 另外用 `--add-dir` 放行 heavy 的调度目录 `~/.drover/locks/heavy/`，worker 的测试、构建照样进全机调度（以前写不了，不排队直接跑，调度器也看不见）。沙箱里 `ps` 和内存压力读不到：这些命令的内存峰值只记单个进程的、被中断时只结束直接子进程，内存信号按不紧张；进程树的实测 CPU 也没有，调度按预留算它、但不超过整机实测（整机 CPU 用 host_processor_info 读，用 codex 内嵌的 seatbelt 基础策略实测读得到）。
 - **Codex 的后台命令退出时不会叫醒对话**，主会话用另一种挂法追踪编排者：
   - 会话刚开始的第一条消息，主会话先跑一次 `drover board --json`，`group` 是 `main` 的（看板最底下"主会话在处理"那一行）先处理：卡在确认框上的编排者先看屏幕批掉，主会话还没读过的完成、等你决定先审完转给你，再处理这条消息。读过没有由 drover 记（主会话用 `drover rollup` 读），`/new` 之后也不会重复转。
@@ -196,6 +196,6 @@ rollup 的状态：
 - **effort 默认也是 xhigh**。脚本给 codex 的 worker、编排者、复审都传 `-c model_reasoning_effort=xhigh`；不传的话会继承 `~/.codex/config.toml` 里的设置，配的是 ultra 就会很慢（实测 worker 改两个文件花了 19 分钟）。要换就在需求里写 `--effort`，或者在 `config.json` 里配 `codex_effort`（[配置](configuration.md)，每次都用它）。
 - **Codex 不会自动加载 `~/.claude/CLAUDE.md`**。用 codex 起编排者时，本机有这个文件的话，开场 prompt 会让它先读一遍。Codex 主会话没有这一步：你的全局规则写在 `~/.claude/CLAUDE.md` 的话，可以在 `AGENTS.md` 的 drover 区块外加一句"开始前先读 `~/.claude/CLAUDE.md`"。主工作台的路由规则写在 `AGENTS.md`，Codex 会自动加载，不受影响。
 - 主会话派发时**不用**加载 `$drover`：按路由规则写 `request.md`、跑 `orch-start` 就够了。`$drover` 是给编排者用的：完整读流程主干，拆出去的几份走到那一步再读，主会话读了白占上下文。
-- 脚本启动 codex 编排者、worker、复审时都会带 `--no-daemon`（codex 0.157 起交互模式默认连共享后台 server，实测会直接报错退出）、`--no-alt-screen`（输出留在滚动缓冲区，`herdr agent read` 才读得到）和 `-c check_for_update_on_startup=false`（有新版本时不弹升级框、不卡在启动上；升级你自己来），不用你管。
+- 脚本启动 codex 主会话、编排者、worker、复审时都会带 `--no-daemon`（codex 的界面默认连一个共享后台服务，命令在后台服务里跑、用的是后台服务启动时的环境，不是 agent 所在窗格的：官方 [app-server-daemon/README.md](https://github.com/openai/codex/blob/main/codex-rs/app-server-daemon/README.md) 原文 "Shared clients use the environment inherited when the daemon started"；带上它，命令在 agent 自己的窗格里跑）、`--no-alt-screen`（输出留在滚动缓冲区，`herdr agent read` 才读得到）和 `-c check_for_update_on_startup=false`（有新版本时不弹升级框、不卡在启动上；升级你自己来），不用你管。
 
 以上以 [`flow/dispatch.md`](../flow/dispatch.md) 的附录 B 和 `bin/drover` 为准。
