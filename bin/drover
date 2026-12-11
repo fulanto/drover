@@ -15,8 +15,8 @@ JSON 对象，字段 ok 表示是否成功；失败时 error 字段说明原因�
                 起好就把续命令报给 herdr（herdr 重启后按原参数拉回）
   release       释放空闲的 worker：退出它的 agent 进程（连同 MCP 子进程）腾出内存，pane、worktree、分支都留着；之后
                 prompt / brief --send 发给它会先在原 pane 按会话 ID 续上。--idle 是闲置扫描（后台维护 upkeep 跑它）
-  upkeep        后台维护 drover 起的 agent（watch、看板、main-register 每分钟在后台起它）：会话变了就给 herdr 重报续命令、
-                闲置释放开着时跑一遍闲置扫描
+  upkeep        后台维护 drover 起的 agent 和登记的主会话（watch、看板、main-register 每分钟在后台起它）：会话变了就给 herdr
+                重报续命令、闲置释放开着时跑一遍闲置扫描
   orch-start    为一个任务起编排者（orchestrator）：在 orch workspace 里新开 tab，启动 claude 或 codex（--kind，不给时跟调用方的宿主），
                 发出编排者开场 prompt；orch.json 记下主会话的宿主（default_kind），任务里的 worker 默认用它；
                 --model / --effort 也记进 orch.json 当任务默认，同宿主的 worker、复审、子编排者不传时继承；orch.json 在起 agent 之前
@@ -2858,7 +2858,7 @@ def resume_args(kind: str, args: list, session_id: Optional[str]) -> list:
 # claude --resume <id>、codex resume <id>），agent start -- <参数> 的参数只敲进 shell、不存（src/app/agents.rs:197-201）：
 # 拉回来的模型、effort 回到本机默认，--add-dir、codex 的沙箱都没了（11-22 那次重启实测）。herdr 0.9.2 起启动方可以报一条完整
 # 续命令（pane report-agent-session … -- <argv>，存进快照 src/persist/snapshot.rs:374-389，恢复时优先用 src/persist/restore.rs:824-830），
-# drover 起的编排者、子编排者、worker 就由 drover 报（report_resume）：
+# drover 起的编排者、子编排者、worker 和登记的主会话就由 drover 报（report_resume）：
 # - 报的是"起它用的参数 + 续当前会话"（resume_args 同一个形状），source / agent 用 herdr 官方集成的 herdr:<kind> / <kind>。herdr 把
 #   续命令绑在报的那个会话上：报的会话不是它当前的会话时静默丢掉、照样回成功（src/app/api/panes.rs:1632-1657、1678-1680）。所以
 #   会话 ID 一律取 herdr 当时报的 agent_session，不取记录里的：报旧 ID 会被丢掉，drover 却记成"报过"，就再也补不上了。herdr 还没
@@ -2866,8 +2866,15 @@ def resume_args(kind: str, args: list, session_id: Optional[str]) -> list:
 #   交给后台维护补报。
 # - 会话变了要重报：herdr 不跟着改报过的续命令（官方 hook 只在 SessionStart 报会话、不带续命令），claude /clear 之后不重报的话
 #   重启会续回 /clear 之前的旧会话（实测）。后台维护（upkeep）每分钟核对一次（sync_resume_reports），报上的会话 ID 记在 worker
-#   记录 / orch.json 的 resume_reported_session 里。
+#   记录 / orch.json / MAIN_RESUME_FILE 的 resume_reported_session 里。
 # - 进程退出 herdr 就清掉续命令（src/terminal/state.rs:561-569）：释放时删掉记录里的 resume_reported_session，续上以后重报。
+# - 登记的主会话（main-session.json 记的 pane 里 herdr 认出的 codex）由后台维护报，参数是起主会话的参数（main_agent_args：
+#   -s danger-full-access 加 CODEX_BASE_ARGS 里的 --no-daemon）——drover start 起的就是这么起的，手动起、后来登记上的也按它报。
+#   不报的话 herdr 重启后拉回的是裸的 codex resume <id>：不带 --no-daemon，连上 codex 共享的后台服务，命令跑在那个服务起来时的
+#   环境里（没有这个 pane 的 HERDR_PANE_ID，drover 认不出主会话、报"没有连接 Herdr"）；不带 -s danger-full-access，沙箱回到
+#   config 的默认、够不着 herdr 的 socket（隔离 herdr 里实测：重启后 herdr 敲进 pane 的就是 codex resume <id>）。报上的会话 ID 记在
+#   MAIN_RESUME_FILE。drover start 起好时不报：codex 发出第一句话之前 herdr 没有会话 ID，这时重启那个 pane 只回到 shell、没有对话
+#   可丢；第一句话时 main-register 登记，之后的后台维护补报。claude 主会话不报：起主会话的参数是空的，herdr 自己拼的就一样。
 # - seq 用纳秒时间戳，和官方 hook 一样（time.time_ns()）：herdr 按 source 只收比上次大的，不够新的静默丢掉；drover 的报告也会
 #   抬高这个序号（src/terminal/state.rs:1591、1742-1750），比纳秒大的值会挡住之后 hook 的报告。
 # - 报失败（herdr 报错、invalid_resume_argv、resume_not_accepted、超时）只写进返回，不影响启动、发话、watch、看板。
@@ -3377,7 +3384,7 @@ def cmd_release(a: argparse.Namespace) -> dict:
     return res
 
 
-# 后台维护（drover upkeep）：drover 起的 agent 每分钟核对两件事——
+# 后台维护（drover upkeep）：drover 起的 agent（和登记的主会话的续命令）每分钟核对两件事——
 # - 续命令同步（sync_resume_reports，见 report_resume 上面的说明）：herdr 现在的会话和上次报的不一样（或还没报过）就报；
 # - 闲置自动释放（release_idle）：agent-start 起的 worker 连续空闲（herdr 报 done / idle、按屏幕修正后还是）满 N 分钟、pane 不是
 #   focused（用户可能正在看它；被 focus 了计时清零，离开后从头算）→ 释放；扫描一次只跑一个（IDLE_RELEASE_LOCK）。
@@ -3456,17 +3463,30 @@ def launch_target(kind: str, pane: str, rec: Optional[dict], orch: Optional[dict
     return None
 
 
+def main_launch_target(kind: str, pane: str, main_pane: Optional[str]) -> Optional[dict]:
+    """herdr 里 pane 这个 kind 的 agent 是不是登记的主会话（pane 就是 main_pane：main-session.json 记的那个）：是就返回和
+    launch_target 同样形状的 {path: MAIN_RESUME_FILE, launch（读到的内容）, args（起主会话的参数 main_agent_args）}，不是 None。
+    只算起主会话的参数不为空的宿主（codex）：claude 的是空的，herdr 自己拼的 claude --resume <id> 就一样，不用报。"""
+    args = main_agent_args(kind)
+    if pane != main_pane or not args:
+        return None
+    return {"path": MAIN_RESUME_FILE, "launch": read_json_dict(MAIN_RESUME_FILE), "args": args}
+
+
 def drover_launches(agents: list) -> list:
-    """herdr 里活着、drover 起的 agent（launch_target 对得上名字、pane、宿主）：每项是 launch_target 的结果加上 name、kind、pane、
-    status（herdr 报的状态）、session（herdr 现在的会话 ID，没有是 None）。worker 记录、orch.json 一轮只读一次。"""
+    """herdr 里活着、drover 起的 agent（launch_target 对得上名字、pane、宿主）和登记的主会话（main_launch_target 对得上 pane；
+    Codex /new 之后 herdr 清掉了名字，name 用 MAIN_AGENT_NAME）：每项是 launch_target 的结果加上 name、kind、pane、
+    status（herdr 报的状态）、session（herdr 现在的会话 ID，没有是 None）。worker 记录、orch.json、main-session.json 一轮只读一次。"""
     workers, orchs = worker_records(), latest_orch_metas()
+    main_pane = read_json_dict(MAIN_SESSION_FILE).get("pane_id")
     out = []
     for ag in agents:
         name, kind, pane = ag.get("name"), ag.get("agent"), ag.get("pane_id")
-        target = launch_target(kind, pane, workers.get(name), orchs.get(name)) if pane and kind in HOST_KINDS else None
+        target = ((launch_target(kind, pane, workers.get(name), orchs.get(name)) or main_launch_target(kind, pane, main_pane))
+                  if pane and kind in HOST_KINDS else None)
         if target:
-            out.append({**target, "name": name, "kind": kind, "pane": pane, "status": ag.get("agent_status"),
-                        "session": (ag.get("agent_session") or {}).get("value")})
+            out.append({**target, "name": name or MAIN_AGENT_NAME, "kind": kind, "pane": pane,
+                        "status": ag.get("agent_status"), "session": (ag.get("agent_session") or {}).get("value")})
     return out
 
 
@@ -14676,6 +14696,9 @@ AUTO_UPDATE_ARGV = [sys.executable, str(ENTRY), "update", "--auto"]
 # 主会话这边的记录：MAIN_SESSION_FILE 是登记上的主会话（main-register 写）：session_id、pane_id、source、at；
 # MAIN_RULES_FILE 是主会话"载入时"的 drover 区块：digest、text、version（当时 drover 的 sha）、recorded_at、source。
 MAIN_SESSION_FILE = STATE_HOME / "main-session.json"
+# 后台维护给登记的主会话报过的续命令：{resume_reported_session}（见 report_resume 上面的说明）。不记进 main-session.json：
+# 那份由 main-register 整份重写，两个写入方会互相盖掉；这一份只有后台维护写（拿着主会话名字的锁）。
+MAIN_RESUME_FILE = STATE_HOME / "main-resume.json"
 MAIN_RULES_FILE = STATE_HOME / "main-rules.json"
 MAIN_WATCH_LOCK = STATE_HOME / "locks" / "main-watch.lock"  # watch --main 一轮的"算事件 + 写去重记录"
 MAIN_WATCH_DROVER_FILE = STATE_HOME / "main-watch.json"     # watch --main 报过的 drover 自己的事（session_restarted）
@@ -15344,11 +15367,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--slug", help="只看这个任务的 worker 记录；不给取这个名字最新的一份")
     p.add_argument("--dry-run", action="store_true", help="只核对并列出要做的事，不发信号、不改记录")
 
-    sub.add_parser("upkeep", help="后台维护 drover 起的 agent：给 herdr 同步续命令、闲置释放（watch、看板、main-register 每分钟在后台起它）",
+    sub.add_parser("upkeep", help="后台维护 drover 起的 agent 和登记的主会话：给 herdr 同步续命令、闲置释放（watch、看板、"
+                                  "main-register 每分钟在后台起它）",
                    description="一次 herdr agent list，然后：(1) 续命令同步：drover 起的编排者、子编排者、worker（worker 记录、"
-                               "orch.json；herdr 里名字、pane、宿主都对得上）herdr 现在的会话 ID 和上次报的不一样（或还没报过）"
+                               "orch.json；herdr 里名字、pane、宿主都对得上）和登记的 Codex 主会话（main-session.json 记的 pane，"
+                               "按起主会话的参数 -s danger-full-access --no-daemon …）herdr 现在的会话 ID 和上次报的不一样（或还没报过）"
                                "就把\"起它用的参数 + 续这个会话\"报给 herdr（herdr pane report-agent-session），herdr 重启后按它"
-                               "拉回；报上的会话 ID 记进 resume_reported_session。不看闲置释放开没开。(2) 闲置释放开着时跑一遍"
+                               "拉回；报上的会话 ID 记进 resume_reported_session（主会话的在 main-resume.json）。不看闲置释放开没开。"
+                               "(2) 闲置释放开着时跑一遍"
                                "release --idle 的扫描。输出一个 JSON：resume_sync（reported / failed / busy）、idle_release。"
                                f"后台起的输出追加进 ~/.drover/{UPKEEP_LOG.name}；环境变量 DROVER_UPKEEP=0 时 tick 不起它（自测用）。")
 

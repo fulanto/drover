@@ -127,7 +127,7 @@ herdr integration status                          # claude、codex 要是 curren
   - 重启后最早触发后台维护的是主会话的 SessionStart hook：主会话被 herdr 拉回、会话一开始，hook 跑 `main-register --hook`，它在后台起一次 `upkeep`。前提是主会话是装了 drover hook 的 Claude Code（install.py 装的）、开在主工作台、在 Herdr 里，而且离上一次后台维护满 60 秒（重启前那次一般早就过了）。Codex 主会话没有这个 hook，要等它下一条消息跑看板 / main-register。主会话这条路是读代码确认的，没在真实重启里测过（测试会话里没有主会话）。
   - 那一次只批到当时已经停在框上的。herdr 按 workspace / tab 的顺序每隔 100 毫秒拉起一个 agent（herdr 配置 `session.startup_per_agent_delay_ms`，默认 100），实测一个 claude worker 拉回后约 4.6 秒停到框上，后台维护起来后约 2 秒批完、回到 idle。比主会话晚停到框上的，要等下一次后台维护：满 60 秒以后，而且得有 `watch`、看板或 `main-register` 在跑（重启后通常是你给主会话发下一条消息、它重新挂上 `watch --main` 或跑看板的时候）。
   - 等不及就手动跑一次 `~/.drover/bin/drover upkeep`。自己批也行：读屏确认是这个框，按 ↓ 移到 "Yes, add it" 再回车。不要直接回车（光标默认在否定项上：2.1.337 是 "No, start without it"，claude 不带这个目录起来，之后写不了任务状态目录里的报告；2.1.327 是 "No, exit"，直接退出），也不要按 Esc（退出）。退出了、或者没带目录起来的，用 `agent-start --resume` 加原来的参数续。
-- 主会话（你自己起的）drover 不管，参数按你起的时候的。
+- 主会话：`drover start` 起的、或手动起后登记了的 Codex 主会话，也按起主会话的参数（`-s danger-full-access --no-daemon …`）报，记在 `~/.drover/main-resume.json`；Claude Code 主会话按 herdr 自己拼的续（参数本来就是空的）。
 
 ## codex 编排者 / 主会话连不上 Herdr
 

@@ -36,9 +36,10 @@
     agent list 同时列出它们，agent get <pane 或名字> 查得到，agent rename <pane> <名字> 改 name（名字被别的 agent 占着时报错）
   - pane report-agent-session <pane> --source S --agent K --agent-session-id ID --seq N -- <续命令>（drover 报续命令用），同真的
     herdr 0.9.5（src/app/api/panes.rs:1599-1700、src/agent_resume.rs:58-89）：续命令不合格（空、超过 64 个参数或 8KiB、带单引号
-    或控制字符、第一个不是裸命令名）报 invalid_resume_argv；pane 里没有 agent 报 resume_not_accepted；seq 不比这个 agent 上次
-    收的大、报的会话不是它现在的会话（agent_session）、source 不是 herdr:<它的宿主> 时静默丢掉、照样成功。收下的记进这个 agent
-    的 resume_argv（agent 退出、被重新 start 时跟着没了，同真的 herdr 清掉续命令）；每次调用（收没收）都记进
+    或控制字符、第一个不是裸命令名）报 invalid_resume_argv；pane 里没有 agent（agents 里没有、state["panes"] 里也没有在的）报
+    resume_not_accepted；seq 不比这个 agent 上次收的大、报的会话不是它现在的会话（agent_session）、source 不是 herdr:<它的宿主>
+    时静默丢掉、照样成功。收下的记进这个 agent（或 state["panes"] 里那一条）的 resume_argv（agent 退出、被重新 start 时跟着没了，
+    同真的 herdr 清掉续命令）；每次调用（收没收）都记进
     state["resume_reports"]（pane、source、agent、session、seq、argv、applied）。成功时 stdout 为空（同真的）
   - pane get / split / run / close（board --pane / --tab 用）：pane get <id> 返回 state["panes"][id] 的 pane_id、tab_id、
     workspace_id、scroll.viewport_rows（rows，默认 50），不在 panes 里报 pane_not_found；pane split --pane <id> 在同一个 tab
@@ -476,13 +477,17 @@ if cmd == ["pane", "report-agent-session"]:
     if problem:
         fail("invalid_resume_argv", "resume_argv " + problem)
     owner = next((n for n, a in agents.items() if a.get("pane_id") == pane), None)
-    if owner is None:
+    if owner is not None:
+        a = agents[owner]
+        current = agent_view(owner, a).get("agent_session", {}).get("value")
+    elif pane in panes and panes[pane].get("present", True):  # 按 pane 登记的（可以没名字）
+        a = panes[pane]
+        current = pane_record(pane, a).get("agent_session", {}).get("value")
+    else:
         fail("resume_not_accepted", "resume_argv requires the reporter to hold the pane; "
                                     "report its state with pane.report_agent first")
-    a = agents[owner]
     seq = int(opt("--seq", "0"))
     newer = seq > a.get("report_seq", -1)
-    current = agent_view(owner, a).get("agent_session", {}).get("value")
     kind = a.get("agent", "claude")
     applied = (newer and opt("--agent-session-id") == current and (opt("--source"), opt("--agent")) == ("herdr:" + kind, kind))
     if newer:
