@@ -21,7 +21,7 @@
    - 重跑时和上次对得上的步骤不重叠（全对上就什么都不动，`applied` 为空）；某个条目之后又改了（发回 worker 修过），从它那一步起重叠，叠完之后在试集成里做过的改动先存成 `saved_fixes` 的 patch（`git -C <试集成WT> apply --3way <patch>` 打回去）。上游之后又动了不换起点（`upstream_moved`，已解的冲突不白解）；要在最新上游上重来加 `--restart`。
 2. **合并才有的修正**：只有合在一起才需要的改动（比如一个条目删了另一个条目还在调的函数）：能归到某个条目的发回那个条目的 worker 改，改完重跑 `trial`；两边都在才能改的，直接在试集成 worktree 里改（不提交）。重跑 `trial` 时 `fixes` 列出叠完之后改过的文件。
 3. **整体检查**：命令和下面正式集成第 3 步一样，只是 `--wt` 换成试集成 worktree、存档换成 `accept-trial-<仓库名>.json`（`trial` 返回的 `next` 里有）。结论记进试集成状态：检查的是工作区整体状态写成的树（没提交，不是 HEAD 的树）；还没叠完、有没解决的冲突时不检查。没过就照主干第 6.1 节发回对应条目的 worker（或者改合并修正），重跑 `trial` 再检查。
-4. **写进请用户批推送的 rollup**："需要你决定"里问推送那一条带上"验证"：一行试集成的整体检查（命令 → 结果 → 编排者重跑 → `accept-trial-<仓库名>.json`，写明试集成的树：`integration_check.tree` 的短 sha），一行解了哪些冲突（`resolved`：哪个条目、哪些文件、怎么合的），一行合并才有的修正（`fixes`，没有写"无"），写法同主干"编排者模式"的"验证"。然后照常标"等你决定"问推送；主会话转达前按这几行审（routing.md"转达前先审"第 5 条），没有试集成的会打回。
+4. **写进请用户批推送的 rollup**："需要你决定"里问推送那一条带上"验证"：一行试集成的整体检查（命令 → 结果 → 编排者重跑 → `accept-trial-<仓库名>.json`，写明试集成的树：`integration_check.tree` 的短 sha），一行解了哪些冲突（`resolved`：哪个条目、哪些文件、怎么合的），一行合并才有的修正（`fixes`，没有写"无"），一行"复杂度、重复"（重复取这次整体检查的 `duplicates`），写法同主干"编排者模式"的"验证"。然后照常标"等你决定"问推送；主会话转达前按这几行审（routing.md"转达前先审"第 5 条），没有试集成的会打回。
 5. **批了之后**：照下面第 1–5 步正式集成。按条目提交时把条目 worktree 里的改动全部提交（和试集成叠的那份一样），integrate 遇到试集成里解过的同一个冲突（同一份提交、摘之前的树也一样）就按试集成解过的直接还原、接着摘（返回 `replayed`），不用再解。integrate 返回的 `trial` 写明集成完的树和试集成验过的树对不对得上（`matches_head`、`differs`）：对得上就跳过第 3 步的整体检查，push 认试集成的检查（`check_from: trial`）；只差合并修正时按返回的 `next` 补一个"集成修正"提交（`git -C <集成WT> restore --source=<试集成的树> --staged --worktree :/` 再提交），树就相等了；差的不止这些（批了之后条目又改过）就照第 3 步跑。
 6. 试集成 worktree 留着，收尾时 `cleanup --slug` 和别的 worktree 一起核实、清掉（没提交的内容都在推上去的分支里才删）；不推了、要提前丢掉的用 `cleanup --slug <slug> --probe --wt <试集成WT>`（先存 patch）。
 
@@ -45,7 +45,7 @@
    - `source_sync` / `warnings` 和主干第 3.1 节一样看；`base` 是下一步整体检查的 `--base`；`source_workspace_opened` 记进状态文件。
 3. **整体检查一次**（集成完的树等于试集成验过的树时跳过：push 认试集成的检查，见第 5 步）：`drover accept --wt <集成WT> --base <base> --save <slug>/accept-integrate-<仓库名>.json --brief --integration --verify "<tsc>" --verify "<build>" --verify-baseline "<全量测试>" [--verify-baseline "<lint>"] [--verify "<i18n 等仓库门禁>"]`，放后台跑（见附录）。全量测试只在这里跑；vitest 整套里才出现的偶发失败会自动复核（主干第 6.1 节）。`--integration` 不建图、不跑 crapper，改由 dryer 扫全仓找重复；它还把检查的提交、树和过没过记进集成状态（返回的 `integration_check`），第 5 步 push 按它核对，所以整体检查一定带 `--integration`、在干净的（都提交了的）集成 worktree 上跑。通过后把返回的 `head`（这次全量通过的提交）记进状态文件，下面"再跑检查"要用。
    - 有前后依赖的加 `--serial` 逐条跑，比如某条门禁要读 build 的产物，或者两条命令会写同一个产物目录。
-   - **重复**（`duplicates`，dryer，相似度 ≥ 0.8）：只留至少一边碰到这次改动行的重复对（`duplicates.pairs`，`文件:起-止` 两两一对；`candidates` 是全仓一共几对）。每一对要么合并，要么在汇报里写不合并的理由，发回对应条目的 worker 改或让它补理由；没碰到改动的旧重复不管。`duplicates.ok: false` 带 `error`（"测不了：…"）**不算不通过**，状态文件记一行；`skipped: true` 是开关关了。
+   - **重复**（`duplicates`，dryer，相似度 ≥ 0.8）：只留至少一边碰到这次改动行的重复对（`duplicates.pairs`，`文件:起-止` 两两一对；`candidates` 是全仓一共几对）。每一对要么合并，要么在汇报里写不合并的理由，发回对应条目的 worker 改或让它补理由；没碰到改动的旧重复不管。`duplicates.ok: false` 带 `error`（"测不了：…"）**不算不通过**，状态文件记一行，同时写进汇报"验证"里"复杂度、重复"那一行（写法见主干"编排者模式"的"验证"一段）；`skipped: true` 是开关关了，那一行写"关了"。
 
    **和基线比**（`--verify-baseline`）：仓库基线本来就有失败的命令（常见是全量测试、lint；具体哪些，看仓库规范或 playbook）放 `--verify-baseline`，不放 `--verify`。命令通过就和普通 verify 一样；失败时脚本和 `--base` 比失败条目，只看有没有新增（基线上重跑哪些文件、缓存，见 docs/reference.md 的 accept）：
    - 没有新增失败 → 判通过，`note` 写明"失败 N 条全部是基线上本来就有的"，`baseline.fixed` 列出这次修好的（只统计重跑了的文件）；
