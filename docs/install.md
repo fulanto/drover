@@ -143,7 +143,7 @@ python3 ~/.drover/pkg/install.py --check   # 装好以后：检查安装状态�
 
 **两个宿主都没检测到、又没传 `--host` 时**：退出码 2，提示你用 `--host claude|codex|both` 说要哪个（install 会把它一起装上），也列出两个的官方安装命令。
 
-**验收工具**：install 默认还会装两个工具 crapper、dryer 到 `~/.drover/tools`（本机有 Python 3.11+ 时每个约 18MB、十几秒；没有时还会下一份 drover 自己的 Python 和 uv，全新环境实测共 137MB、114 秒，随网速变），要从 GitHub clone、从 PyPI 装依赖，要 Python 3.11+ 而且建得了 venv（本机没有、或者有但建不了 venv 时自动用 uv 装一份进同一个目录）。装不上（没网、pip 失败）只记警告，不影响 drover 本身，也不改 install 的退出码；不想要就在 `~/.drover/config.json` 写 `"quality_tools": false`。详见[验收工具](quality-tools.md)。
+**验收工具**：install 默认还会装两个工具 crapper、dryer 到 `~/.drover/tools`（本机有 Python 3.11+ 时连同语法包全新环境实测共 63MB、34 秒；没有时还会下一份 drover 自己的 Python 和 uv，实测共 179MB、71 秒，随网速变），要从 GitHub clone、从 PyPI 装依赖，要 Python 3.11+ 而且建得了 venv（本机没有、或者有但建不了 venv 时自动用 uv 装一份进同一个目录）。装不上（没网、pip 失败）只记警告，不影响 drover 本身，也不改 install 的退出码；不想要就在 `~/.drover/config.json` 写 `"quality_tools": false`。详见[验收工具](quality-tools.md)。
 
 **装完之后**，汇总的"下一步"按编号写好了怎么开始用（和[开主会话](usage.md#开主会话)一样）：在终端里运行 `~/.drover/bin/drover start`——是在终端里敲这条命令，不是打开桌面版 Herdr 那个应用（install 把 `~/.drover/bin` 加进 shell 配置之后，新开的终端里直接敲 `drover start`；herdr、claude 刚装进 `~/.local/bin` 的，要先开一个新终端让 PATH 生效；没让加 PATH 的，给出手动加的写法）。它把 Herdr 开起来、在主工作台起好主会话（两个宿主都装了时先问你起 Claude Code 还是 Codex、照提示选了才起，不想被问就带 `--kind claude` 或 `--kind codex`）、批掉"是否信任这个文件夹"的框，再把终端接进去；主会话已经开着就直接接进去。要你自己做的：第一次登录（`claude` 按浏览器提示；Codex 先 `codex login`）、MCP 之类它不认的弹窗接进去之后自己点掉、离开时 `ctrl+b` 再 `q`、下次回来还是 `drover start`。drover 只能在命令行版 Herdr 的 pane 里用。
 
@@ -223,7 +223,7 @@ python3 install.py --workspace ~/work --repo-dir ~/work/company --repo-dir ~/wor
 - 缺的外部依赖，你同意（或带了 `--install-deps`）时用官方安装脚本装：你选的宿主缺的那个命令行到 `~/.local/bin/claude` 或 `~/.local/bin/codex`，接飞书又一个 node 都没有时 nvm 和 Node 22 到 `~/.nvm`，从 git clone 装又没有 herdr 时 herdr 到 `~/.local/bin/herdr`（见[最短路径](#最短路径)）。这几样是 install 往 `~/.drover` 以外装的全部东西；都在家目录、都不用 sudo。目录不在 PATH 里时，同一次同意里还会往 shell 启动文件（zsh：`~/.zshrc`；bash：macOS 是 `~/.bash_profile`，Linux 是 `~/.bashrc`）末尾加一段带 `# >>> drover PATH >>>` 标记的 PATH（改之前备份，见[最短路径](#最短路径)；drover 自己的 `~/.drover/bin` 不在 PATH 里时也加进这一段，用自带的 herdr 时还有加在末尾的 `~/.drover/tools/herdr/bin`）。装过哪几样、PATH 加在哪个文件都记在安装记录里；`--uninstall` 不删这几样、只列出来，PATH 那一段会删掉
 - `~/.drover/releases/<版本>/`：解开的发布包，一版一个目录，更新时只留新装的和上一版；`~/.drover/downloads/`：下到一半的包，做成了就删。这两个目录由安装命令（入口脚本）写，只有 drover 往里放东西
 - `~/.drover/tools/herdr/`：发布包自带的 herdr（`<版本>/herdr` 是程序文件，`bin/herdr` 是指向正在用的那一版的软链，见[自带的 herdr](#自带的-herdr)）
-- `~/.drover/tools/` 里其余的：验收工具 crapper、dryer（钉提交，各自一个 `.venv`），本机没有能建 venv 的 Python 3.11+ 时还有 uv 装的 `python/`（没有 uv 时还有 drover 私有的 `bin/uv`），第一次分析某种语言时下载的 tree-sitter 语法包 `grammars/`。装不上只记警告（见[验收工具](quality-tools.md)）；`"quality_tools": false` 时不装
+- `~/.drover/tools/` 里其余的：验收工具 crapper、dryer（钉提交，各自一个 `.venv`，里面的依赖锁了版本：tree-sitter 0.26.1、tree-sitter-language-pack 1.25.2；装完真分析一段样例代码，分析不了算没装上），本机没有能建 venv 的 Python 3.11+ 时还有 uv 装的 `python/`（没有 uv 时还有 drover 私有的 `bin/uv`，钉版本 0.11.16），tree-sitter 语法包 `grammars/`（装完那次分析先下好 Python 的，别的语言第一次分析时再下）。装不上只记警告；以前装的依赖版本和锁的不一样时，`drover update`、重跑 install 会按锁的版本重装（见[验收工具](quality-tools.md)）；`"quality_tools": false` 时不装
 - `~/.drover/pkg` → 包根目录（发布包：软链到 `~/.drover/releases/<版本>`；从 git clone 装的 link 模式：软链到 clone，copy 模式：副本）
 - `~/.drover/bin/drover` → `~/.drover/pkg/bin/drover`（所有文档和权限规则里写的都是这个路径）
 - `~/.drover/config.json`：`workspace`、`repo_dirs`，传了 `--profile` 时还有 `profile`，传了 `--oncall` / `--no-oncall` 时还有 `oncall: true` / `false`（见[配置](configuration.md)）

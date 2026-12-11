@@ -9884,11 +9884,14 @@ def run_verifies(wt: str, jobs: list, timeout: float, *, lock: bool, serial: boo
 
 # ---------------------------------------------------------------- accept：复杂度（crapper）、重复（dryer）
 
-# 验收工具（install.py 装的，钉的版本和"换版本时要核对"见那边 QUALITY_TOOLS 的注释）：STATE_HOME/tools/<工具>/.venv。
+# 验收工具（install.py 装的：钉提交、依赖锁版本、装完照这里的调用方式真分析过一段样例，见那边 QUALITY_TOOLS、
+# QUALITY_TOOLS_DEPS 的注释和"换版本时要核对"）：STATE_HOME/tools/<工具>/.venv。依赖版本和锁的不一致（以前不锁版本时装坏的）
+# 由 install 的计划阶段判出来，drover update / 重跑 install 时重装；这里不另查。
 # 条目验收跑 crapper（只算复杂度），集成检查（--integration）跑 dryer。没装、出错只报"测不了"，不挡验收。
 # config 的 quality_tools 是 false、或 DROVER_QUALITY_TOOLS=0 时两步都不跑（和 install.py 一致）。
 TOOLS_DIR = STATE_HOME / "tools"
-# tree-sitter 语法包：第一次分析某种语言时两个工具从 GitHub 下载，放 drover 自己的目录（默认在 ~/Library/Caches），卸载一起删。
+# tree-sitter 语法包：第一次分析某种语言时两个工具从 GitHub 下载（install 装完自检时先下好 Python 的），放 drover 自己的目录
+# （默认在 ~/Library/Caches），卸载一起删。
 TOOLS_GRAMMARS = TOOLS_DIR / "grammars"
 QUALITY_OFF_REASON = "关了（config.json 的 quality_tools 是 false，或 DROVER_QUALITY_TOOLS=0）"
 # 圈复杂度到这个数就报：crapper 的 CRAP = CC² × (1 − 覆盖率)³ + CC，覆盖率 100% 时 CRAP 就是 CC，所以 CC ≥ 10 的函数测试

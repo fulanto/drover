@@ -253,10 +253,11 @@ find ~/.claude ~/.codex ~/.drover <主工作台> -maxdepth 3 -name "*.bak-drover
 
 ## 验收工具没装上，或者验收里报"测不了"
 
-- install 的汇总里写"只记警告"、`--check` 里"验收工具 crapper / dryer"或"验收工具用的 Python 3.11+"是 `!`：提示里写了哪一步失败（git clone、uv、`pip install -e`）和原因（留报错的最后十来行，说怎么办的那一行在里面），多半是访问不了 GitHub 或 PyPI。网络好了以后重跑 install，或者 `~/.drover/bin/drover update`，会按钉的版本补装。
+- install 的汇总里写"只记警告"、`--check` 里"验收工具 crapper / dryer"或"验收工具用的 Python 3.11+"是 `!`：提示里写了哪一步失败（git clone、uv、`pip install -e`、`pip check`、装完分析样例代码）和原因（留报错的最后十来行，说怎么办的那一行在里面），多半是访问不了 GitHub 或 PyPI。网络好了以后重跑 install，或者 `~/.drover/bin/drover update`，会按钉的版本补装（依赖按锁的版本）。
+- `--check` 里验收工具的现状是"依赖版本不对"：以前的 drover 装工具时不锁依赖版本，拉到了不兼容的新版（tree-sitter-language-pack 2.x，验收时报 `ImportError: cannot import name 'download'`、"测不了"）。不用手动修：`~/.drover/bin/drover update` 或重跑 install 会按锁的版本重装。
 - 机器上的 Python 版本够、但建不了 venv（Debian / Ubuntu 的 `python3` 没装 `python3-venv` 包时就是这样，`python3 -m venv` 报 `ensurepip is not available`）：install 挑 Python 时会先试它能不能建 venv，不能就跳过它，用 uv 装一份 Python 进 `~/.drover/tools/python`，计划里"验收工具用的 Python 3.11+"那一项的"现状"写明跳过了哪个、为什么。不用你动手；想用系统的那个，自己装上 `python3-venv` 再重跑 install。
 - 没有能用的 Python 3.11+、也装不上 uv：自己装一个能建 venv 的 3.11+（`brew install python@3.12`，或 python.org 的安装包；Debian / Ubuntu 上已经有 3.11+ 的话装上 `python3-venv` 包）再重跑 install。
-- 验收结果里 `complexity` / `duplicates` 写"测不了：…"（汇报"验证"里"复杂度、重复"那一行也会写）：不算验收不通过。"没装"按上一条处理；带 `DownloadError` 的，是第一次分析这种语言时语法包从 GitHub 下不来，下次验收会再试。
+- 验收结果里 `complexity` / `duplicates` 写"测不了：…"（汇报"验证"里"复杂度、重复"那一行也会写）：不算验收不通过。"没装"按上一条处理；带 `DownloadError` 的，是第一次分析这种语言时语法包从 GitHub 下不来，下次验收会再试。install 装完自检时语法包下不来也是这样：提示里写"语法包没从 GitHub 下下来"，工具留着，不用重装。
 - 不想要这两步：`~/.drover/config.json` 写 `"quality_tools": false`（见[验收工具](quality-tools.md)）。
 
 ## 其他

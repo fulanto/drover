@@ -14,10 +14,13 @@
 - **不往你的仓库里写东西**：两个工具平时会在项目里写 `.metrics/`。drover 让 dryer 把它写进临时目录；crapper 不走它的命令行，直接调它取函数的那一层拿名字、复杂度和行号（它的输出没有行号，没法只挑改动的函数）。所以 worktree 里不会多出 `.metrics/`，仓库自己跟踪的 `.metrics/` 也不会被动到。
 - **不分析的文件**：没有扩展名的脚本（比如 `bin/drover`）、测试文件、两个工具不支持的语言，列在 `complexity.skipped_files`。两个工具支持 Clojure、Java、Go、TypeScript / JavaScript、Rust、Python（dryer 不含 JavaScript）。
 
-**怎么装的**：装进 `~/.drover/tools/<工具>`，钉提交（crapper `c757ec7`、dryer `66ff6d2`）：git clone、切到钉的提交、建 `.venv`、`pip install -e`（照工具自带入口脚本的装法，用你自己的 pip 配置），再跑一次 `--help` 确认能用。本机已有 Python 3.11+ 时，每个约 18MB、十几秒。本机没有 3.11+ 时，drover 还会再下一份自己的 Python（还有 uv）：全新环境实测 `~/.drover/tools` 一共 137MB、安装 114 秒，这里面有 pip、uv 的下载，各人网速不同，实际用时会有出入。
+**怎么装的**：装进 `~/.drover/tools/<工具>`，钉提交（crapper `c757ec7`、dryer `66ff6d2`）：git clone、切到钉的提交、建 `.venv`、`pip install --no-deps -e`（用你自己的 pip 配置），依赖锁了版本：tree-sitter 0.26.1、tree-sitter-language-pack 1.25.2（两个工具自己只写了下限；language-pack 2.x 去掉了它们要用的接口，不锁时新装的机器一分析就报 `ImportError`）。`--no-deps` 只装工具和锁里的这两个，再 `pip check` 核对依赖齐全，不会悄悄装上一个没锁的新版。装完照 drover 验收的调用方式真分析一段样例代码（crapper 取函数和圈复杂度、dryer 找一对故意写的重复），分析不了就算没装上——只跑 `--help` 查不出依赖不兼容。本机已有 Python 3.11+ 时，两个工具各约 18MB，加上装完自检时下好的语法包约 26MB，全新环境实测 `~/.drover/tools` 一共 63MB、34 秒。本机没有 3.11+ 时，drover 还会再下一份自己的 Python（还有 uv）：全新环境实测一共 179MB、71 秒。都是在 macOS arm64 上测的，含 pip、uv、语法包的下载，各人网速不同，实际用时会有出入。
 
-- **要 Python 3.11+，还要它建得了 venv**：install 先找 PATH 上的 python3.14…python3.11、python3（macOS 自带的是 3.9，不够），再问 uv；每个版本够的再试一下 `import ensurepip, venv`，不行的跳过（Debian / Ubuntu 的 `python3` 没装 `python3-venv` 包时就建不了 venv），计划里写明跳过了哪个。都没有时，用 uv 装一份 3.12 到 `~/.drover/tools/python`（`--no-bin`，不往 `~/.local/bin` 放东西）。连 uv 也没有，就先用 uv 官方安装脚本装一份 drover 私有的到 `~/.drover/tools/bin`（`UV_NO_MODIFY_PATH=1`，不改 shell 配置）。都在 drover 自己的目录里，卸载时一起删。
-- **语法包**：第一次分析某种语言时，从 GitHub 下载这种语言的 tree-sitter 语法包，放 `~/.drover/tools/grammars`（python、typescript、tsx 三种实测约 29MB、17 秒）。下载失败那次报"测不了"，下次验收自动重试。
+- **已经装坏的会自动重装**：install 的计划阶段（`--check` 也一样）只读 `.venv` 里装着的版本、不联网，和锁的不一样就判为要重装（"依赖版本不对"，写明哪个是什么版本）。`drover update`、重跑 install 时按锁的版本重装。
+- **要 Python 3.11+，还要它建得了 venv**：install 先找 PATH 上的 python3.14…python3.11、python3（macOS 自带的是 3.9，不够），再问 uv；每个版本够的再试一下 `import ensurepip, venv`，不行的跳过（Debian / Ubuntu 的 `python3` 没装 `python3-venv` 包时就建不了 venv），计划里写明跳过了哪个。都没有时，用 uv 装一份 3.12 到 `~/.drover/tools/python`（`--no-bin`，不往 `~/.local/bin` 放东西）。连 uv 也没有，就先用 uv 官方安装脚本装一份 drover 私有的到 `~/.drover/tools/bin`（钉版本 0.11.16，它装的 3.12 补丁版本也就跟着定了；`UV_NO_MODIFY_PATH=1`，不改 shell 配置）。都在 drover 自己的目录里，卸载时一起删。
+- **系统要求**：锁的这一对在 PyPI 上有 Python 3.11–3.14 的 macOS（arm64、x86_64）和 Linux（x86_64、aarch64）wheel，但 tree-sitter-language-pack 的 wheel 要 macOS 15 及以上、glibc 2.34 及以上的 Linux。更老的系统上 pip 只能拿源码包现编译，要 Rust 工具链，没有就装不上（只记警告）。
+- **换版本时**（钉的提交、依赖锁、uv 版本）：先在全新环境（临时 HOME、pip 不用缓存）按改后的 install 真装一遍、真分析一段代码，通过了再改。
+- **语法包**：分析某种语言前，要从 GitHub 下载这种语言的 tree-sitter 语法包，放 `~/.drover/tools/grammars`（python、typescript、tsx 三种实测约 29MB、17 秒）。装完那次分析已经下好 Python 的；别的语言第一次分析时再下，下载失败那次报"测不了"，下次验收自动重试。装完那次要是语法包下不来（`DownloadError`，多半是 GitHub 慢、超了语法包库自己的下载时限），那是网络的事、不是装坏了：`.venv` 留着，只记警告，验收第一次分析时再下。
 - **装不上**（没网、访问不了 GitHub / PyPI、pip 失败）：删掉半截的 `.venv`，这一项只记警告，drover 其余照装，install 退出码不变；`drover update` 的输出里写"只记警告"。之后重跑 install 或 `drover update` 会按钉的版本补装；`--check` 里只算提示（`!`）。
 - **不想要**：`~/.drover/config.json` 写 `"quality_tools": false`（环境变量 `DROVER_QUALITY_TOOLS=0` 也行）。之后不装、不查，验收时两步都不跑；已经装的不会被卸掉，要删就 `rm -rf ~/.drover/tools`。
 

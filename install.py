@@ -24,6 +24,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -274,19 +275,79 @@ PATH_BY_DROVER = f"目录不在 PATH 里时，由\"{PATH_STEP_LABEL}\"那一项�
 GIT_HINT = {"Darwin": "xcode-select --install（或 brew install git）", "Linux": "sudo apt-get install git / sudo dnf install git"}
 
 # 验收工具：Robert C. Martin 的 crapper（圈复杂度）和 dryer（重复代码），都是 0BSD。条目验收跑 crapper（只算复杂度，不跑测试），
-# 集成检查跑 dryer（扫全仓，只留碰到改动的重复）。装在 drover 自己的目录，钉提交；装不上只记警告（不挡安装、退出码不变），
-# 验收时报"测不了"。config.json 写 "quality_tools": false（或环境变量 DROVER_QUALITY_TOOLS=0）就不装、验收也不跑。
+# 集成检查跑 dryer（扫全仓，只留碰到改动的重复）。装在 drover 自己的目录，钉提交，依赖锁版本（QUALITY_TOOLS_DEPS）；装完照
+# bin/drover 的调用方式真分析一段样例（TOOL_PROBES）。装不上、分析不了只记警告（不挡安装、退出码不变），验收时报"测不了"。
+# config.json 写 "quality_tools": false（或环境变量 DROVER_QUALITY_TOOLS=0）就不装、验收也不跑。
 # 换版本时要核对：bin/drover 的 CRAP_SPANS_SCRIPT 直接调 crapper 的内部接口（crapper.discover.language_of / is_test_file、
 # crapper.languages.functions_in_file，Function 的 name、namespace、complexity、start_line、end_line），dryer 读的是
 # <root>/.metrics/dry.edn 的格式（:candidates，:left / :right 的 :file、:start-line、:end-line）。两样的格式自测里都有。
+# 换钉的提交或依赖锁时，先在全新环境（临时 HOME、pip 不用缓存）按 install 真装一遍、真分析一段代码，通过了再改这里：
+# 只跑 --help 查不出依赖不兼容（两个工具都在函数里才 import 语法包，--help 不走到）。
 TOOLS_DIR = STATE_HOME / "tools"
 QUALITY_TOOLS = {
     "crapper": ("https://github.com/unclebob/crapper.git", "c757ec79a6c15dc815238bbd9c2f4601eb54d3cc"),
     "dryer": ("https://github.com/unclebob/dryer.git", "66ff6d21a42c04afcad89c78a80066176d1294b0"),
 }
+# 两个工具运行时要的全部第三方包，锁死版本（两个工具的 pyproject 都只写了下限 tree-sitter>=0.24、
+# tree-sitter-language-pack>=0.7；language-pack 2.x 去掉了它们在用的 download，不锁时新装的机器拉到 2.x，一分析就 ImportError）。
+# pip install --no-deps 只装工具本身和这几个，再 pip check 核对它们满足工具声明的依赖：工具换了提交、多要一个包时 pip check
+# 报出来，不会悄悄装上一个没锁的最新版。计划阶段对比 .venv 里装着的版本（tool_state），不一致就重装。
+# 这一对在 PyPI 上有 Python 3.11–3.14 × macOS arm64 / x86_64 × Linux x86_64 / aarch64 的 wheel；language-pack 的 wheel 要
+# macOS 15+、glibc 2.34+，更老的系统上 pip 会退到源码包，它要用 Rust 工具链现编译（build-backend 是 maturin），没有就装不上，
+# 只记警告。
+QUALITY_TOOLS_DEPS = {"tree-sitter": "0.26.1", "tree-sitter-language-pack": "1.25.2"}
 QUALITY_TOOLS_ENV = "DROVER_QUALITY_TOOLS_SOURCE"  # 自测用：JSON {"工具": ["clone 地址", "提交"]} 代替上面的表，不联网
 QUALITY_SWITCH_ENV = "DROVER_QUALITY_TOOLS"         # 0 / false / off：和 config 的 quality_tools: false 一样（和 bin/drover 一致）
 QUALITY_OFF = "关了（config.json 的 quality_tools 是 false，或 DROVER_QUALITY_TOOLS=0）：不装、不查，验收也不跑"
+# tree-sitter 语法包（bin/drover 的 TOOLS_GRAMMARS）：第一次分析某种语言时两个工具从 GitHub 下载，放这里。
+TOOLS_GRAMMARS = TOOLS_DIR / "grammars"
+# 语法包下载失败时语法包库抛的异常（两个工具都不接，带着它的完整类名退出）。装完自检碰到它是网络的事（它自己的下载有个改不了的
+# 总超时，GitHub 慢时会超），不是装坏了：走到下载说明 import 已经过了（12-11 那次不兼容就坏在 import），.venv 留着、只记警告，
+# 验收第一次分析时会再下（和以前一样）；别的分析失败才算没装上。
+GRAMMAR_DOWNLOAD_ERROR = "tree_sitter_language_pack.DownloadError"
+# 装完的自检：照 bin/drover 的调用方式分析一小段 Python（.venv 里的 python，语法包目录同上；第一次会下载语法包，顺便预热）。
+# 两个函数结构一样、只差名字：crapper 要数出圈复杂度大于 1 的函数（这两个都是 3：循环、分支各加 1），dryer 要认出这一对重复。
+TOOL_PROBE_SOURCE = '''\
+def total_price(items, rate):
+    total = 0
+    for item in items:
+        if item.taxable:
+            total += item.price * (1 + rate)
+        else:
+            total += item.price
+    return total
+
+
+def total_weight(parcels, factor):
+    weight = 0
+    for parcel in parcels:
+        if parcel.fragile:
+            weight += parcel.mass * (1 + factor)
+        else:
+            weight += parcel.mass
+    return weight
+'''
+# crapper 走 CRAP_SPANS_SCRIPT 用的那两个接口（language_of、functions_in_file），打印 [[函数名, 圈复杂度], …]。
+CRAPPER_PROBE = r'''
+import json, sys
+from pathlib import Path
+from crapper.discover import language_of
+from crapper.languages import functions_in_file
+path = Path(sys.argv[1])
+found = functions_in_file(language_of(path.name), path.read_text(encoding="utf-8"), path.name, str(path.parent))
+print(json.dumps([[f.name, f.complexity] for f in found]))
+'''
+# .venv 里装着的版本：{包名: 版本，没装是 None}。只读本地的包元数据，不联网（计划阶段、--check 都跑它）。
+VENV_VERSIONS_PROBE = r'''
+import json, sys
+from importlib import metadata
+def version(name):
+    try:
+        return metadata.version(name)
+    except metadata.PackageNotFoundError:
+        return None
+print(json.dumps({name: version(name) for name in sys.argv[1:]}))
+'''
 # 两个工具要 Python 3.11+（它们的 pyproject 都是 requires-python >= 3.11）；macOS 自带的 /usr/bin/python3 是 3.9。
 # 版本够还不行，得建得了 venv：Debian / Ubuntu 的 python3 不带 venv、ensurepip（在 python3-venv 包里），见 venv_ok。
 # 先找本机已有的，再问 uv（也找得到 drover 自己装进 TOOLS_PYTHON_DIR 的那份），都没有才用 uv 装一份进 drover 的目录：
@@ -300,12 +361,17 @@ TOOLS_PYTHON_MANUAL = ("自己装一个能建 venv 的 Python 3.11+（brew insta
 # 没有 uv 时装一份 drover 私有的：官方安装脚本（https://docs.astral.sh/uv/getting-started/installation/），UV_INSTALL_DIR
 # 指到 ~/.drover/tools/bin（脚本把 uv 直接放进这个目录），UV_NO_MODIFY_PATH=1 不改 shell 配置
 # （https://docs.astral.sh/uv/reference/installer/）。卸载时随 ~/.drover/tools 一起删。
+# 钉版本：地址里带版本号就装那一版（同一页 "Request a specific version by including it in the URL"）。不钉时新装的机器拿到的是
+# 当天最新的 uv，它改了 python install 的参数就装不上 Python；钉了 uv，uv python install 3.12 装的补丁版本也跟着定下来
+# （"The available Python versions are bundled with each uv release"，https://docs.astral.sh/uv/reference/cli/ 的 uv python
+# install）。本机已有的 uv（PATH 上的、以前装进 TOOLS_UV 的）照用，不换。换版本时同 QUALITY_TOOLS：先在全新环境真装一遍。
 TOOLS_UV = TOOLS_DIR / "bin" / "uv"
-UV_INSTALL_CMD = "curl -LsSf https://astral.sh/uv/install.sh | sh"
+UV_VERSION = "0.11.16"
+UV_INSTALL_CMD = f"curl -LsSf https://astral.sh/uv/{UV_VERSION}/install.sh | sh"
 UV_INSTALLER_ENV = "DROVER_UV_INSTALLER"  # 自测用：换成别的安装命令（照样交给 sh -c）
-TOOLS_TIMEOUT = 600  # 秒：clone、装 uv / Python、pip install、外部依赖的安装命令，每一步的上限
-TOOLS_MANUAL = (f"~/.drover/bin/drover update 或重跑 {rerun()}会按钉的版本补装；不要验收工具就在 ~/.drover/config.json 写 "
-                "\"quality_tools\": false。没装上时验收里 crapper、dryer 报\"测不了\"，drover 其余功能不受影响")
+TOOLS_TIMEOUT = 600  # 秒：clone、装 uv / Python、pip install、分析样例（含下载语法包）、外部依赖的安装命令，每一步的上限
+TOOLS_MANUAL = (f"~/.drover/bin/drover update 或重跑 {rerun()}会按钉的版本补装（依赖按锁的版本）；不要验收工具就在 "
+                "~/.drover/config.json 写 \"quality_tools\": false。没装上时验收里 crapper、dryer 报\"测不了\"，drover 其余功能不受影响")
 
 # 发布包自带的 herdr：装的人不用自己认识、安装 herdr。
 # - 程序文件由入口脚本（包里的 install.sh）放：解开带 herdr 的全包时，把钉的那个版本放到 HERDR_HOME/<版本>/herdr。install.py
@@ -2660,7 +2726,8 @@ def has_commit(d: Path, pin: str) -> bool:
 
 
 def tool_state(name: str, pin: str) -> tuple:
-    """(现状, 能不能用)：目录在、HEAD 是钉的提交、.venv 里 python -m <工具> --help 跑得通才算能用。"""
+    """(现状, 能不能用)：目录在、HEAD 是钉的提交、.venv 里装着工具本身和锁的依赖版本才算能用。只读 .venv 里的包元数据，
+    不分析、不联网（计划阶段、--check 都走这里）；以前不锁版本装坏的（依赖拉到了不兼容的新版）在这里判为要重装。"""
     d = TOOLS_DIR / name
     if not d.exists():
         return "没装", False
@@ -2668,16 +2735,66 @@ def tool_state(name: str, pin: str) -> tuple:
     if head != pin:
         return f"版本不对（{head[:12] or '不是 git 仓库'}，要 {pin[:12]}）", False
     try:
-        tool_cmd([str(d / ".venv" / "bin" / "python"), "-m", name, "--help"], f"{name} --help", timeout=60)
-    except RuntimeError as exc:
+        out = tool_cmd([str(d / ".venv" / "bin" / "python"), "-I", "-c", VENV_VERSIONS_PROBE, name, *QUALITY_TOOLS_DEPS],
+                       f"读 {name} .venv 里装着的版本", timeout=60)
+        wrong = venv_mismatch(name, json.loads(out))
+    except (RuntimeError, ValueError) as exc:
         return f".venv 用不了（{exc}）", False
+    if wrong:
+        return f"依赖版本不对（{'；'.join(wrong)}）", False
     return f"已装 {pin[:12]}", True
 
 
+def venv_mismatch(name: str, have: dict) -> list:
+    """.venv 里装着的（VENV_VERSIONS_PROBE 的输出）和该有的差在哪：工具本身没装进去、依赖不是锁的版本，一条一句。"""
+    wrong = [] if have.get(name) else [f"{name} 没装进 .venv"]
+    return wrong + [f"{dep} 是 {have.get(dep) or '没装'}，要 {want}" for dep, want in QUALITY_TOOLS_DEPS.items()
+                    if have.get(dep) != want]
+
+
+def locked_reqs() -> list:
+    return [f"{dep}=={want}" for dep, want in QUALITY_TOOLS_DEPS.items()]
+
+
+def probe_crapper(py: str, sample: Path) -> str:
+    out = tool_cmd([py, "-I", "-c", CRAPPER_PROBE, str(sample)], "crapper 分析样例代码", env=grammars_env())
+    found = json.loads(out)
+    if not any(complexity > 1 for _, complexity in found):
+        raise RuntimeError(f"crapper 分析样例代码没数出带分支的函数：{out.strip()}")
+    return "、".join(f"{fn} 圈复杂度 {complexity}" for fn, complexity in found)
+
+
+def probe_dryer(py: str, sample: Path) -> str:
+    """dryer 的命令行（同 bin/drover 的 duplicates_check：--root 放结果的目录，扫描路径给绝对路径），读它写的 dry.edn。"""
+    tool_cmd([py, "-m", "dryer", "--root", str(sample.parent), str(sample)], "dryer 分析样例代码", env=grammars_env())
+    edn = sample.parent / ".metrics" / "dry.edn"
+    pairs = (edn.read_text(errors="replace") if edn.is_file() else "").count("{:score ")
+    if not pairs:
+        raise RuntimeError("dryer 分析样例代码没找出那对故意写的重复（.metrics/dry.edn 里没有候选）")
+    return f"找出 {pairs} 对重复"
+
+
+TOOL_PROBES = {"crapper": probe_crapper, "dryer": probe_dryer}
+
+
+def grammars_env() -> dict:
+    return {"TREE_SITTER_LANGUAGE_PACK_CACHE_DIR": str(TOOLS_GRAMMARS)}
+
+
+def probe_tool(name: str, py: str) -> str:
+    """装完的自检：照 drover 的调用方式真分析 TOOL_PROBE_SOURCE（写进临时目录），返回分析结果；分析不了抛 RuntimeError。"""
+    with tempfile.TemporaryDirectory(prefix="drover-tool-probe-") as tmp:
+        sample = Path(tmp) / "sample.py"
+        sample.write_text(TOOL_PROBE_SOURCE, encoding="utf-8")
+        return TOOL_PROBES[name](py, sample)
+
+
 def ensure_tool(ctx: Ctx, name: str, url: str, pin: str) -> str:
-    """clone（或 fetch）→ 切到钉的提交 → 用 3.11+ 的 python 重建 .venv、pip install -e（同工具自带入口脚本的装法）→ --help。
-    哪一步失败都删掉半截的 .venv（工具的入口脚本只看 .venv/bin/python 在不在，留着就一直坏），只记警告。"""
+    """clone（或 fetch）→ 切到钉的提交 → 用 3.11+ 的 python 重建 .venv → pip install --no-deps -e 工具和锁的依赖、pip check →
+    真分析一段样例（probe_tool）。哪一步失败都删掉半截的 .venv（工具的入口脚本只看 .venv/bin/python 在不在，留着就一直坏），
+    只记警告。"""
     d, venv = TOOLS_DIR / name, TOOLS_DIR / name / ".venv"
+    py = str(venv / "bin" / "python")
     try:
         if not ctx.tools_python:
             raise RuntimeError("没有 Python 3.11+（见上一项）")
@@ -2689,12 +2806,16 @@ def ensure_tool(ctx: Ctx, name: str, url: str, pin: str) -> str:
         tool_cmd(["git", "-C", str(d), "checkout", "--quiet", "--detach", pin], f"git checkout {pin[:12]}")
         shutil.rmtree(venv, ignore_errors=True)
         tool_cmd([ctx.tools_python, "-m", "venv", str(venv)], f"{ctx.tools_python} -m venv")
-        tool_cmd([str(venv / "bin" / "python"), "-m", "pip", "install", "--quiet", "-e", str(d)], "pip install -e")
-        tool_cmd([str(venv / "bin" / "python"), "-m", name, "--help"], f"{name} --help", timeout=60)
-    except RuntimeError as exc:
+        tool_cmd([py, "-m", "pip", "install", "--quiet", "--no-deps", "-e", str(d), *locked_reqs()], "pip install -e")
+        tool_cmd([py, "-m", "pip", "check"], "pip check")
+        found = probe_tool(name, py)
+    except (RuntimeError, ValueError) as exc:
+        if GRAMMAR_DOWNLOAD_ERROR in str(exc):
+            raise StepWarning(f"{name} 装好了 {pin[:12]}（依赖是锁的版本），但装完自检时 tree-sitter 语法包没从 GitHub 下下来，"
+                              f"这次没能真分析：{exc}。.venv 留着，验收第一次分析时会再下")
         shutil.rmtree(venv, ignore_errors=True)
         raise StepWarning(f"{name} 没装上：{exc}；{TOOLS_MANUAL}")
-    return f"装好了 {pin[:12]}"
+    return f"装好了 {pin[:12]}，分析样例：{found}"
 
 
 def tools_python_missing(skipped: list) -> tuple:
@@ -2743,7 +2864,8 @@ def plan_quality_tools(ctx: Ctx) -> list:
         step = Step(f"tool-{name}", f"验收工具 {name}", disp(d), state)
         if not ok:
             step.action = (f"{'' if d.exists() else f'clone {url}，'}切到 {pin[:12]}，用 Python 3.11+ 重建 .venv、"
-                           "pip install -e，跑一次 --help；装不上只记警告")
+                           f"按锁的版本 pip install --no-deps -e（{' '.join(locked_reqs())}）、pip check，"
+                           f"真分析一段样例代码（第一次会下载语法包到 {disp(TOOLS_GRAMMARS)}）；装不上只记警告")
             step.run, step.level = (lambda n=name, u=url, p=pin: ensure_tool(ctx, n, u, p)), "warn"
         tools.append(step)
     return [plan_tools_python(ctx, any(s.run for s in tools))] + tools
@@ -4115,17 +4237,24 @@ EPILOG = f"""\
     ~/.drover/tools/herdr/bin/herdr      正在用的那一份：相对软链 → ../<版本>/herdr
   验收工具（默认装；config.json 写 "quality_tools": false 或环境变量 DROVER_QUALITY_TOOLS=0 就不装、验收也不跑）：
     ~/.drover/tools/crapper、dryer       Robert C. Martin 的 crapper（圈复杂度）、dryer（重复代码），0BSD，钉提交：git clone 后切到
-                                         钉的提交，用 Python 3.11+ 建 .venv、pip install -e，跑一次 --help。条目验收跑 crapper，
-                                         集成检查（accept --integration）跑 dryer。每个约 18MB；第一次分析某种语言时再下载它的
-                                         tree-sitter 语法包到 ~/.drover/tools/grammars
+                                         钉的提交，用 Python 3.11+ 建 .venv，pip install --no-deps -e 工具和锁了版本的依赖
+                                         （{' '.join(locked_reqs())}）、pip check，再照 drover 的
+                                         调用方式真分析一段样例代码（分析不了算没装上）。条目验收跑 crapper，集成检查
+                                         （accept --integration）跑 dryer。每个约 18MB；tree-sitter 语法包放
+                                         ~/.drover/tools/grammars（装完的那次分析先下好 Python 的，别的语言第一次分析时再下）。
+                                         计划阶段（含 --check）只读 .venv 里装着的版本，不联网：和锁的不一样（以前不锁版本时
+                                         装坏的）就判为要重装，drover update、重跑 install 时按锁的版本重装
     Python 3.11+                         先找 PATH 上的 python3.14…python3.11、python3，再 uv python find；要版本够、还要建得了
                                          venv（Debian / Ubuntu 没装 python3-venv 的 python3 建不了，跳过它）。都没有就
                                          uv python install 3.12 --install-dir ~/.drover/tools/python --no-bin（不改 PATH）；
-                                         连 uv 也没有就用官方脚本装一份到 ~/.drover/tools/bin（UV_NO_MODIFY_PATH=1，不改 shell 配置）
-    多大、多久                           本机有 3.11+：两个工具各约 18MB、十几秒。本机没有 3.11+：再加 drover 自己的 Python 和 uv，
-                                         全新环境实测 ~/.drover/tools 共 137MB、安装 114 秒（含 pip、uv 的下载，随网速变）
-    装不上（没网、没 Python、pip 失败）只记警告：删掉半截的 .venv，install 退出码不变，验收时报"测不了"；
-    ~/.drover/bin/drover update 或重跑 {rerun()}会按钉的版本补装。
+                                         连 uv 也没有就用钉了版本（{UV_VERSION}）的官方脚本装一份到 ~/.drover/tools/bin
+                                         （UV_NO_MODIFY_PATH=1，不改 shell 配置）
+    多大、多久                           本机有 3.11+：两个工具各约 18MB，加上装完自检时下好的语法包约 26MB，全新环境实测
+                                         ~/.drover/tools 共 63MB、34 秒。本机没有 3.11+：再加 drover 自己的 Python 和 uv，
+                                         全新环境实测共 179MB、71 秒（都是 macOS arm64 上测的，含 pip、uv、语法包的下载，随网速变）
+    装不上（没网、没 Python、pip 失败、装完分析不了）只记警告：删掉半截的 .venv，install 退出码不变，验收时报"测不了"；
+    ~/.drover/bin/drover update 或重跑 {rerun()}会按钉的版本补装（依赖按锁的版本）。装完自检时只是语法包从 GitHub 下不来
+    （DownloadError）不算装坏：.venv 留着、只记警告，验收第一次分析时再下。
     这几项排在计划的最后（安装记录之后，它们不进安装记录；--uninstall 把 ~/.drover/tools 里这几样都删掉）。
 
 --host 不给时自动判断：PATH 里有 claude 命令、或 ~/.claude 存在 → claude；PATH 里有 codex 命令、或 $CODEX_HOME

@@ -3520,21 +3520,70 @@ elif args[:2] == ["-m", "venv"]:
 else:
     sys.exit(2)
 '''.replace("{no_venv_error!r}", repr(NO_VENV_ERROR))
-# 假 .venv 里的 python：pip install 在设了 FAKE_PIP_FAIL 时失败（值是 1 打印一行报错，别的值原样打印）；-m <工具> --help 打印
-# 用法。调用记进工具目录的 venv-calls.log。
+# 两个工具的依赖锁（install.py 的 QUALITY_TOOLS_DEPS），和按锁装时 pip install 的命令
+TOOLS_LOCK = {"tree-sitter": "0.26.1", "tree-sitter-language-pack": "1.25.2"}
+LOCKED_REQS = " ".join(f"{n}=={v}" for n, v in TOOLS_LOCK.items())
+# 没有 uv 时装 drover 私有的那份：钉版本的官方安装脚本（install.py 的 UV_INSTALL_CMD）
+UV_PINNED_INSTALL = "curl -LsSf https://astral.sh/uv/0.11.16/install.sh | sh"
+# 假 .venv 里的 python。装了什么记在 .venv/installed.json：pip install 按参数写（-e 的目录名当工具名、版本 0.1.0，包==版本照写），
+# 版本探针（-c 里带 importlib 的那段）照它回。分析样例照真的来：crapper 是 -c 里带 functions_in_file 的那段，dryer 是
+# -m dryer --root <目录>；装着的 tree-sitter-language-pack 是 2.x（没有 download）或设了 FAKE_ANALYZE_FAIL 时报 ImportError、
+# 退出码 1（FAKE_ANALYZE_FAIL=download 时报语法包下载超时的 DownloadError），否则 crapper 打印函数和圈复杂度，dryer 往
+# <目录>/.metrics/dry.edn 写一对重复。pip install 在设了 FAKE_PIP_FAIL 时
+# 失败（值是 1 打印一行报错，别的值原样打印）。调用记进工具目录的 venv-calls.log：-c 的代码不记，只记是哪种探针；分析样例记
+# 语法包目录（TREE_SITTER_LANGUAGE_PACK_CACHE_DIR）。
 FAKE_VENV_PYTHON = '''#!{python}
-import os, sys
+import json, os, sys
 from pathlib import Path
-args = sys.argv[1:]
-with (Path(__file__).parent.parent.parent / "venv-calls.log").open("a") as f:
-    f.write(" ".join(args) + "\\n")
+VENV = Path(__file__).parent.parent
+INSTALLED = VENV / "installed.json"
+args = [a for a in sys.argv[1:] if a != "-I"]
+
+
+def log(line):
+    with (VENV.parent / "venv-calls.log").open("a") as f:
+        f.write(line + "\\n")
+
+
+def installed():
+    return json.loads(INSTALLED.read_text()) if INSTALLED.exists() else {}
+
+
+def analyze(tool):
+    log("analyze " + tool + " grammars=" + os.environ.get("TREE_SITTER_LANGUAGE_PACK_CACHE_DIR", ""))
+    if os.environ.get("FAKE_ANALYZE_FAIL") == "download":
+        print("Traceback (most recent call last):")
+        print("tree_sitter_language_pack.DownloadError: Download error: Failed to read download body: timeout: global")
+        sys.exit(1)
+    if (installed().get("tree-sitter-language-pack") or "").startswith("2.") or os.environ.get("FAKE_ANALYZE_FAIL"):
+        print("Traceback (most recent call last):")
+        print("ImportError: cannot import name 'download' from 'tree_sitter_language_pack'")
+        sys.exit(1)
+
+
 if args[:3] == ["-m", "pip", "install"]:
+    log(" ".join(args))
     fail = os.environ.get("FAKE_PIP_FAIL")
     if fail:
         print("ERROR: No matching distribution found for setuptools>=68" if fail == "1" else fail)
         sys.exit(1)
-elif args[:1] == ["-m"] and args[2:] == ["--help"]:
-    print("Usage: " + args[1])
+    pins = dict(a.split("==", 1) for a in args if "==" in a)
+    INSTALLED.write_text(json.dumps({Path(args[args.index("-e") + 1]).name: "0.1.0", **pins}))
+elif args[:3] == ["-m", "pip", "check"]:
+    log(" ".join(args))
+    print("No broken requirements found.")
+elif args[:1] == ["-c"] and "importlib" in args[1]:
+    log("versions " + " ".join(args[2:]))
+    have = installed()
+    print(json.dumps({n: have.get(n) for n in args[2:]}))
+elif args[:1] == ["-c"] and "functions_in_file" in args[1]:
+    analyze("crapper")
+    print(json.dumps([["total_price", 3], ["total_weight", 3]]))
+elif args[:2] == ["-m", "dryer"]:
+    analyze("dryer")
+    metrics = Path(args[args.index("--root") + 1]) / ".metrics"
+    metrics.mkdir(parents=True, exist_ok=True)
+    (metrics / "dry.edn").write_text('{:candidates [\\n {:score 1.0\\n  :language "python"}\\n]}\\n')
 else:
     sys.exit(2)
 '''
@@ -3565,8 +3614,9 @@ else:
 
 
 class QualityToolsTests(InstallTestBase):
-    """验收工具默认装进 ~/.drover/tools：装成功、装失败只记警告（install 退出码不变）、卸载删掉、--check 只提示、开关关掉不装；
-    本机没有 Python 3.11+ 时装一份 drover 私有的 uv、再用它装 Python。"""
+    """验收工具默认装进 ~/.drover/tools：按锁的依赖版本装、装完真分析一段样例（分析不了算没装上）、已装的依赖版本不对判为要重装、
+    装失败只记警告（install 退出码不变）、卸载删掉、--check 只提示、开关关掉不装；本机没有 Python 3.11+ 时装一份 drover 私有的
+    uv（钉版本）、再用它装 Python。"""
 
     def setUp(self) -> None:
         super().setUp()
@@ -3605,6 +3655,18 @@ class QualityToolsTests(InstallTestBase):
         log = self.tools / name / "venv-calls.log"
         return log.read_text().splitlines() if log.exists() else []
 
+    def installed(self, name: str) -> dict:
+        """假 .venv 里装着的包（假 pip install 写的）：{包名: 版本}。"""
+        return json.loads((self.tools / name / ".venv" / "installed.json").read_text())
+
+    def assert_installed_locked(self, name: str) -> None:
+        """按锁装、装完真分析了一段样例：pip install --no-deps 只装工具和锁里的版本，pip check，再照 drover 的调用方式分析
+        （crapper 走 functions_in_file，dryer 走命令行），语法包放 ~/.drover/tools/grammars。"""
+        calls = self.venv_calls(name)
+        self.assertEqual(calls[-3:], [f"-m pip install --quiet --no-deps -e {self.tools / name} {LOCKED_REQS}",
+                                      "-m pip check", f"analyze {name} grammars={self.tools / 'grammars'}"])
+        self.assertEqual(self.installed(name), {name: "0.1.0", **TOOLS_LOCK})
+
     def install(self, *args: str, rc: int = 0, env: dict = None) -> dict:
         return self.install_json("--host", "claude", *self.ws_args(), *args, rc=rc, env=env)
 
@@ -3638,20 +3700,24 @@ class QualityToolsTests(InstallTestBase):
             self.assertTrue(self.step(out, f"tool-{name}")["result"].startswith("完成"), out)
 
     def test_install_check_rerun_uninstall(self) -> None:
-        """装成功：clone、切到钉的提交、建 .venv、pip install -e、--help；重跑什么都不动；--check 是 ✓；卸载删掉 ~/.drover/tools"""
+        """装成功：clone、切到钉的提交、建 .venv、按锁的版本 pip install -e、pip check、真分析一段样例；重跑什么都不动（计划只读
+        .venv 里装着的版本，不再分析）；--check 是 ✓；卸载删掉 ~/.drover/tools"""
         out = self.install()
         self.assertTrue(out["ok"], out)
         self.assertEqual(self.step(out, "tools-python")["state"], "Python 3.11")
         for name in QUALITY_TOOL_NAMES:
-            self.assertTrue(self.step(out, f"tool-{name}")["result"].startswith("完成"), out)
+            step = self.step(out, f"tool-{name}")
+            self.assertTrue(step["result"].startswith("完成"), out)
+            self.assertIn("分析样例", step["result"])
             self.assertEqual(self.head(name), self.pins[name][1])
             self.assertTrue((self.tools / name / ".venv" / "bin" / "python").is_file())
-            self.assertEqual(self.venv_calls(name)[:2], [f"-m pip install --quiet -e {self.tools / name}",
-                                                         f"-m {name} --help"])
+            self.assertEqual(len(self.venv_calls(name)), 3)
+            self.assert_installed_locked(name)
         again = self.install()
         for name in QUALITY_TOOL_NAMES:
             step = self.step(again, f"tool-{name}")
             self.assertEqual((step["changes"], step["state"]), (False, f"已装 {self.pins[name][1][:12]}"))
+            self.assertEqual(self.venv_calls(name)[3:], [f"versions {name} {' '.join(TOOLS_LOCK)}"])
         self.assertEqual(self.step(again, "tools-python")["state"], "用不着（两个工具都装好了）")
         check = self.install_json("--check")
         verdicts = dict(zip([s["key"] for s in check["steps"]], check["verdicts"]))
@@ -3684,10 +3750,75 @@ class QualityToolsTests(InstallTestBase):
         fixed = self.install()
         self.assertTrue(all(self.step(fixed, f"tool-{n}")["result"].startswith("完成") for n in QUALITY_TOOL_NAMES), fixed)
 
+    def test_analysis_failure_is_not_installed(self) -> None:
+        """装完真分析样例失败（比如依赖的新版去掉了工具要的接口，--help 照样跑得通）：算没装上——只记警告、删掉 .venv、提示里
+        有分析的报错；--check 只提示；分析好了重跑就装上"""
+        env = {**self.env, "FAKE_ANALYZE_FAIL": "1"}
+        out = self.install(env=env)
+        self.assertTrue(out["ok"], out)
+        for name in QUALITY_TOOL_NAMES:
+            step = self.step(out, f"tool-{name}")
+            self.assertTrue(step["result"].startswith("警告"), step)
+            self.assertIn(f"{name} 没装上：{name} 分析样例代码 退出码 1", step["note"])
+            self.assertIn("ImportError: cannot import name 'download'", step["note"])
+            self.assertFalse((self.tools / name / ".venv").exists())
+        check = self.install_json("--check")
+        verdicts = dict(zip([s["key"] for s in check["steps"]], check["verdicts"]))
+        self.assertEqual([verdicts[f"tool-{n}"] for n in QUALITY_TOOL_NAMES], ["warn", "warn"])
+        fixed = self.install()
+        for name in QUALITY_TOOL_NAMES:
+            self.assertTrue(self.step(fixed, f"tool-{name}")["result"].startswith("完成"), fixed)
+            self.assert_installed_locked(name)
+
+    def test_grammar_download_failure_keeps_venv(self) -> None:
+        """装完自检时语法包从 GitHub 下不来（语法包库自己的下载超时，DownloadError）：是网络的事，不是装坏了——.venv 留着
+        （依赖是锁的版本），只记警告、写明验收第一次分析时会再下；之后的计划认它已装好，不再重装"""
+        env = {**self.env, "FAKE_ANALYZE_FAIL": "download"}
+        out = self.install(env=env)
+        self.assertTrue(out["ok"], out)
+        for name in QUALITY_TOOL_NAMES:
+            step = self.step(out, f"tool-{name}")
+            self.assertTrue(step["result"].startswith("警告"), step)
+            for words in ("语法包没从 GitHub 下下来", "DownloadError", "验收第一次分析时会再下"):
+                self.assertIn(words, step["note"])
+            self.assertNotIn("没装上", step["note"])
+            self.assertEqual(self.installed(name), {name: "0.1.0", **TOOLS_LOCK})
+        again = self.install()
+        for name in QUALITY_TOOL_NAMES:
+            self.assertFalse(self.step(again, f"tool-{name}")["changes"], again)
+
+    def test_wrong_dep_versions_reinstall(self) -> None:
+        """已经装坏的机器（以前不锁版本，.venv 里是 tree-sitter 0.27.0、tree-sitter-language-pack 2.1.1，HEAD 是钉的提交、
+        --help 也跑得通）：计划判为要重装、写明哪个版本不对；--check 只读 .venv 里装着的版本（不分析、不联网），是提示；
+        重跑 install（drover update 也是重跑它）按锁的版本重装，装完分析得了；没坏的那个不动"""
+        self.assertTrue(self.install()["ok"])
+        broken = {"crapper": "0.1.0", "tree-sitter": "0.27.0", "tree-sitter-language-pack": "2.1.1"}
+        (self.tools / "crapper" / ".venv" / "installed.json").write_text(json.dumps(broken))
+        calls_before = len(self.venv_calls("crapper"))
+        check = self.install_json("--check")
+        verdicts = dict(zip([s["key"] for s in check["steps"]], check["verdicts"]))
+        self.assertEqual((verdicts["tool-crapper"], verdicts["tool-dryer"]), ("warn", "ok"))
+        state = self.step(check, "tool-crapper")["state"]
+        for words in ("依赖版本不对", "tree-sitter 是 0.27.0，要 0.26.1", "tree-sitter-language-pack 是 2.1.1，要 1.25.2"):
+            self.assertIn(words, state)
+        self.assertEqual(self.venv_calls("crapper")[calls_before:], [f"versions crapper {' '.join(TOOLS_LOCK)}"])
+        plan = self.step(self.install("--dry-run"), "tool-crapper")
+        self.assertTrue(plan["changes"])
+        self.assertIn("依赖版本不对", plan["state"])
+        out = self.install()
+        self.assertTrue(out["ok"], out)
+        self.assertTrue(self.step(out, "tool-crapper")["result"].startswith("完成"), out)
+        self.assert_installed_locked("crapper")
+        self.assertFalse(self.step(out, "tool-dryer")["changes"])
+
     def test_no_python311_installs_private_uv(self) -> None:
-        """本机没有 3.11+、也没有 uv：用 uv 官方脚本（这里换成假的）装一份到 ~/.drover/tools/bin（UV_NO_MODIFY_PATH=1），
-        再 uv python install 3.12 进 ~/.drover/tools/python（--no-bin），用它给两个工具建 .venv；~/.local/bin 不碰"""
+        """本机没有 3.11+、也没有 uv：用 uv 官方脚本（钉版本的地址；这里换成假的）装一份到 ~/.drover/tools/bin
+        （UV_NO_MODIFY_PATH=1），再 uv python install 3.12 进 ~/.drover/tools/python（--no-bin），用它给两个工具建 .venv；
+        ~/.local/bin 不碰"""
         env = self.no_python_env()
+        official = {k: v for k, v in env.items() if k != UV_INSTALLER_ENV}  # 只 dry-run，不真装
+        plan = self.step(self.install("--dry-run", env=official), "tools-python")
+        self.assertIn(f"先装 uv：{UV_PINNED_INSTALL}", plan["action"])
         installer_log = self.with_fake_uv_installer(env)
         out = self.install(env=env)
         self.assert_private_python_used(out)
@@ -3738,12 +3869,14 @@ class QualityToolsTests(InstallTestBase):
         self.assertFalse(self.tools.joinpath("crapper").exists())
 
     def test_dry_run_and_switch_off(self) -> None:
-        """--dry-run 列出要做的（clone、切提交、--help）但不建目录；config.json 写 quality_tools: false 就不装、--check 不提示"""
+        """--dry-run 列出要做的（clone、切提交、按锁的版本装、真分析样例）但不建目录；config.json 写 quality_tools: false 就不装、
+        --check 不提示"""
         out = self.install("--dry-run")
         step = self.step(out, "tool-crapper")
         self.assertTrue(step["changes"])
         self.assertIn(f"clone {self.pins['crapper'][0]}", step["action"])
-        self.assertIn("--help", step["action"])
+        self.assertIn(LOCKED_REQS, step["action"])
+        self.assertIn("真分析一段样例代码", step["action"])
         self.assertFalse(self.tools.exists())
         self.write_json(self.config, {"workspace": str(self.ws), "repo_dirs": [str(self.ws)], "quality_tools": False})
         out = self.install_json("--host", "claude")
