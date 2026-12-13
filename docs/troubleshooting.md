@@ -89,6 +89,12 @@ brew install herdr                               # 或者 Homebrew
 ## 在 Herdr 里，drover 却说不在 Herdr 中或认错窗口（Codex）
 
 现象：主会话是 Codex，开在 Herdr 的窗格里，可 drover 报"这个 Codex 会话连着 Codex 的共享后台服务……drover 认不出它是哪个窗口"（`reason` 是 `codex_server`），派不出编排者；旧版 drover 在这种情况下报"不在 Herdr 中""不在 Herdr 的 pane 里"，或者悄悄认错：把别的窗格登记成主会话、改别的窗格的名字。Codex 自己查会看到命令环境里没有 `HERDR_ENV`、`HERDR_PANE_ID`（或者是别的窗格的），线程 ID 和 herdr 给这个窗格记的会话 ID 对不上。
+同一个原因的另外几种样子：
+- 看板上（文本、`--plain`、看板 tab，`--json` 是 `main_problem`）多一行"主会话窗格 <窗格> 里的 Codex 没带 --no-daemon 起，连着 Codex 的共享后台服务……在它里面输入 /quit，再运行 ~/.drover/bin/drover start --kind codex"；飞书发的消息 30 秒后回"没找到主会话"。看板不再给这样的 Codex 补登记（改名 drover），旧版看板替它起过名的照样提示、不改它的名字。
+- `drover start` 说"没用 pane <窗格> 里的 Codex 当主会话……"，另起了一个新的主会话：那个 Codex 不用了就在它里面 `/quit`。
+- `drover start` 报"herdr 里叫 drover 的主会话（pane <窗格>）是 Codex，没带 --no-daemon 起……名字被它占着，这次没接管、也没另起"（`reason` 是 `codex_server`）：照下面先在那个窗格里 `/quit`，再敲 `drover start --kind codex`。
+
+drover 怎么看出来的：herdr 给的窗格前台进程（`herdr pane process-info`）里 codex 的启动参数带没带 `--no-daemon`（herdr 没给参数的用 `ps` 补读）；参数读不到的不改名、不提示，`drover start` 照常接管它但不起名，等看板之后再看。只认 `--no-daemon`：手敲时带了 `-c`、`--profile` 这类参数的 Codex 其实也不连后台服务，但会被当成连着的，照下面重开一次就好。
 
 原因：这个 Codex 不是带 `--no-daemon` 起的，连的是 Codex 的共享后台服务。命令在后台服务的进程里跑，用的是后台服务启动那一刻的环境（官方 [app-server-daemon/README.md](https://github.com/openai/codex/blob/main/codex-rs/app-server-daemon/README.md)："Shared clients use the environment inherited when the daemon started … per-client environment isolation is not provided"），不是这个窗格的：后台服务在 Herdr 外起的，环境里没有 Herdr 的变量；在别的窗格里起的，记着那个窗格。herdr 的会话钩子也就报不上这个会话。drover 起的 Codex 都带 `--no-daemon`；不带的多半是自己手敲的 `codex`，或者 herdr 重启后自己拉回来的主会话。桌面版 Codex 也是这样跑命令的。
 

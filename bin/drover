@@ -712,22 +712,31 @@ def is_codex_app_server(command: str) -> bool:
     return False
 
 
+def ps_process(pid: int) -> Optional[tuple[int, str]]:
+    """ps 读一个进程的 (父进程号, 命令行)：一次 ps -p（本机实测一次 0.02 秒内；ps -A 带命令行一次要 0.2 秒）；macOS 没有
+    /proc，Linux 的 procps 认同样的参数。进程不在了、ps 用不了（Codex 沙箱不让执行 setuid 的 /bin/ps，见 ps_table；机器上
+    没有 ps）返回 None。"""
+    try:
+        p = subprocess.run(["ps", "-p", str(pid), "-ww", "-o", "ppid=,command="], capture_output=True, text=True,
+                           timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    ppid, _, command = p.stdout.strip().partition(" ")
+    if p.returncode != 0 or not ppid.isdigit():
+        return None
+    return int(ppid), command.strip()
+
+
 def ancestry() -> list:
-    """这个进程和它的祖先的命令行，从自己往上，到 launchd / init 之前。每层一次 ps -p（本机实测一次 0.02 秒内；ps -A 带命令行
-    一次要 0.2 秒）；macOS 没有 /proc，Linux 的 procps 认同样的参数。ps 用不了（Codex 沙箱不让执行 setuid 的 /bin/ps，见
-    ps_table；机器上没有 ps）时读到哪算哪，一层都没读到是 []。"""
+    """这个进程和它的祖先的命令行，从自己往上，到 launchd / init 之前，每层一次 ps_process。ps 读不到时读到哪算哪，一层都
+    没读到是 []。"""
     commands, pid = [], os.getpid()
     while pid > 1 and len(commands) < ANCESTRY_MAX:
-        try:
-            p = subprocess.run(["ps", "-p", str(pid), "-ww", "-o", "ppid=,command="], capture_output=True, text=True,
-                               timeout=10)
-        except (OSError, subprocess.SubprocessError):
+        row = ps_process(pid)
+        if row is None:
             break
-        ppid, _, command = p.stdout.strip().partition(" ")
-        if p.returncode != 0 or not ppid.isdigit():
-            break
-        commands.append(command.strip())
-        pid = int(ppid)
+        pid, command = row
+        commands.append(command)
     return commands
 
 
@@ -750,6 +759,17 @@ def codex_server_text() -> str:
             f"{START_CMD} --kind codex，它在主工作台起一个不连共享后台服务的新主会话、把焦点带过去；要接着这段对话，"
             f"退出后改敲 codex fork --no-daemon -s danger-full-access {session}（原来那份还被后台服务占着、resume 打不开，"
             f"fork 出一份带着原来的对话）；用的是桌面版 Codex 的，在终端里运行 {START_CMD}")
+
+
+# 主会话窗格里的 Codex 没带 --no-daemon 起（codex_no_daemon 核实是 False）：它连着共享后台服务，命令不在这个窗格里跑，
+# 不能当主会话（看板不给它补登记，drover start 不接管它）。看板的提示、drover start 的说明和报错都用这两句。
+MAIN_CODEX_WHY = "没带 --no-daemon 起，连着 Codex 的共享后台服务，drover 认不出它的窗口"
+MAIN_CODEX_FIX = f"在它里面输入 /quit，再运行 {START_CMD} --kind codex"
+
+
+def main_codex_text(pane: str) -> str:
+    """看板上的那一行（board_main_problem）：主会话窗格里是没带 --no-daemon 的 Codex，怎么恢复。"""
+    return f"主会话窗格 {pane} 里的 Codex {MAIN_CODEX_WHY}、不把它当主会话：{MAIN_CODEX_FIX}"
 
 
 def pane_var(name: str) -> Optional[str]:
@@ -3106,6 +3126,42 @@ def process_names(proc: dict) -> set:
     return {Path(str(x)).name for x in (proc.get("argv0"), proc.get("name"), *argv[:1], script) if x}
 
 
+def codex_no_daemon(pane: str) -> Optional[bool]:
+    """pane 里前台的 Codex 是不是带 --no-daemon 起的（服务在界面进程里、命令在这个 pane 里跑，见 codex_server 那一节）。
+    看的是 herdr pane process-info 里叫 codex 的进程（process_names）的参数：原生二进制（npm 包在新 Node 上 execve 成它，
+    同一个 pid）；旧 Node 上前面还有 node …/bin/codex 包装进程，两个的参数一样，任一个带 --no-daemon 就是 True。读到了参数、
+    都没带是 False：手敲的 codex、--remote 连别的服务的、herdr 裸拉回的 codex resume <id>。别的是 None（核实不了）：pane
+    不在、herdr 出错、前台没有 codex（刚退出，herdr 恢复出来的还没起来）、参数读不到。
+    只认 --no-daemon：不连后台服务的还有别的条件（Codex 的 codex-rs/tui/src/daemon_startup.rs：--profile、-c 覆盖配置…），
+    那些跟着 Codex 版本变，有的还看进程环境，从外面看不到；被误报的重开一次就好。
+    参数以 herdr 给的 argv 为准；没给的（实测改过进程标题的 node 进程没有 argv，ps 读得到）用 ps 补读命令行，按空格切。"""
+    try:
+        info = pane_processes(pane) or {}
+    except DroverError:
+        return None
+    argvs = [proc_argv(p) for p in info.get("foreground_processes") or [] if "codex" in process_names(p)]
+    known = [argv for argv in argvs if argv is not None]
+    if any("--no-daemon" in argv for argv in known):
+        return True
+    return False if known else None
+
+
+def proc_argv(proc: dict) -> Optional[list]:
+    """herdr pane process-info 里一个进程的参数：argv，没有就按 pid 用 ps 读命令行（ps_process）、按空格切；都读不到是 None。"""
+    if proc.get("argv"):
+        return [str(x) for x in proc["argv"]]
+    row = ps_process(proc["pid"]) if isinstance(proc.get("pid"), int) else None
+    return row[1].split() if row else None
+
+
+def codex_verdict(agent: dict) -> Optional[bool]:
+    """herdr agent list 的一条能不能当主会话：Claude Code 不查，是 True；Codex 看它的 pane 里是不是带 --no-daemon 起的
+    （codex_no_daemon：True 带了，False 核实是没带，None 核实不了），没有 pane_id 是 None。"""
+    if agent.get("agent") != "codex":
+        return True
+    return codex_no_daemon(agent["pane_id"]) if agent.get("pane_id") else None
+
+
 def host_group(info: dict, kind: str) -> Optional[int]:
     """pane 的前台进程组是 kind 这个宿主时返回组号，认不出返回 None（不发信号）。
     主要依据在调用方：herdr 认定这个 pane 里是这个宿主的 agent、状态 done / idle（release_checks）。这里只防 herdr 的认定
@@ -4771,18 +4827,34 @@ def in_main_workspace(item: dict, orch_ws: Optional[str]) -> bool:
             and in_workspace(item.get("foreground_cwd") or item.get("cwd")))
 
 
-def main_session_agent(agents: list, orch_ws: Optional[str]) -> Optional[dict]:
-    """herdr 里现在的主会话（agents 是 herdr agent list 的）：叫 drover 的那个。没有的话，是主工作台目录里没名字、不在 orch
-    workspace 的 claude / codex（判据同 board_reregister）：用户手敲起来、由 hook 改名的主会话，herdr 重启后会被续上，但名字
-    不恢复（实测：agent start 起的名字恢复，改名得来的不恢复），这时再起一个就成了两个；它续上后 hook / 看板会重新登记。
-    这样的有几个时取 main-session.json 记的那个 pane，没记就取第一个。都没有返回 None。"""
+def main_session_agent(agents: list, orch_ws: Optional[str]) -> tuple[Optional[dict], bool, list]:
+    """herdr 里现在的主会话（agents 是 herdr agent list 的）：(找到的那一条, 要不要给它起名 drover, 这次没用的 pane)。
+    叫 drover 的那个：它是核实过没带 --no-daemon 的 Codex（codex_no_daemon 是 False：旧版看板替它起过名、旧版 drover start
+    接管过的）时报错（reason 是 codex_server）——名字被它占着，另起的也叫不了 drover，不接管也不另起；核实不了照旧用它。
+    没有的话，是主工作台目录里没名字、不在 orch workspace 的 claude / codex（判据同 board_main_check）：用户手敲起来、由
+    hook 改名的主会话，herdr 重启后会被续上，但名字不恢复（实测：agent start 起的名字恢复，改名得来的不恢复），这时再起一个就
+    成了两个；它续上后 hook / 看板会重新登记。其中 Codex 要核实：核实过没带 --no-daemon 的不用（pane 记进第三项，看板对它提示），
+    核实不了的照用、不起名（herdr 恢复出来的 agent 可能先列出来、程序还没起来：另起就成了两个；看板等它起来再核实）。
+    这样的有几个时取 main-session.json 记的那个 pane，没记就取第一个。都没有是 (None, False, 没用的)。"""
     named = next((x for x in agents if x.get("name") == MAIN_AGENT_NAME), None)
-    if named:
-        return named
+    if named and codex_verdict(named) is False:
+        pane = named.get("pane_id")
+        raise DroverError(f"herdr 里叫 {MAIN_AGENT_NAME} 的主会话（pane {pane}）是 Codex，{MAIN_CODEX_WHY}；名字被它占着，"
+                          f"这次没接管、也没另起：{MAIN_CODEX_FIX}", reason=CODEX_SERVER_REASON, pane_id=pane)
+    return (named, False, []) if named else unnamed_main_session(agents, orch_ws)
+
+
+def unnamed_main_session(agents: list, orch_ws: Optional[str]) -> tuple[Optional[dict], bool, list]:
+    """main_session_agent 的后半：herdr 里没有叫 drover 的，从主工作台目录里没名字、不在 orch workspace 的 claude / codex 里挑。
+    返回 (挑中的, 要不要给它起名——核实过带 --no-daemon 的 Codex、Claude Code 才起, 核实过没带 --no-daemon 的 Codex 的 pane)。"""
     recorded = read_json_dict(MAIN_SESSION_FILE).get("pane_id")
-    unnamed = [x for x in agents if not x.get("name") and x.get("agent") in HOST_KINDS and x.get("pane_id")
-               and in_main_workspace(x, orch_ws)]
-    return min(unnamed, key=lambda x: x["pane_id"] != recorded, default=None)
+    usable, skipped = [], []
+    for x in agents:
+        if not x.get("name") and x.get("agent") in HOST_KINDS and x.get("pane_id") and in_main_workspace(x, orch_ws):
+            verdict = codex_verdict(x)
+            (skipped if verdict is False else usable).append((x, verdict is True))
+    found = min(usable, key=lambda item: item[0]["pane_id"] != recorded, default=(None, False))
+    return found[0], found[1], [x["pane_id"] for x, _ in skipped]
 
 
 def wait_at_shell(panes: list, wait: float) -> Optional[dict]:
@@ -4935,46 +5007,58 @@ def launch_main_session(kind: str, orch_ws: Optional[str]) -> dict:
     return {"target": MAIN_AGENT_NAME, "pane_id": pane_id, "workspace_id": ws_id, "note": main_start_note(kind, result)}
 
 
-def adopt_main_session(found: dict) -> dict:
-    """herdr 里已经有主会话（main_session_agent 找到的）：不起新的。还没名字的顺手起名 drover——超过 herdr 的等待上限才
-    起来的程序没有名字，起了名它才是 agent list 里的主会话；起不了（herdr 重启后还没续上的那种）不管，hook / 看板会登记。"""
+def adopt_main_session(found: dict, rename: bool) -> dict:
+    """herdr 里已经有主会话（main_session_agent 找到的）：不起新的。还没名字、核实过的（rename）顺手起名 drover——超过 herdr 的
+    等待上限才起来的程序没有名字，起了名它才是 agent list 里的主会话；起不了（herdr 重启后还没续上的那种）不管，hook / 看板会
+    登记。核实不了的 Codex 不起名，交给看板核实。"""
     MAIN_LAUNCH_FILE.unlink(missing_ok=True)
-    if not found.get("name"):
+    if rename:
         herdr(["agent", "rename", found["pane_id"], MAIN_AGENT_NAME], timeout=30)
     return {"target": found.get("name") or found["pane_id"], "pane_id": found.get("pane_id"),
             "workspace_id": found.get("workspace_id"), "note": None}
 
 
+def skipped_note(skipped: list) -> Optional[str]:
+    """main_session_agent 没用的 pane（没带 --no-daemon 的 Codex）：接进主会话之前对用户说的那句话，没有是 None。"""
+    if not skipped:
+        return None
+    return f"没用 pane {'、'.join(skipped)} 里的 Codex 当主会话：它{MAIN_CODEX_WHY}；不用了就在它里面输入 /quit 退出"
+
+
 def find_main_session() -> tuple:
-    """看 herdr 现在的样子：(不用起的主会话, orch workspace 的 ID)。不用起的主会话是已经有的那个（main_session_agent，
-    接回去），或者上一次敲进去的启动命令还没出结果的那个 pane（MAIN_LAUNCH_FILE 记的，launch_running：不起，指给用户
-    看），格式同 launch_main_session 的返回；都没有是 None。没有 orch workspace 时它的 ID 是 None。"""
+    """看 herdr 现在的样子：(不用起的主会话, orch workspace 的 ID, 没用的 Codex 要说的话)。不用起的主会话是已经有的那个
+    （main_session_agent，接回去），或者上一次敲进去的启动命令还没出结果的那个 pane（MAIN_LAUNCH_FILE 记的，launch_running：
+    不起，指给用户看），格式同 launch_main_session 的返回；都没有是 None。没有 orch workspace 时它的 ID 是 None。
+    叫 drover 的是没带 --no-daemon 的 Codex 时抛 DroverError（main_session_agent）。"""
     agents = list_agents()
     if agents is None:
         raise herdr_unreachable()
     orch_ws = workspace_by_label(ORCH_WORKSPACE_LABEL)
-    found = main_session_agent(agents, orch_ws)
+    found, rename, skipped = main_session_agent(agents, orch_ws)
+    said = skipped_note(skipped)
     if found:
-        return adopt_main_session(found), orch_ws
+        return adopt_main_session(found, rename), orch_ws, said
     pending = read_json_dict(MAIN_LAUNCH_FILE)
     if pending.get("pane_id") and launch_running(pending["pane_id"]):
         return {"target": pending["pane_id"], "pane_id": pending["pane_id"], "workspace_id": pending.get("workspace_id"),
-                "note": MAIN_STILL_STARTING}, orch_ws
-    return None, orch_ws
+                "note": MAIN_STILL_STARTING}, orch_ws, said
+    return None, orch_ws, said
 
 
 def open_main_session(asked_kind: Optional[str]) -> dict:
     """找到主会话，没有就起一个。起哪个要问用户时（main_kind），他想多久都行，这段时间别的终端可能已经把主会话起起来了、
-    或者正在起：答完重新找一次，有了就接回去、不起第二个，说一句这次没再起。没问过的不重找。返回同 launch_main_session。"""
-    main, orch_ws = find_main_session()
-    if main:
-        return main
-    kind, waited = main_kind(asked_kind)  # 可能要问用户：放在找现成的 pane、新建 workspace、敲启动命令之前
-    if waited:
-        main, orch_ws = find_main_session()
-        if main:
-            return {**main, "note": main["note"] or MAIN_CAME_UP_WHILE_ASKING}
-    return launch_main_session(kind, orch_ws)
+    或者正在起：答完重新找一次，有了就接回去、不起第二个，说一句这次没再起。没问过的不重找。返回同 launch_main_session，
+    跳过了没带 --no-daemon 的 Codex 时 note 前面先说跳过了哪个（skipped_note）。"""
+    main, orch_ws, said = find_main_session()
+    if main is None:
+        kind, waited = main_kind(asked_kind)  # 可能要问用户：放在找现成的 pane、新建 workspace、敲启动命令之前
+        if waited:
+            main, orch_ws, said = find_main_session()
+            if main:
+                main = {**main, "note": main["note"] or MAIN_CAME_UP_WHILE_ASKING}
+        if main is None:
+            main = launch_main_session(kind, orch_ws)
+    return {**main, "note": "。".join(x for x in (said, main["note"]) if x) or None}
 
 
 def focus_main_session(main: dict) -> None:
@@ -6957,6 +7041,10 @@ BOARD_DESCRIPTION = f"""\
 --live 每一轮还看主会话的名字丢了没有：board-tab.json（或 --pane 的 board-pane.json）记的主会话 pane 里的 agent 还在、
 没有名字、工作目录是主工作台（前台进程的工作目录优先；herdr 没给的不补）、herdr 里也没有别的 agent 叫 {MAIN_AGENT_NAME}，就替它补登记
 （Codex /new 之后 herdr 会清掉名字，飞书消息就送不进主会话），看板上留一行「已补登记主会话」；名字是别的、在别的目录开的会话不动。
+Codex 先看 herdr pane process-info 里它的启动参数：带 --no-daemon 才补；没带的（手敲的 codex、--remote 连别的服务的）连着
+Codex 的共享后台服务、drover 认不出它的窗口，不改名，看板上提示一行（{MAIN_CODEX_FIX}）；参数读不到（herdr 和 ps 都没给）
+不改名也不提示。已经叫 {MAIN_AGENT_NAME} 的没带 --no-daemon 的 Codex 同样提示、不改名；herdr 里有正常的 {MAIN_AGENT_NAME} 时不提示。
+这一行文本、--plain 里也有（第一行下面），--json 是 main_problem（reason、pane_id、text，没有是 null）。
 --live 每一轮还看主会话的追踪断了没有：「主会话在处理」那一行不空、watch --main 的心跳（{MAIN_WATCH_LIVE_FILE.name}）停了
 {MAIN_WATCH_STALE_MINUTES} 分钟以上，就把"{BOARD_NUDGE_TEXT}"交给 herdr-oncall 的 {ONCALL_SEND_SCRIPT} 送进主会话（它加"[看板] "，主会话按
 routing.md 接上），看板上留一行「主会话的追踪停了 N 分钟，已送"{BOARD_NUDGE_TEXT}"」（没送成写原因）；同一段断档只送一次，记在
@@ -7136,14 +7224,19 @@ def board_row(task: dict, agent: Optional[dict], roll: Optional[dict], screen_st
             "_state_text": board_state_text(state, roll)}
 
 
-def board_rows(read_screens: bool, now: float) -> list:
-    """看板上的任务，按路由分组、rollup 修改时间（久的在前）排好。read_screens 时是观察者（同 watch --main）：按屏幕修正 herdr
-    的状态、把编排者现在的状态记进 agent-state.json（main_shown、note_agent_state，两边记的一致），补时间线
-    （timeline_observe）、记观察时间（note_observed）；--line、--pending 不读屏、不写文件（要快；没修正过的状态也不能拿去记），
-    时间线只算不记（timeline_view）。herdr 连不上抛 DroverError。"""
+def board_agents() -> list:
+    """看板用的 herdr agent list（board_rows、board_main_check 共用一份）；herdr 连不上抛 DroverError。"""
     agents = list_agents()
     if agents is None:
         raise herdr_unreachable()
+    return agents
+
+
+def board_rows(agents: list, read_screens: bool, now: float) -> list:
+    """看板上的任务，按路由分组、rollup 修改时间（久的在前）排好。agents 是 board_agents 的。read_screens 时是观察者（同
+    watch --main）：按屏幕修正 herdr 的状态、把编排者现在的状态记进 agent-state.json（main_shown、note_agent_state，两边记的
+    一致），补时间线（timeline_observe）、记观察时间（note_observed）；--line、--pending 不读屏、不写文件（要快；没修正过的状态
+    也不能拿去记），时间线只算不记（timeline_view）。"""
     if read_screens:
         note_observed(now)
     by_name = {x.get("name"): x for x in agents if x.get("name")}
@@ -7286,13 +7379,14 @@ def board_table(group: dict, view: dict, style: int) -> tuple[list, list]:
                   for r in group["rows"]]
 
 
-def board_markdown(view: dict, now: float) -> str:
+def board_markdown(view: dict, now: float, extra: tuple = ()) -> str:
     """drover board 的默认输出：Markdown，主会话在终端里原样回给用户（Claude Code、Codex 的终端会把 GFM 表格渲染出来）。
+    第一行下面是 drover 自己的状态（drover_board）和 extra（同 board_frame：主会话窗格里的提示）各一段。
     每组一个标题、一张表（完成组标题后面写能收尾几个），表下面一条一段写这张表里各任务的提醒"提醒（<标题>）：<原文>"（GFM 表格
     不能合并格子，所以写在表下面），最底下一行"主会话在处理"；各段之间空一行。"""
     info, notes = drover_board(now)
     blocks = [f"**drover 看板** · {board_head(view, now)}" + (f" · drover {info['version']}" if info["version"] else ""),
-              *notes]
+              *notes, *extra]
     for group in view["groups"]:
         if not group["rows"]:
             continue
@@ -7308,11 +7402,12 @@ def board_markdown(view: dict, now: float) -> str:
     return "\n\n".join(blocks)
 
 
-def board_plain(view: dict, now: float) -> str:
+def board_plain(view: dict, now: float, extra: tuple = ()) -> str:
     """--plain：纯文字，给飞书（飞书消息是纯文本，表格对不齐；herdr-oncall 的 CLAUDE.md 定了 plain text、不用 Markdown）。
-    每组一个标题、每个任务两行（写了提醒的三行，board_list），按手机一屏排、不空行；最后一行告诉用户能收尾几个、怎么收。"""
+    第一行下面同 board_markdown（drover 自己的状态、extra），每组一个标题、每个任务两行（写了提醒的三行，board_list），按手机
+    一屏排、不空行；最后一行告诉用户能收尾几个、怎么收。"""
     _, notes = drover_board(now)
-    lines = [f"drover 看板 · {board_head(view, now)}", *notes]
+    lines = [f"drover 看板 · {board_head(view, now)}", *notes, *extra]
     for group in view["groups"]:
         if group["rows"]:
             lines.append(f"{group['title']}（{len(group['rows'])}）")
@@ -7498,12 +7593,13 @@ def board_pending(view: dict, excepts: list) -> str:
     return "\n".join(out)
 
 
-def board_json(rows: list, now: float) -> dict:
+def board_json(rows: list, now: float, problem: Optional[dict] = None) -> dict:
+    """--json：problem 是 board_main_problem（主会话窗格里是没带 --no-daemon 的 Codex：{reason, pane_id, text}），没有是 null。"""
     counts = {group: sum(r["group"] == group for r in rows) for group, _ in BOARD_GROUPS}
     counts["total"] = len(rows)
     return {"ok": True, "generated": clock(now), "counts": counts,
             "tasks": [{k: v for k, v in r.items() if not k.startswith("_")} for r in rows],
-            "wrapup_ready": wrapup_ready(rows), "drover": drover_board(now)[0]}
+            "wrapup_ready": wrapup_ready(rows), "drover": drover_board(now)[0], "main_problem": problem}
 
 
 def char_width(ch: str) -> int:
@@ -7584,7 +7680,8 @@ def wrap_fix(prev: list, cur: list, width: int) -> None:
 def board_live(a: argparse.Namespace) -> int:
     """--live：清屏、画看板（board_frame：框线表）、等 --interval 秒，循环（给 herdr 的看板 tab / 分屏用）。herdr 连不上时
     显示一行提示接着循环；Ctrl-C 正常退出。--iterations（隐藏参数，自测用）刷新够这么多轮就退出。每一轮先触发自动更新检查，
-    再看主会话的名字丢了没有（board_reregister），补登记过就在看板上留一行；主会话的追踪断了（board_nudge）也留一行。
+    再看主会话的名字丢了没有（board_reregister），补登记过就在看板上留一行，主会话窗格里是没带 --no-daemon 的 Codex 时这一轮
+    多一行提示（board_main_problem）；主会话的追踪断了（board_nudge）也留一行。
     跑在 --tab 开的看板 tab 里时（own_board_tab；找到之前每轮找一次）：tab 名改成汇总（board_tab_label，变了才
     herdr tab rename）；stdin、stdout 都是终端时打开鼠标上报，等的时候读点击、拖选和左右滚（board_wait）。点一下是左键按下加松开，
     松开时和按下在同一格算单击：
@@ -7619,11 +7716,14 @@ def board_live(a: argparse.Namespace) -> int:
             auto_update_tick()
             upkeep_tick()
             now = time.time()
+            problem = None  # 主会话窗格里是没带 --no-daemon 的 Codex（board_main_problem）：这一轮看板上多一行
             with contextlib.suppress(DroverError):  # herdr 连不上：下面画看板时会显示
-                reregistered = board_reregister() or reregistered  # (时间, pane)：最近一次补登记
+                event, problem = board_reregister()
+                reregistered = event or reregistered  # (时间, pane)：最近一次补登记
             extra = (stuck,) if stuck else ()
             if reregistered:
                 extra += (f"已补登记主会话（{clock(reregistered[0], '%H:%M')}，pane {reregistered[1]}）",)
+            extra += board_problem_lines(problem)
             if tab is None:
                 tab = own_board_tab()
                 if tab and interactive:
@@ -7631,7 +7731,7 @@ def board_live(a: argparse.Namespace) -> int:
             if tab:
                 board_heartbeat(loaded)
             try:
-                view: Any = board_view(board_rows(True, now), now)
+                view: Any = board_view(board_rows(board_agents(), True, now), now)
                 want = board_tab_label(view)
                 if tab and want != label and herdr(["tab", "rename", tab, want], timeout=30)[0]:
                     label = want  # 改失败了下一轮再改
@@ -8207,25 +8307,71 @@ def board_mark_wrapup(slugs: list, all_: bool, text: str) -> None:
         timeline_note(d, "wrapup-clicked", "board", all=all_)
 
 
-def board_reregister() -> Optional[tuple]:
-    """--live 每一轮：board-tab.json（--tab）或 board-pane.json（--pane）记的主会话 pane（main_pane_id）里的 agent 还在、
-    却没有名字、工作目录是主工作台（in_workspace，同 main-register --hook；前台进程的 foreground_cwd 优先），herdr 里也没有别的
-    agent 叫 drover，就替它补登记（herdr agent rename <pane> drover）。返回 (时间, pane)；没补返回 None。名字是别的不动，没有记录、
-    pane 里没有 agent、herdr 出错、工作目录不是主工作台（用户在这个 pane 里换进某个仓库开的会话：登记了，飞书发的"提交推送"就送进
-    一个没有路由规则的会话）、herdr 没给工作目录（核实不了）都不动。
-    来由：Codex /new 之后 herdr 会清掉名字（实测），Codex 又没有 SessionStart hook，要等用户第一条消息才重新登记，
-    这段时间飞书消息送不进主会话；看板不受 /new 影响，每 15 秒一轮，由它补上。常见路径只调一次 herdr agent get。"""
-    pane = read_json_dict(BOARD_TAB_FILE).get("main_pane_id") or read_json_dict(BOARD_PANE_FILE).get("main_pane_id")
-    if not isinstance(pane, str) or not pane:
+def board_main_check(agents: list) -> Optional[tuple[str, str]]:
+    """看板眼里的主会话（agents 是 herdr agent list 的）：("rename", pane) 该补登记；("codex_server", pane) 主会话窗格里是没带
+    --no-daemon 起的 Codex（codex_no_daemon 核实是 False），看板上提示（board_main_problem），不改名；None 什么都不做。
+    已经有叫 drover 的：它是核实过没带的 Codex（旧版看板替它起过名、旧版 drover start 接管过的）就提示，不去改它的名字；别的
+    都不管——herdr 里有正常的主会话，主会话窗格里另有个坏的也不提示。
+    没有叫 drover 的：board-tab.json（--tab）或 board-pane.json（--pane）记的主会话 pane（main_pane_id）里的 agent 还在、却没有
+    名字、工作目录是主工作台（in_workspace，同 main-register --hook；前台进程的 foreground_cwd 优先），就该补登记；它是 Codex 时
+    先核实：带 --no-daemon 才补，核实是没带的提示，核实不了不动。名字是别的不动，没有记录、pane 里没有 agent、工作目录不是主工作台
+    （用户在这个 pane 里换进某个仓库开的会话：登记了，飞书发的"提交推送"就送进一个没有路由规则的会话）、herdr 没给工作目录
+    （核实不了）都不动。Claude Code 不查参数。"""
+    named = next((x for x in agents if x.get("name") == MAIN_AGENT_NAME), None)
+    if named:
+        return (CODEX_SERVER_REASON, named.get("pane_id")) if codex_verdict(named) is False else None
+    agent = board_main_pane_agent(agents)
+    verdict = codex_verdict(agent) if agent else None
+    if verdict is None:
         return None
-    agent = pane_agent(pane)
+    return ("rename" if verdict else CODEX_SERVER_REASON), agent["pane_id"]
+
+
+def board_main_pane_agent(agents: list) -> Optional[dict]:
+    """board-tab.json（--tab）或 board-pane.json（--pane）记的主会话 pane（main_pane_id）里那个没名字、工作目录是主工作台
+    （in_workspace，前台进程的 foreground_cwd 优先）的 agent（agents 是 herdr agent list 的）；不是这样的是 None。"""
+    pane = read_json_dict(BOARD_TAB_FILE).get("main_pane_id") or read_json_dict(BOARD_PANE_FILE).get("main_pane_id")
+    agent = next((x for x in agents if pane and x.get("pane_id") == pane), None)
     if agent is None or agent.get("name") or not in_workspace(agent.get("foreground_cwd") or agent.get("cwd")):
         return None
-    agents = list_agents()
-    if agents is None or any(x.get("name") == MAIN_AGENT_NAME for x in agents):
+    return agent
+
+
+def board_main_problem(check: Optional[tuple]) -> Optional[dict]:
+    """board_main_check 说主会话窗格里是没带 --no-daemon 的 Codex 时，看板上那一行：{reason, pane_id, text}（--json 的
+    main_problem，文本、--plain、--live 显示 text）；别的是 None。"""
+    if not check or check[0] != CODEX_SERVER_REASON:
         return None
-    ok, _ = herdr(["agent", "rename", pane, MAIN_AGENT_NAME], timeout=MAIN_REGISTER_HERDR_TIMEOUT)
-    return (time.time(), pane) if ok else None
+    return {"reason": CODEX_SERVER_REASON, "pane_id": check[1], "text": main_codex_text(check[1])}
+
+
+def board_main_lines(agents: list, fast: bool) -> tuple:
+    """文本 / --plain 看板末尾多出的行：主会话窗格里是没带 --no-daemon 的 Codex 时那一句提示（board_main_problem）；
+    fast（--line 状态栏、--pending 脚注：要快）不核实主会话，是空的。"""
+    problem = None if fast else board_main_problem(board_main_check(agents))
+    return (problem["text"],) if problem else ()
+
+
+def board_problem_lines(problem: Optional[dict]) -> tuple:
+    """--live 上 board_main_problem 那一句：按终端宽度折行、不截（恢复步骤在句末，截掉就没用了；别的行照旧由 board_draw 截）。"""
+    if not problem:
+        return ()
+    width = shutil.get_terminal_size((80, 24)).columns
+    return tuple(wrap_width(problem["text"], width, len(problem["text"])))
+
+
+def board_reregister() -> tuple[Optional[tuple], Optional[dict]]:
+    """--live 每一轮看主会话（board_main_check）：该补登记的替它补（herdr agent rename <pane> drover），返回
+    ((时间, pane), None)；主会话窗格里是没带 --no-daemon 的 Codex 返回 (None, board_main_problem)；别的、herdr 出错、改名失败
+    返回 (None, None)。
+    来由：Codex /new 之后 herdr 会清掉名字（实测），Codex 又没有 SessionStart hook，要等用户第一条消息才重新登记，
+    这段时间飞书消息送不进主会话；看板不受 /new 影响，每 15 秒一轮，由它补上。"""
+    agents = list_agents()
+    check = board_main_check(agents) if agents is not None else None
+    if check and check[0] == "rename":
+        ok, _ = herdr(["agent", "rename", check[1], MAIN_AGENT_NAME], timeout=MAIN_REGISTER_HERDR_TIMEOUT)
+        return ((time.time(), check[1]) if ok else None), None
+    return None, board_main_problem(check)
 
 
 def cmd_board(a: argparse.Namespace) -> int:
@@ -8240,18 +8386,22 @@ def cmd_board(a: argparse.Namespace) -> int:
         auto_update_tick()  # 文本 / --plain / --json：Codex 主会话接上时跑 --json（退路里每条消息都跑）；--line（状态栏）、--pending（脚注）不触发
         upkeep_tick()
     if a.json:
-        emit(board_json(board_rows(True, now), now))
+        agents = board_agents()
+        emit(board_json(board_rows(agents, True, now), now, board_main_problem(board_main_check(agents))))
         return 0
+    fast = a.line or a.pending  # 状态栏、脚注：要快，不读屏，也不核实主会话
     try:
-        view = board_view(board_rows(not (a.line or a.pending), now), now)
+        agents = board_agents()
+        view = board_view(board_rows(agents, not fast, now), now)
     except DroverError as exc:
         if a.pending:  # 脚注：stdout 不出东西，免得把错误贴进转达
             print(exc.message, file=sys.stderr)
         else:
             print(f"drover {exc.message}" if a.line else f"drover 看板 · {clock(now, '%m-%d %H:%M')} · {exc.message}")
         return 1
+    extra = board_main_lines(agents, fast)
     text = (board_line(view) if a.line else board_pending(view, a.excepts) if a.pending
-            else board_plain(view, now) if a.plain else board_markdown(view, now))
+            else board_plain(view, now, extra) if a.plain else board_markdown(view, now, extra))
     if text:
         print(text)
     return 0

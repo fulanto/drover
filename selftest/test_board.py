@@ -81,6 +81,9 @@ JSON_KEYS = {"slug", "name", "group", "status", "agent_status", "screen_status",
              "tab_id"}
 HEAD_MD = r"^\*\*drover 看板\*\* · \d\d-\d\d \d\d:\d\d · "
 HEAD_PLAIN = r"^drover 看板 · \d\d-\d\d \d\d:\d\d · "
+# 主会话窗格前台是 drover start 起的 Codex（带 --no-daemon）：pane process-info 的样子，看板才给它补登记
+CODEX_NO_DAEMON = {"pgid": 901, "procs": [{"pid": 901, "argv0": "codex", "name": "codex", "argv": [
+    "codex", "-s", "danger-full-access", "--no-daemon", "--no-alt-screen", "-c", "check_for_update_on_startup=false"]}]}
 # 第一行末尾 drover 自己的版本号（跑的是本 worktree：正好在 tag 上 v0.3.0、之后 N 个提交 v0.3.0+N、没有 tag 的 clone 是 7 位 sha；
 # 这几条测版式，版本号怎么算见 test_auto_update.py）
 VERSION = r"(?:v\d+\.\d+\.\d+(?:\+\d+)?|[0-9a-f]{7})"
@@ -202,7 +205,7 @@ class BoardTestCase(DroverTestCase):
         """进程里画一屏（board_frame，默认开着鼠标：看板 tab 里的样子）：(模块, 行, 点击区域, 实际偏移)。"""
         d = self.load_drover()
         now = time.time()
-        view = d.board_view(d.board_rows(True, now), now)
+        view = d.board_view(d.board_rows(d.board_agents(), True, now), now)
         return (d, *d.board_frame(view, now, width, (), mouse, offset))
 
 
@@ -265,7 +268,8 @@ class BoardGroupTests(BoardTestCase):
         state_since、state_seconds、total_seconds、wrapup_clicked；deliverables 没有"## 交付"时是 []）、wrapup_ready；
         未读 / 转过答复 / 屏幕修正 / 退出的取值"""
         out = json.loads(self.board("--json"))
-        self.assertEqual(set(out), {"ok", "generated", "counts", "tasks", "wrapup_ready", "drover"})  # drover 见 test_auto_update.py
+        # drover 见 test_auto_update.py，main_problem 见 test_main_recog.py
+        self.assertEqual(set(out), {"ok", "generated", "counts", "tasks", "wrapup_ready", "drover", "main_problem"})
         self.assertEqual(out["counts"], {"main": 5, "user": 1, "orch": 2, "wrapup": 1, "total": 9})
         self.assertRegex(out["generated"], r"^\d\d-\d\d \d\d:\d\d:\d\d$")
         tasks = {t["slug"]: t for t in out["tasks"]}
@@ -1629,7 +1633,7 @@ class BoardScrollTests(BoardTestCase):
         self.design_tasks()
         d = self.load_drover()
         now = time.time()
-        view = d.board_view(d.board_rows(True, now), now)
+        view = d.board_view(d.board_rows(d.board_agents(), True, now), now)
         os.environ.update(COLUMNS="100", LINES="100")
         with contextlib.redirect_stdout(io.StringIO()) as buf:
             drawn, regions, offset, hoff = d.board_draw(view, now, (), True, "已送进主会话", 7)
@@ -1697,9 +1701,13 @@ class BoardPaneTests(BoardTestCase):
 
     def test_live_reregisters_unnamed_main_pane(self) -> None:
         """--live 每一轮：board-pane.json 记的主会话 pane 里的 agent 还在、没有名字（Codex /new 之后 herdr 清掉了）、工作目录是
-        主工作台，herdr 里也没有别的 drover → 补登记成 drover，看板上留一行"已补登记主会话"；下一轮已经有名字了，不再改"""
+        主工作台，herdr 里也没有别的 drover → 补登记成 drover，看板上留一行"已补登记主会话"；下一轮已经有名字了，不再改。
+        Codex 要核实是带 --no-daemon 起的（前台进程的参数，没带的见 test_main_recog.py）"""
         (self.state / "board-pane.json").write_text(json.dumps({"pane_id": "w1:p101", "main_pane_id": "w1:p1"}))
         self.set_panes({"w1:p1": {"agent": "codex", "tab_id": "w1:t1", "cwd": str(self.work)}})
+        state = self.herdr_state()
+        state["pane_procs"] = {"w1:p1": CODEX_NO_DAEMON}
+        self.set_herdr_state(state)
         out = self.live()
         self.assertEqual(self.renames(), [["agent", "rename", "w1:p1", "drover"]])
         self.assertEqual(self.herdr_state()["panes"]["w1:p1"]["name"], "drover")
@@ -1957,6 +1965,7 @@ class BoardTabTests(TabTestCase):
         self.setup_tab()
         state = self.herdr_state()
         state["panes"]["w1:p1"] = {"agent": "codex", "tab_id": "w1:t1", "workspace_id": "w1", "cwd": str(self.work)}
+        state["pane_procs"] = {"w1:p1": CODEX_NO_DAEMON}  # 带 --no-daemon 起的 Codex 才补登记
         self.set_herdr_state(state)
         self.assertRegex(self.live(), r"已补登记主会话（\d\d:\d\d，pane w1:p1）")
         self.assertEqual(self.calls("agent", "rename"), [["agent", "rename", "w1:p1", "drover"]])
