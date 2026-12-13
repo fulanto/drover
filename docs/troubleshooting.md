@@ -104,6 +104,8 @@ drover 怎么看出来的：herdr 给的窗格前台进程（`herdr pane process
 3. 要接着刚才那段对话的，第 1 步之后改敲 `codex fork --no-daemon -s danger-full-access <会话 ID>`（会话 ID 报错里填好了；没填的在 Codex 里输入 `/status` 看）。不用 `codex resume`：退出后原来那份还被后台服务占着，resume 停在 "This conversation is open in another app"；fork 出的新会话带着原来的对话。
 用的是桌面版 Codex 的：drover 只能在 Herdr 里用，在终端里运行 `~/.drover/bin/drover start`。
 
+以后在 Herdr 窗口里手敲 `codex` 也不再这样：在终端里运行 `python3 ~/.drover/pkg/install.py --host codex`（copy 方式装的再加 `--mode copy`），同意往 shell 配置里加 `codex` 函数那一段，再开新终端（Herdr 里已经开着的窗口要新开一个）。之后在 Herdr 窗口里敲 `codex`、`codex "提示词"`、`codex resume <会话 ID>`、`codex fork` 这类打开对话界面的用法，会自动在最前面加 `--no-daemon`；herdr 重启后在窗口里敲的裸 `codex resume <会话 ID>` 也一样。`python3 ~/.drover/pkg/install.py --check` 里"Herdr 窗口里手敲的 codex 自动加 --no-daemon"那一项是 `!`，就是还没加。带 `--host codex` 是只补 codex 这几项（不带会按本机自动判断宿主，有 `~/.claude` 的机器会多装一套 Claude Code 的）。管不到的（fish 这类 shell、用完整路径或 `npx` 起的、不想改 shell 配置的）还是自己带 `--no-daemon`，细节见[安装说明](install.md#install-会改哪些地方)。
+
 ## agent 状态不对、一直是 unknown
 
 Herdr 靠 agent 状态 hook 判断 working / idle / blocked，hook 没装或版本旧了，状态就不准。
@@ -137,7 +139,7 @@ herdr integration status                          # claude、codex 要是 curren
 
 ## codex 编排者 / 主会话连不上 Herdr
 
-报 `Operation not permitted`：跑在 `workspace-write` 沙箱里了，见[Codex 注意事项](usage.md#codex-注意事项)。Codex 编排者（主会话是 Codex 时默认就是，或者写了 `--orch codex`）由 `orch-start` 起，会自动带 `danger-full-access`；主会话用 `drover start` 开的也自动带，自己手动启动的要用 `codex --no-daemon -s danger-full-access`（不带 `--no-daemon` 的见[上面](#在-herdr-里drover-却说不在-herdr-中或认错窗口codex)）。`python3 ~/.drover/pkg/install.py --check` 也会提示 `sandbox_mode`。
+报 `Operation not permitted`：跑在 `workspace-write` 沙箱里了，见[Codex 注意事项](usage.md#codex-注意事项)。Codex 编排者（主会话是 Codex 时默认就是，或者写了 `--orch codex`）由 `orch-start` 起，会自动带 `danger-full-access`；主会话用 `drover start` 开的也自动带，自己手动启动的要用 `codex --no-daemon -s danger-full-access`（不带 `--no-daemon` 的见[上面](#在-herdr-里drover-却说不在-herdr-中或认错窗口codex)；install 加了 `codex` 函数那一段的，Herdr 窗口里手敲时 `--no-daemon` 会自动补上，`-s danger-full-access` 还是要自己带）。`python3 ~/.drover/pkg/install.py --check` 也会提示 `sandbox_mode`。
 
 ## 启动卡在信任 / MCP 弹窗
 

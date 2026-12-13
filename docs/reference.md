@@ -344,7 +344,7 @@ drover/
 │                                                 #   copy 模式下是副本，根目录有 .drover-copy 标记（记着 source、commit）
 ├── bin/drover -> ~/.drover/pkg/bin/drover
 ├── config.json                                   # workspace、repo_dirs、profile、playbook_dirs、oncall
-├── drover-install.json                           # 安装记录：宿主、新建的文件、加的规则和 hook、备份、飞书 oncall（--uninstall / --check 用）
+├── drover-install.json                           # 安装记录：宿主、新建的文件、加的规则和 hook、备份、飞书 oncall、shell 配置里 PATH 段和 codex 函数段写在哪（--uninstall / --check 用）
 ├── oncall-images/                                # 飞书里发给主会话的图片（飞书 oncall 插件存的，7 天后自动删；卸载时保留）
 ├── tools/herdr/                                  # 发布包自带的 herdr（见 docs/install.md"自带的 herdr"，卸载时留着）：<版本>/herdr 是程序文件，
 │                                                 #   bin/herdr 是正在用的那一份（软链 → ../<版本>/herdr）

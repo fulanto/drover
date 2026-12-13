@@ -266,12 +266,61 @@ NODE_REMOVE = "rm -rf ~/.nvm（nvm 和它装的 Node 都在里面；drover 没�
 #   drover 自己按完整路径找得到它，不在 PATH 上只是不能按名字敲。这个目录加在 PATH 末尾，别的加在最前（path_export）。
 PATH_STEP_LABEL = "把命令所在的目录加进 PATH"
 PATH_BLOCK_BEGIN = "# >>> drover PATH >>>"
-# 说明那一行会写进用户的 shell 启动文件。认这一段只靠上下两行标记（path_block_span），不看这一行：改它的写法，旧版本写进去
+# 说明那一行会写进用户的 shell 启动文件。认这一段只靠上下两行标记（rc_block_span），不看这一行：改它的写法，旧版本写进去
 # 的那一段照样认得出、删得掉、不会再加一段（旧的那句话留在原处，到这一段因为别的原因重写时才换）。
 PATH_BLOCK_NOTE = ("# drover 的 install.py 加的：drover、herdr、claude / codex 这几个命令在下面的目录里。"
                    f"{RERUN_CMD} --uninstall 会删掉这一段。")
 PATH_BLOCK_END = "# <<< drover PATH <<<"
 PATH_BY_DROVER = f"目录不在 PATH 里时，由\"{PATH_STEP_LABEL}\"那一项处理"
+PATH_MARKS = (PATH_BLOCK_BEGIN, PATH_BLOCK_END)
+# Herdr 窗口里手敲的 codex：Codex 0.17x 不带 --no-daemon 起的对话界面连共享后台服务（没在跑就起一个），命令用后台服务启动那一刻的
+# 环境（官方 codex-rs/app-server-daemon/README.md："Shared clients use the environment inherited when the daemon started"），
+# 没有这个窗口的 HERDR_PANE_ID，drover 认不出它在哪个窗口、当不了主会话。Codex 没有不连后台服务的配置或环境变量
+# （codex-rs/tui/src/daemon_startup.rs 只认命令行参数）；drover 自己起的都带 --no-daemon（bin/drover 的 CODEX_BASE_ARGS），
+# 手敲的只能在用户的交互 shell 里管：选了 codex 宿主时，在装依赖的那一次同意里往 shell 启动文件末尾加一段带标记的 codex 函数
+# （codex_block；和 PATH 那一段同一个文件，见 shell_rc）。另起一段、不并进 PATH 那一段：PATH 那一段只在目录不在 PATH 上时才有、
+# 按管的目录重算、只在全部卸载时删；这一段只看宿主，撤 codex 时就删。内容和这一版不一样（旧版）时和没有一样，要同意才换
+# （和 PATH 那一段一样：不交互就不碰 shell 配置）。fish 这类认不出启动文件的 shell 只提示。
+CODEX_STEP_LABEL = "Herdr 窗口里手敲的 codex 自动加 --no-daemon"
+CODEX_BLOCK_BEGIN = "# >>> drover codex >>>"
+CODEX_BLOCK_END = "# <<< drover codex <<<"
+CODEX_MARKS = (CODEX_BLOCK_BEGIN, CODEX_BLOCK_END)
+# 不加 --no-daemon 的子命令：codex --help（0.173.0）里除 resume、fork、agents（打开对话界面、默认连后台服务）以外的全部，含别名
+# e、a，migrate-* 用通配。列"不加的"而不是"要加的"：新版本多了打开界面的子命令时自动带上；多了非界面的子命令，被加上根上的
+# --no-daemon 也能解析（实测 codex --no-daemon exec --help、codex --no-daemon completion zsh 退出码都是 0），只是用不上。
+# 根上的 --no-daemon 只有 remote-control 会读（变成前台跑），它在这张表里。
+CODEX_NON_TUI = ("exec|e|review|login|logout|mcp|plugin|app-server|remote-control|app|completion|update|doctor|sandbox|debug|"
+                 "apply|a|queue|archive|delete|unarchive|migrate-*|cloud|exec-server|features|help")
+# 加在最前面（根上）：codex --no-daemon resume <id> 和 codex resume --no-daemon <id> 一样（官方测试
+# resume_and_fork_preserve_no_daemon），不用在 shell 里跳过带值的选项去找子命令。参数里已有 --no-daemon、--remote 就不加：
+# 同一层两个 --no-daemon 报错退出，--no-daemon 和 --remote 一起也报错（cli/src/main.rs）。用户自己定义了 codex 函数时不定义
+# （typeset -f）；用 function 关键字定义，已有同名别名也不会被展开成语法错误。
+CODEX_BLOCK_BODY = f'''\
+if ! typeset -f codex >/dev/null 2>&1; then
+function codex {{
+  if [ "${{HERDR_ENV:-}}" = 1 ]; then
+    case "${{1-}}" in
+      {CODEX_NON_TUI}) ;;
+      *)
+        local _drover_arg
+        for _drover_arg in "$@"; do
+          case "$_drover_arg" in --no-daemon|--remote|--remote=*) command codex "$@"; return ;; esac
+        done
+        command codex --no-daemon "$@"
+        return ;;
+    esac
+  fi
+  command codex "$@"
+}}
+fi'''
+CODEX_BLOCK_NOTE = ("# drover 的 install.py 加的：在 Herdr 的窗口里手敲 codex 打开对话界面（codex、codex \"提示词\"、codex resume / "
+                    "fork / agents）时自动加 --no-daemon，命令就在这个窗口里跑，能当主会话；Herdr 外面、codex exec 这类原样。"
+                    f"你自己定义了 codex 函数的话以你的为准。{RERUN_CMD} --uninstall --host codex 会删掉这一段。")
+CODEX_BLOCK_WHAT = ("只在 Herdr 的窗口里（HERDR_ENV=1）、只对打开对话界面的用法（codex、codex \"提示词\"、codex resume / fork / agents）"
+                    "在最前面加 --no-daemon，已带 --no-daemon 或 --remote 的不加；Herdr 外面、codex exec 这类原样；你自己定义了 codex "
+                    "函数的不覆盖")
+CODEX_SHELL_WHY = ("Herdr 窗口里手敲的 codex（不带 --no-daemon）会连上 Codex 的共享后台服务，命令在后台服务启动那一刻的环境里跑，"
+                   "drover 认不出它在哪个窗口，当不了主会话（派编排者时报\"没有连接 Herdr\"）")
 GIT_HINT = {"Darwin": "xcode-select --install（或 brew install git）", "Linux": "sudo apt-get install git / sudo dnf install git"}
 
 # 验收工具：Robert C. Martin 的 crapper（圈复杂度）和 dryer（重复代码），都是 0BSD。条目验收跑 crapper（只算复杂度，不跑测试），
@@ -632,10 +681,11 @@ class Ctx:
     deps_mode: str = "no"
     deps_planned: list = field(default_factory=list)  # 这次计划要装的外部依赖：(ask 时一起问的那一行, 计划项)
     deps_consent: Optional[bool] = None  # ask 时用户的回答；还没问是 None
-    path_ask: list = field(default_factory=list)  # ask 时这次要问的只有 PATH 那一段的话，提问前面的几行（plan_shell_path 填）
+    edit_asks: dict = field(default_factory=dict)  # 只改 shell 配置的计划项 → ask 时它在提问里的几行（第一行是改什么，后面是加了 / 不加会怎样）
     deps_installed: dict = field(default_factory=dict)  # 这次由 drover 装上的外部依赖：名字 → 路径（记进安装记录，卸载时列出来）
     path_dirs: list = field(default_factory=list)  # shell 配置里 drover 那段 PATH 管的目录（加好了或早就加过）：后面的安装命令 PATH 里带上
     path_block: Optional[str] = None     # 这次往哪个 shell 启动文件加了 PATH 那一段（记进安装记录，--uninstall 按它删）
+    codex_block: Optional[str] = None    # codex 函数那一段在哪个 shell 启动文件里（这次加的或早就加好的；记进安装记录，同上）
     herdr_planned: bool = False          # 计划里有"安装 herdr"这一项（后面要用 herdr 的项先计划好，等它装完再跑）
     herdr_installed: Optional[str] = None  # 这次装上的 herdr 路径
     node_planned: bool = False           # 计划里有"用 nvm 装 Node"这一项（插件那一项等它装完再看 Node）
@@ -872,11 +922,19 @@ def deps_allowed(ctx: "Ctx") -> bool:
 
 def deps_question(ctx: "Ctx") -> tuple:
     """交互终端里正式安装前那一问的 (提问前面的几行, 提问那句)。有要装的（herdr、宿主命令行、Node）：列出这几样一起问，
-    PATH 那一段也列在里面。这次要问的只有 PATH 那一段（plan_shell_path 留了 ctx.path_ask）：这一问不装东西，问的是加不加。"""
-    if ctx.path_ask and len(ctx.deps_planned) == 1:
-        return ctx.path_ask, "现在加吗？[Y/n] "
-    return (["这次要往 ~/.drover 以外装这几样（官方安装脚本，都装在你的家目录）：",
-             *[f"  - {line}" for line, _ in ctx.deps_planned]], "现在装吗？[Y/n] ")
+    要改的 shell 配置也列在里面。这次要问的只有 shell 配置（PATH 那一段、codex 函数，都留了 ctx.edit_asks）：这一问不装东西，
+    问的是加不加，每一处照实说改什么、加了 / 不加会怎样。"""
+    asks = [ctx.edit_asks.get(st.key) for _, st in ctx.deps_planned]
+    if not all(asks):
+        return (["这次要往 ~/.drover 以外装这几样（官方安装脚本，都装在你的家目录）：",
+                 *[f"  - {line}" for line, _ in ctx.deps_planned]], "现在装吗？[Y/n] ")
+    if len(asks) == 1:
+        detail, *rest = asks[0]
+        return [f"这次不装东西，只有一处要改：{detail}", *rest], "现在加吗？[Y/n] "
+    lead = [f"这次不装东西，只有 {len(asks)} 处 shell 配置要改："]
+    for detail, *rest in asks:
+        lead += [f"  - {detail}", *[f"  {line}" for line in rest]]
+    return lead, "现在加吗？[Y/n] "
 
 
 def ask_deps(ctx: "Ctx") -> None:
@@ -1700,27 +1758,29 @@ def path_block(dirs: list) -> str:
     return "\n".join(lines + [PATH_BLOCK_END])
 
 
-def path_block_span(text: str) -> Optional[tuple]:
-    """drover 那一段的 [起点, 终点)：从开始标记到结束标记那一行的换行（含）。没有返回 None。"""
-    start = text.find(PATH_BLOCK_BEGIN)
-    end = text.find(PATH_BLOCK_END, start) if start >= 0 else -1
+def rc_block_span(text: str, marks: tuple) -> Optional[tuple]:
+    """shell 配置里 drover 的一段（marks 是上下两行标记：PATH_MARKS、CODEX_MARKS）的 [起点, 终点)：从开始标记到结束标记那一行
+    的换行（含）。没有返回 None。"""
+    begin, end_mark = marks
+    start = text.find(begin)
+    end = text.find(end_mark, start) if start >= 0 else -1
     if start < 0 or end < 0:
         return None
-    end += len(PATH_BLOCK_END)
+    end += len(end_mark)
     return start, end + 1 if text[end:end + 1] == "\n" else end
 
 
-def merge_path_block(text: str, block: str) -> str:
-    """已有 drover 那一段就原地整段换掉；没有就空一行追加到末尾。其余内容一个字节都不动。"""
-    span = path_block_span(text)
+def merge_rc_block(text: str, block: str, marks: tuple) -> str:
+    """已有 drover 的这一段就原地整段换掉；没有就空一行追加到末尾。其余内容一个字节都不动。"""
+    span = rc_block_span(text, marks)
     if span:
         return text[:span[0]] + block + "\n" + text[span[1]:]
     return text + ("" if not text else "\n" if text.endswith("\n") else "\n\n") + block + "\n"
 
 
-def strip_path_block(text: str) -> str:
-    """去掉 drover 那一段和追加时空出来的那一行：追加前的内容原样还回来。"""
-    span = path_block_span(text)
+def strip_rc_block(text: str, marks: tuple) -> str:
+    """去掉 drover 的这一段和追加时空出来的那一行：追加前的内容原样还回来。"""
+    span = rc_block_span(text, marks)
     if span is None:
         return text
     before = text[:span[0]]
@@ -1733,7 +1793,7 @@ PATH_LINE_RE = re.compile(r'export PATH="(?:\$PATH:)?((?:\$HOME)?[^"$:]+)(?::\$P
 
 def block_dirs(text: str) -> list:
     """shell 配置里 drover 那一段已经管着的目录（$HOME/… 换回绝对路径）。"""
-    span = path_block_span(text)
+    span = rc_block_span(text, PATH_MARKS)
     if span is None:
         return []
     return [Path(str(HOME) + m.group(1)[len("$HOME"):] if m.group(1).startswith("$HOME") else m.group(1))
@@ -1790,19 +1850,25 @@ def backup_if_exists(path: Path) -> Optional[Path]:
     return backup_target(path) if path.exists() else None
 
 
-def add_path_block(ctx: Ctx, rc: Path, dirs: list, manual: str) -> str:
-    """把 drover 那一段写进 rc（先备份由 run_step 做），之后这次运行里的安装命令 PATH 里也带上这些目录（run_dep）。"""
+def write_rc_block(ctx: Ctx, rc: Path, block: str, marks: tuple, manual: str) -> None:
+    """把 drover 的一段写进 rc（已有就原地换；先备份由 run_step 做）。按写的那一刻的内容合并：同一次运行里 PATH 和 codex
+    两段先后写同一个文件，后写的不会冲掉先写的。没同意、写不成只记警告（manual：自己怎么补）。"""
     if not deps_allowed(ctx):
         raise StepWarning(f"你选了不加。{manual}")
     existed = rc.exists()
     try:
         text = read_if_exists(rc)
         rc.parent.mkdir(parents=True, exist_ok=True)
-        rc.write_text(merge_path_block(text, path_block(dirs)))
+        rc.write_text(merge_rc_block(text, block, marks))
     except OSError as exc:
         raise StepWarning(f"没写成 {disp(rc)}：{exc}。{manual}")
     if not existed:
         ctx.created.append(str(rc))
+
+
+def add_path_block(ctx: Ctx, rc: Path, dirs: list, manual: str) -> str:
+    """把 drover 那一段写进 rc，之后这次运行里的安装命令 PATH 里也带上这些目录（run_dep）。"""
+    write_rc_block(ctx, rc, path_block(dirs), PATH_MARKS, manual)
     ctx.path_block, ctx.path_dirs = str(rc), list(dirs)
     return f"加好了：{disp(rc)}（新开的终端、herdr 的 pane 里就有 {'、'.join(disp(d) for d in dirs)}）"
 
@@ -1820,14 +1886,14 @@ def path_state(deps: list, own: list) -> tuple:
 
 
 def path_ask(deps: list, own: list, detail: str) -> list:
-    """交互终端里这次要问的只有 PATH 那一段时，提问前面的几行（deps_question）：这一问不装东西，照实说往哪个文件加什么
-    （detail）、加了以后怎样、不加会怎样。deps、own 同 path_state：两种目录不加的后果不一样。"""
+    """交互终端里这次要问的只有 shell 配置时，PATH 那一段在提问里的几行（deps_question）：这一问不装东西，照实说往哪个文件加
+    什么（detail）、加了以后怎样、不加会怎样。deps、own 同 path_state：两种目录不加的后果不一样。"""
     names = own_dirs()
     gain = [*(["找得到 herdr、claude / codex"] if deps else []),
             *([f"能直接敲 {'、'.join(names[d][0] for d in own)}"] if own else [])]
     skip = ("drover 在 Herdr 里按名字调用 herdr、claude / codex 会报找不到，得自己把目录加进 PATH" if deps
             else "也能用，" + "、".join(f"{names[d][0]} 敲完整路径 {names[d][1]}" for d in own))
-    return [f"这次不装东西，只有一处要改：{detail}", f"  加了以后：新开的终端里{'、'.join(gain)}", f"  不加：{skip}"]
+    return [detail, f"  加了以后：新开的终端里{'、'.join(gain)}", f"  不加：{skip}"]
 
 
 def plan_shell_path(ctx: Ctx) -> Step:
@@ -1863,12 +1929,66 @@ def plan_shell_path(ctx: Ctx) -> Step:
               "（目录已在 PATH 里就不加；--uninstall 会删掉这一段）")
     step = Step(key, label, disp(rc), state, level=level, note=note, fs=rc,
                 backup=backup_if_exists(rc), backup_how="copy")
-    ctx.path_ask = path_ask(deps, own, detail)
+    ctx.edit_asks[key] = path_ask(deps, own, detail)
     return plan_with_consent(
         ctx, step, f"PATH：{detail}",
         f"没自动加（不是交互终端，也没加 --install-deps）：运行 {rerun('--install-deps')}会{detail}",
         (f"直接加（--install-deps）：{detail}", f"加之前问你一句（和要装的几样一起问），同意就加：{detail}"),
         lambda: add_path_block(ctx, rc, want, manual))
+
+
+def codex_block() -> str:
+    """shell 配置里 codex 函数那一段（说明见 CODEX_STEP_LABEL 上面）。bash、zsh 都认。"""
+    return "\n".join([CODEX_BLOCK_BEGIN, CODEX_BLOCK_NOTE, CODEX_BLOCK_BODY, CODEX_BLOCK_END])
+
+
+def codex_shell_fix() -> str:
+    """codex 函数那一段没加时的后果和修法（--check、非交互的提示都是它）。修法带 --host codex：不带时按本机自动判断宿主，有
+    ~/.claude 的机器会被多装一套 Claude Code 的（pick_hosts）；带了只计划 codex 那几项，记录里原有的宿主照样留着。"""
+    return (f"{CODEX_SHELL_WHY}。修法：在终端里运行 {rerun('--host codex')}，同意加这一段，再开新终端（Herdr 里已经开着的窗口"
+            "也要新开）；不想改 shell 配置的话，在 Herdr 窗口里手敲时自己带 --no-daemon")
+
+
+def plan_codex_shell(ctx: Ctx) -> Step:
+    """选了 codex 宿主：往 shell 启动文件（shell_rc，和 PATH 那一段同一个）末尾加 codex 函数那一段，和装依赖共用一次同意、
+    改前备份；没同意、非交互只提示（警告，--check 里是提示项）。已有、内容是这一版的算装好；旧版和没有一样。认不出的 shell
+    只提示怎么手敲，不算警告：drover 这边修不了，不该每次 update、--check 都报。"""
+    key, label = "codex-shell", CODEX_STEP_LABEL
+    rc = shell_rc()
+    if rc is None:
+        return Step(key, label, "shell 配置", f"认不出你的 shell（SHELL={os.environ.get('SHELL') or '没设'}）读哪个启动文件",
+                    action="只提示", note="drover 没法替你加：在 Herdr 窗口里手敲 codex 开主会话时自己带 --no-daemon"
+                                          "（codex --no-daemon、codex --no-daemon resume <id>）")
+    manual = codex_shell_fix()
+    try:
+        current = read_if_exists(rc)
+    except OSError as exc:
+        return Step(key, label, disp(rc), f"读不了：{exc}", level="warn", note=manual, action="只提示")
+    block = codex_block()
+    span = rc_block_span(current, CODEX_MARKS)
+    if span and current[span[0]:span[1]].rstrip("\n") == block:
+        ctx.codex_block = str(rc)
+        return Step(key, label, disp(rc), "加好了（新开的 Herdr 窗口里生效）")
+    marks = f"{CODEX_BLOCK_BEGIN} 到 {CODEX_BLOCK_END}"
+    if span:
+        state, detail = ("drover 加的这一段是旧版本", f"把 {disp(rc)} 里 drover 加的 codex 函数换成这一版（{marks}，其余内容不动）："
+                         f"{CODEX_BLOCK_WHAT}")
+    else:
+        state, detail = "没加", f"往 {disp(rc)} 末尾加一段带 drover 标记的 codex 函数（{marks}）：{CODEX_BLOCK_WHAT}"
+    detail += "；--uninstall 会删掉这一段"
+    step = Step(key, label, disp(rc), state, level="warn", note=manual, fs=rc, backup=backup_if_exists(rc), backup_how="copy")
+    ctx.edit_asks[key] = [detail, "  加了以后：新开的 Herdr 窗口里手敲 codex 就能当主会话",
+                          f"  不加：{CODEX_SHELL_WHY}，得自己敲 codex --no-daemon"]
+    return plan_with_consent(
+        ctx, step, f"codex 函数：{detail}", f"没自动加（不是交互终端，也没加 --install-deps）：只提示。会做的是{detail}",
+        (f"直接加（--install-deps）：{detail}", f"加之前问你一句（和要装的几样一起问），同意就加：{detail}"),
+        lambda: add_codex_block(ctx, rc, block, manual))
+
+
+def add_codex_block(ctx: Ctx, rc: Path, block: str, manual: str) -> str:
+    write_rc_block(ctx, rc, block, CODEX_MARKS, manual)
+    ctx.codex_block = str(rc)
+    return f"加好了：{disp(rc)}（新开的 Herdr 窗口里生效，已经开着的窗口要新开一个）"
 
 
 def plan_deps(ctx: Ctx) -> list:
@@ -3081,14 +3201,15 @@ def merge_recorded(old: Optional[dict], dropped: dict, added: dict) -> dict:
 
 def deps_record(ctx: Ctx, old: dict) -> dict:
     """安装记录里 drover 往 ~/.drover 以外做过的事：替你装过的依赖（herdr、claude / codex、nvm / Node；--uninstall 不删，
-    只列出来和手动删法）、往哪个 shell 启动文件加过 PATH 那一段（--uninstall 只删这一段）。没有就不写这两个键。"""
+    只列出来和手动删法）、往哪个 shell 启动文件加过 PATH 那一段、codex 函数那一段（--uninstall 只删这两段）。没有就不写这些键。"""
     out = {}
     deps = {**(old.get("deps_installed") or {}), **ctx.deps_installed}
     if deps:
         out["deps_installed"] = deps
-    path_block = ctx.path_block or old.get("path_block")
-    if path_block:
-        out["path_block"] = path_block
+    for name in ("path_block", "codex_block"):
+        where = getattr(ctx, name) or old.get(name)
+        if where:
+            out[name] = where
     return out
 
 
@@ -3186,6 +3307,7 @@ def build_plan(ctx: Ctx) -> list:
             plan_codex_herdr_skill(ctx, claude_planned),
             plan_integration(ctx, "codex"),
             plan_codex_sandbox(ctx),
+            plan_codex_shell(ctx),
         ]
     # 飞书 oncall（宿主无关）：插件失败只记这一项失败，其余照装（和没装 herdr 时一样）。
     plugin_step = plan_oncall_plugin(ctx)
@@ -3904,8 +4026,9 @@ def find_backups(state: dict, workspaces: list) -> list:
             STATE_HOME / "bin", BACKUP_DIR / "codex-skills", CODEX_SKILLS]
     for ws in workspaces:
         dirs += [ws, ws / ".claude"]
-    if state.get("path_block"):
-        dirs.append(Path(state["path_block"]).parent)
+    for record in ("path_block", "codex_block"):
+        if state.get(record):
+            dirs.append(Path(state[record]).parent)
     found = {Path(p) for p in (state.get("backups") or []) if Path(p).exists() or Path(p).is_symlink()}
     for d in dirs:
         if d.is_dir():
@@ -3914,9 +4037,11 @@ def find_backups(state: dict, workspaces: list) -> list:
 
 
 def pruned_state(state: dict, hosts: list) -> dict:
-    """部分卸载后剩下的安装记录：只留还在的新建文件和还在的规则。"""
+    """部分卸载后剩下的安装记录：只留还在的新建文件和还在的规则；撤了 codex 就去掉 codex 函数那一段的记录（这次删了）。"""
     out = dict(state)
     out["hosts"] = hosts
+    if "codex" not in hosts:
+        out.pop("codex_block", None)
     out["created"] = [p for p in state.get("created") or [] if Path(p).exists() or Path(p).is_symlink()]
     rules = {}
     for path, added in (state.get("added_rules") or {}).items():
@@ -3979,11 +4104,11 @@ def print_kept_deps(state: dict, kept_deps: list, dry_run: bool) -> None:
               "就自己把目录加回 PATH）")
 
 
-def unplan_path_block(state: dict) -> Step:
-    """shell 配置里 drover 加的 PATH 那一段：按安装记录只删这一段，其余内容不动（改之前备份）；文件是 install 新建的、删完
-    只剩空的就整个删掉。"""
-    key, label = "shell-path", "drover 加进 shell 配置的 PATH"
-    recorded = state.get("path_block")
+def unplan_rc_block(state: dict, record: str, key: str, label: str, marks: tuple) -> Step:
+    """shell 配置里 drover 加的一段（record 是安装记录里的键：path_block、codex_block）：按安装记录只删这一段，其余内容不动
+    （改之前备份）；文件是 install 新建的、删完只剩空的就整个删掉。删的时候按那一刻的内容算：PATH 和 codex 两段在同一个文件里
+    时先后删，后删的那一项看到的是前一项删完的内容。"""
+    recorded = state.get(record)
     if not recorded:
         return Step(key, label, "shell 配置", "安装记录里没有（drover 没加过）")
     path = Path(recorded)
@@ -3991,14 +4116,21 @@ def unplan_path_block(state: dict) -> Step:
         text = path.read_text() if path.is_file() else ""
     except OSError as exc:
         return Step(key, label, disp(path), f"读不了：{exc}", action="不动", level="warn")
-    new = strip_path_block(text)
-    if new == text:
+    if strip_rc_block(text, marks) == text:
         return Step(key, label, disp(path), "没有 drover 加的那一段")
-    if str(path) in (state.get("created") or []) and not new.strip():
-        return Step(key, label, disp(path), "有 drover 加的那一段；文件是 install 新建的", action="删掉这一段后文件是空的，一并删除",
-                    run=path.unlink)
-    return Step(key, label, disp(path), "有 drover 加的那一段", action="删掉这一段（其余内容不动）",
-                run=lambda: path.write_text(new), fs=path, backup=backup_target(path), backup_how="copy")
+    created = str(path) in (state.get("created") or [])
+
+    def run() -> str:
+        new = strip_rc_block(path.read_text(), marks)
+        if created and not new.strip():
+            path.unlink()
+            return "删完是空的（文件是 install 新建的），一并删除"
+        path.write_text(new)
+        return ""
+    gone = created and not strip_rc_block(text, marks).strip()  # 现在就能看出删完是空的：不用备份
+    return Step(key, label, disp(path), "有 drover 加的那一段" + ("；文件是 install 新建的" if created else ""),
+                action="删掉这一段（其余内容不动；文件是 install 新建的、删完是空的就一并删除）", run=run,
+                fs=None if gone else path, backup=None if gone else backup_target(path), backup_how="copy")
 
 
 def cmd_uninstall(args: argparse.Namespace) -> int:
@@ -4037,11 +4169,12 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
     if "codex" in remove:
         steps.append(unplan_link("codex-skill", "Codex 的 drover 技能", CODEX_DROVER_SKILL, state))
         steps.append(unplan_created("codex-herdr-skill", "Codex 的 herdr 技能", CODEX_HERDR_SKILL, state))
+        steps.append(unplan_rc_block(state, "codex_block", "codex-shell", "drover 加进 shell 配置的 codex 函数", CODEX_MARKS))
     if not remaining:
         kept_deps = deps_kept(state)
         steps += [unplan_routing(ws, state) for ws in workspaces]
         steps += [unplan_oncall_env(ctx, state), unplan_oncall_plugin(ctx, state)]
-        steps.append(unplan_path_block(state))
+        steps.append(unplan_rc_block(state, "path_block", "shell-path", "drover 加进 shell 配置的 PATH", PATH_MARKS))
         steps.append(unplan_tools())
         steps.append(unplan_bin(state))
         steps.append(unplan_pkg(state))
@@ -4131,8 +4264,15 @@ EPILOG = f"""\
                        用发布包自带的那份 herdr 时，它的软链所在的 ~/.drover/tools/herdr/bin 也进同一段，同样只缺它不算提示，
                        而且写成加在 PATH 末尾（export PATH="$PATH:…"，别的目录是加在最前）：以后自己装了 herdr，按名字敲到
                        的是自己那份。没加时"下一步"里的 herdr 写完整路径 ~/.drover/tools/herdr/bin/herdr。
-                       交互终端里这次要问的只有这一段（没有要装的）时，问的是"现在加吗"：写明往哪个文件加哪几行、加了以后
-                       怎样、不加会怎样
+                       交互终端里这次要问的只有 shell 配置（这一段、下一条的 codex 函数；没有要装的）时，问的是"现在加吗"：
+                       每一处写明往哪个文件加什么、加了以后怎样、不加会怎样
+  codex 函数           选了 codex 宿主时，同一次同意里往同一个 shell 启动文件末尾加一段带 "{CODEX_BLOCK_BEGIN}" 标记的 codex
+                       函数：只在 Herdr 的窗口里（HERDR_ENV=1）、只对打开对话界面的用法（codex、codex "提示词"、只带选项的、
+                       codex resume / fork / agents）在最前面加 --no-daemon，已带 --no-daemon 或 --remote 的不加；Herdr 外面、
+                       codex exec、login 这类原样；你自己定义了 codex 函数的以你的为准。不加的话 Herdr 窗口里手敲的 codex 连
+                       Codex 的共享后台服务，drover 认不出它在哪个窗口、当不了主会话。改之前备份；内容旧了和没有一样；没同意、
+                       非交互（含 drover update）不加，只提示；已装的机器补加：{RERUN_CMD} --host codex，同意，开新终端。
+                       --uninstall（含 --host codex）只删这一段。fish 这类 shell 只提示自己敲 codex --no-daemon
   herdr                drover 用的是命令行版 herdr（官网叫 Herdr TUI，命令 herdr），不是桌面版（Herdr app）：两个互不相通，
                        装了桌面版机器上也没有 herdr 命令。认出机器上有桌面版（或只有它的内核 herdr-core）时，计划里这一项的
                        现状、"下一步"、--check 的依赖栏会说明，不动桌面版：从 git clone 装时照旧另装命令行版（官方脚本，见
@@ -4178,7 +4318,7 @@ EPILOG = f"""\
                                          不覆盖，除非显式传 --workspace / --repo-dir / --profile / --oncall / --no-oncall（只改传了的那个键，
                                          改之前备份）
   ~/.drover/drover-install.json          安装记录（装了哪些宿主、新建的文件、加的规则和 hook、备份、drover 替你装过的外部依赖、
-                                         往哪个 shell 启动文件加过 PATH、都装好时的提交 installed_commit；--uninstall 按它撤）
+                                         往哪个 shell 启动文件加过 PATH、codex 函数，都装好时的提交 installed_commit；--uninstall 按它撤）
   ~/.drover/<slug>/                      每个任务一个目录（drover CLI 写，install 不碰）；baselines/、locks/ 同理
   Claude Code（--host 含 claude）：
     ~/.claude/commands/drover.md         软链到 ~/.drover/pkg/flow/dispatch.md（/drover 命令）
@@ -4208,6 +4348,7 @@ EPILOG = f"""\
     ~/.codex/skills/herdr                没有时：有 ~/.claude/skills/herdr 就软链过去，否则用 herdr --skill 写一份
     herdr integration install codex      codex 的状态 hook 不是 current 时执行
     ~/.codex/config.toml                 sandbox_mode 不是 danger-full-access 时只提示，不改
+    shell 启动文件末尾的 codex 函数      同意了才加（见上面"codex 函数"那一条）
                                          （Codex 不装主会话登记 hook 和读新规则 hook：codex 的 SessionStart 第一条消息时
                                          才跑，新 hook 还要手动信任；Codex 主会话按路由规则在
                                          第一条消息时跑 drover main-register，每条消息看 board --json 的 drover 字段）
@@ -4286,10 +4427,12 @@ EPILOG = f"""\
   code-review-graph、uv、bun、pnpm）、herdr integration 状态、codex sandbox_mode、配置的 profile 能不能解析到目录（解析不到算没装对：
   团队规则会丢）、cd+git 拦截 hook、主会话登记 hook、读新规则 hook（没有、命令指向不对、脚本不在都算没装对）、飞书 oncall（接了的才查：没有
   Node、插件没装、drover.env 不在算没装对；Node 低于 22、插件版本低、被禁用、开关关着、drover.env 过期只提示；没接的不查、不算失败）、
-  验收工具（没装、版本不对、.venv 坏了、没有 Python 3.11+ 只提示）。
+  验收工具（没装、版本不对、.venv 坏了、没有 Python 3.11+ 只提示）、codex 函数（选了 codex 宿主却没加或是旧版只提示，
+  提示里写后果和修法）。
   必需依赖缺失或有项没装对时退出码 1；
   没有 config.json（没装过）时主工作台里的几项报"查不了"、算没装对；
-  路由区块过期、copy 副本过期、沙箱设置、主工作台是家目录只算提示。
+  路由区块过期、copy 副本过期、沙箱设置、主工作台是家目录只算提示。drover update 结束时也跑一次，有提示项时那一行列出名字、
+  说详情跑 --check。
 --uninstall：删指向 drover 的软链（指向别处的不动）、copy 模式的副本、发布包的两个目录（~/.drover/releases、
   ~/.drover/downloads，整个删）、AGENTS.md 里的区块；install 新建的 herdr 技能、
   CLAUDE.md（内容没改过时）一并删；~/.drover/bin 删完是空目录时一并删；权限规则只删安装记录里 install 加的那几条，
@@ -4303,7 +4446,7 @@ EPILOG = f"""\
   任务记录 ~/.drover/<slug>/、worktree、herdr 的 agent 状态 hook。.bak-drover-* 备份不自动还原，只列出来。
   drover 替你装过的 herdr、claude / codex、nvm / Node 不删（你也可能单独用它们，删 herdr 还会断掉正在跑的会话），
   只列出来、给出手动删法（--json 时在 kept_deps 里）。drover 加进 shell 配置的 PATH 那一段按安装记录删掉（先备份，
-  其余内容不动；文件是 install 新建的、删完是空的就整个删）。
+  其余内容不动；文件是 install 新建的、删完是空的就整个删）；codex 函数那一段撤 codex 时就删（做法同上）。
   带 --host 时只撤那个宿主的项；另一个宿主还装着时，共用的包、CLI 入口、路由区块保留。
 """
 

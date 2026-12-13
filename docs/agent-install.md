@@ -116,6 +116,7 @@ curl -fsSL https://github.com/fulanto/drover/releases/latest/download/install.sh
   - Herdr（drover 跑在它上面的那个终端工具）不用另装，安装包里带着一份，放在 ~/.drover/tools/herdr；你自己装过 herdr 的话就用你那份；
   - （dry-run 里"herdr 命令"的现状提到桌面版时加这一条）你电脑上装的是桌面版 Herdr，drover 用的是另一个：命令行版 Herdr，跑在终端里的那个，安装包里带着。两个互不相通；桌面版不动，两个可以一起用；
   - （dry-run 里"把命令所在的目录加进 PATH"那一项有改动时加这一条，目录照它写的说）~/.drover/bin（还有 ~/.local/bin）现在不在你的 PATH 里，所以会在 ~/.zshrc 末尾加一段带 drover 标记的 PATH（改之前先备份），这样新开的终端里能直接输 drover start，drover 也找得到 herdr、claude；卸载时会把这一段删掉；
+  - （dry-run 里"Herdr 窗口里手敲的 codex 自动加 --no-daemon"那一项有改动时加这一条，文件照它写的说）还会在 ~/.zshrc 末尾加一小段 codex 函数（改之前先备份）：只在 Herdr 的窗口里、你手敲 codex 打开对话界面时自动加上 --no-daemon，这样手敲的 codex 也能当主会话、drover 认得出它在哪个窗口；Herdr 外面和 codex exec 这类不受影响，你自己定义过 codex 函数的以你的为准；卸载时会把这一段删掉；
   - ~/.drover/ 下放 drover 的安装包、入口和配置，这是 drover 自己的文件夹；
   - 给 Claude Code 加几条权限和一个小检查（hook），让它派任务时少弹确认：那个 hook 会挡住"cd 和 git 写在同一条命令里"这种每次都要你点确认的写法，让 agent 自己换成不用确认的写法（都在 ~/.claude/settings.json，只加不删，改之前先备份）；
   - ~/code 里放两个说明文件（AGENTS.md、CLAUDE.md）和一个权限设置文件，以后在 ~/code 打开的 agent 就知道怎么分派任务；

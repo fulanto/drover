@@ -86,7 +86,7 @@ python3 ~/.drover/pkg/install.py --check   # 装好以后：检查安装状态�
 
 | 怎么跑的 | 会怎样 |
 |---|---|
-| 在终端里直接跑安装命令 | 正式安装前列出这次要装的几样，一句 `现在装吗？[Y/n]` 问完：回车或 `y` 全装，`n` 一样都不装、只给命令。没有要装的、只剩 PATH 那一段要加时（herdr、claude 都装好了的机器多半是这样），问的是 `现在加吗？[Y/n]`：写明往哪个文件末尾加哪几行、加了以后新开的终端里能直接敲 `drover start`、不加也能用完整路径 |
+| 在终端里直接跑安装命令 | 正式安装前列出这次要装的几样，一句 `现在装吗？[Y/n]` 问完：回车或 `y` 全装，`n` 一样都不装、只给命令。没有要装的、只剩 shell 配置要改时（PATH 那一段、选了 codex 宿主时的 `codex` 函数那一段；herdr、claude 都装好了的机器多半是这样），问的是 `现在加吗？[Y/n]`：每一处写明往哪个文件末尾加什么、加了以后怎样（新开的终端里能直接敲 `drover start`；Herdr 窗口里手敲 `codex` 就能当主会话）、不加会怎样 |
 | 加 `--install-deps` | 不问，直接装（agent 帮你装时，你看过 dry-run 说"装"，它就加这个） |
 | 非交互（agent 的 shell、输出接了管道、CI、`--json`），没加 `--install-deps` | 不装，计划里给出命令；从 git clone 装又缺 herdr 时退出码 1 |
 | `--dry-run` | 只列出会执行的命令，不装 |
@@ -220,14 +220,14 @@ python3 install.py --workspace ~/work --repo-dir ~/work/company --repo-dir ~/wor
 
 **两边共用**
 
-- 缺的外部依赖，你同意（或带了 `--install-deps`）时用官方安装脚本装：你选的宿主缺的那个命令行到 `~/.local/bin/claude` 或 `~/.local/bin/codex`，接飞书又一个 node 都没有时 nvm 和 Node 22 到 `~/.nvm`，从 git clone 装又没有 herdr 时 herdr 到 `~/.local/bin/herdr`（见[最短路径](#最短路径)）。这几样是 install 往 `~/.drover` 以外装的全部东西；都在家目录、都不用 sudo。目录不在 PATH 里时，同一次同意里还会往 shell 启动文件（zsh：`~/.zshrc`；bash：macOS 是 `~/.bash_profile`，Linux 是 `~/.bashrc`）末尾加一段带 `# >>> drover PATH >>>` 标记的 PATH（改之前备份，见[最短路径](#最短路径)；drover 自己的 `~/.drover/bin` 不在 PATH 里时也加进这一段，用自带的 herdr 时还有加在末尾的 `~/.drover/tools/herdr/bin`）。装过哪几样、PATH 加在哪个文件都记在安装记录里；`--uninstall` 不删这几样、只列出来，PATH 那一段会删掉
+- 缺的外部依赖，你同意（或带了 `--install-deps`）时用官方安装脚本装：你选的宿主缺的那个命令行到 `~/.local/bin/claude` 或 `~/.local/bin/codex`，接飞书又一个 node 都没有时 nvm 和 Node 22 到 `~/.nvm`，从 git clone 装又没有 herdr 时 herdr 到 `~/.local/bin/herdr`（见[最短路径](#最短路径)）。这几样是 install 往 `~/.drover` 以外装的全部东西；都在家目录、都不用 sudo。目录不在 PATH 里时，同一次同意里还会往 shell 启动文件（zsh：`~/.zshrc`；bash：macOS 是 `~/.bash_profile`，Linux 是 `~/.bashrc`）末尾加一段带 `# >>> drover PATH >>>` 标记的 PATH（改之前备份，见[最短路径](#最短路径)；drover 自己的 `~/.drover/bin` 不在 PATH 里时也加进这一段，用自带的 herdr 时还有加在末尾的 `~/.drover/tools/herdr/bin`）。装过哪几样、PATH 加在哪个文件都记在安装记录里；`--uninstall` 不删这几样、只列出来，PATH 那一段会删掉。选了 codex 宿主时同一次同意里还有一段 `codex` 函数（见下面 Codex 那一节）
 - `~/.drover/releases/<版本>/`：解开的发布包，一版一个目录，更新时只留新装的和上一版；`~/.drover/downloads/`：下到一半的包，做成了就删。这两个目录由安装命令（入口脚本）写，只有 drover 往里放东西
 - `~/.drover/tools/herdr/`：发布包自带的 herdr（`<版本>/herdr` 是程序文件，`bin/herdr` 是指向正在用的那一版的软链，见[自带的 herdr](#自带的-herdr)）
 - `~/.drover/tools/` 里其余的：验收工具 crapper、dryer（钉提交，各自一个 `.venv`，里面的依赖锁了版本：tree-sitter 0.26.1、tree-sitter-language-pack 1.25.2；装完真分析一段样例代码，分析不了算没装上），本机没有能建 venv 的 Python 3.11+ 时还有 uv 装的 `python/`（没有 uv 时还有 drover 私有的 `bin/uv`，钉版本 0.11.16），tree-sitter 语法包 `grammars/`（装完那次分析先下好 Python 的，别的语言第一次分析时再下）。装不上只记警告；以前装的依赖版本和锁的不一样时，`drover update`、重跑 install 会按锁的版本重装（见[验收工具](quality-tools.md)）；`"quality_tools": false` 时不装
 - `~/.drover/pkg` → 包根目录（发布包：软链到 `~/.drover/releases/<版本>`；从 git clone 装的 link 模式：软链到 clone，copy 模式：副本）
 - `~/.drover/bin/drover` → `~/.drover/pkg/bin/drover`（所有文档和权限规则里写的都是这个路径）
 - `~/.drover/config.json`：`workspace`、`repo_dirs`，传了 `--profile` 时还有 `profile`，传了 `--oncall` / `--no-oncall` 时还有 `oncall: true` / `false`（见[配置](configuration.md)）
-- `~/.drover/drover-install.json`：安装记录，记着装了哪些宿主、新建了哪些文件、加了哪些权限规则和 hook、做了哪些备份，以及飞书 oncall 插件是不是 drover 装的、`drover.env` 在哪。`--uninstall` 按它撤；`--check` 不给 `--host` 时按它查
+- `~/.drover/drover-install.json`：安装记录，记着装了哪些宿主、新建了哪些文件、加了哪些权限规则和 hook、做了哪些备份，以及飞书 oncall 插件是不是 drover 装的、`drover.env` 在哪，shell 配置里的 PATH 那一段、`codex` 函数那一段写在哪个文件。`--uninstall` 按它撤；`--check` 不给 `--host` 时按它查
 - `<workspace>/AGENTS.md` 里一段带标记的区块：
 
   ```
@@ -274,6 +274,11 @@ python3 install.py --workspace ~/work --repo-dir ~/work/company --repo-dir ~/wor
 - `~/.codex/skills/herdr`（`$herdr` 技能）：已有就不动；没有时，有 `~/.claude/skills/herdr` 就软链过去，否则用 `herdr --skill` 写一份
 - `herdr integration install codex`：已经是 current 时不执行
 - `~/.codex/config.toml` 的 `sandbox_mode` 不是 `danger-full-access` 时**只打印提示，不改**（原因见[Codex 注意事项](usage.md#codex-注意事项)）
+- **shell 配置末尾一段 `codex` 小函数**（`# >>> drover codex >>>` / `# <<< drover codex <<<`，写哪个文件和 PATH 那一段一样：zsh 是 `~/.zshrc`，bash 在 macOS 上是 `~/.bash_profile`、Linux 上是 `~/.bashrc`）。为什么要：Herdr 窗口里手敲、不带 `--no-daemon` 的 `codex` 会连上 Codex 的共享后台服务，命令在后台服务启动那一刻的环境里跑，drover 认不出它在哪个窗口、当不了主会话（Codex 没有关掉这一点的配置或环境变量，只认命令行参数）。函数只在 Herdr 的窗口里（`HERDR_ENV=1`）、只对打开对话界面的用法（`codex`、`codex "提示词"`、只带选项的、`codex resume` / `fork` / `agents`）在最前面加一个 `--no-daemon`；已带 `--no-daemon` 或 `--remote` 的不再加（同一层两个 `--no-daemon`、`--no-daemon` 和 `--remote` 一起，Codex 都会报错退出）；Herdr 外面、`codex exec`、`login`、`mcp` 这类原样。认子命令按"不加的"那张表（`codex --help` 里除 `resume`、`fork`、`agents` 以外的全部）：以后 Codex 多了打开界面的子命令，自动带上。
+  - 你自己定义了 `codex` 函数的以你的为准（定义在这一段前面的，这一段不定义；在后面的，后定义的生效）。`alias codex='codex …'` 这种同名别名照样经过函数（别名展开出来的 `codex` 落到函数上，两边都生效）；指向完整路径或 `npx` 的别名、用完整路径敲的、fish 这类 drover 不写配置的 shell 管不到，照[Codex 注意事项](usage.md#codex-注意事项)自己带 `--no-daemon`。
+  - 什么时候写：和装依赖、加 PATH 同一次同意（交互终端里一句 `[Y/n]`，或者 `--install-deps`）；改之前备份；只选 Claude Code 的不写。非交互（agent 的 shell、`--json`、`drover update`）不写，只记一条提示，后果和修法写在提示里。内容和这一版不一样（旧版）时和没有一样处理，同样要同意才换。
+  - 已经装好的机器（包括 `drover update` 更新过来的）要自己补一次：在终端里运行 `python3 ~/.drover/pkg/install.py --host codex`（copy 方式装的再加 `--mode copy`），同意加这一段，再开新终端；Herdr 里已经开着的窗口要新开一个（或者在里面 `exec zsh`）才用得上。带 `--host codex` 是为了只补 codex 这几项：不带时按本机自动判断宿主，机器上有 `~/.claude` 的会多装一套 Claude Code 的规则和 hook。
+  - 写在了哪个文件记在安装记录里；`--uninstall --host codex`、全部卸载时只删这一段，其余内容不动。
 - 不装主会话登记 hook 和读新规则 hook：codex 的 `SessionStart` hook 在第一条消息时才跑，新加的 hook 还要你手动信任，信任之前所有 codex 会话（包括 drover 起的 codex 编排者、worker）启动都会卡在 "Hooks need review" 上。Codex 主会话按路由规则在第一条消息时跑 `drover main-register` 登记，新规则由挂在后台的 `watch --main --wake` 送进来，追踪没挂着时看 `board --json` 的 `drover` 字段（新规则怎么用上见[自动更新](auto-update.md)）
 
 **备份和幂等**
@@ -293,7 +298,7 @@ python3 ~/.drover/pkg/install.py --check    # 装好以后在哪都能这样跑
 - 逐项列出装没装对（`✓` 对、`!` 提示、`✗` 没装对），以及依赖齐不齐。缺必需依赖时，那一行下面给出官方装法（`装法：…`）；herdr 装了但不在 PATH 里也算缺，会告诉你把哪个目录加进 PATH。
 - 不给 `--host` 时，按安装记录里的宿主查。
 - 必需依赖缺失，或者有项没装对，退出码 1。飞书 oncall 这几项：没有 Node、插件没装、`drover.env` 不在算没装对（没接飞书的不查，不算失败）。
-- 下面几种只算提示，不影响退出码：路由区块过期（和当前的 `flow/routing.md` 渲染结果不同）、copy 副本过期、codex 的 `sandbox_mode` 不是 `danger-full-access`、Node 低于 22、插件版本低于 0.7.0、插件在 herdr 里被禁用或自己的开关关着、`drover.env` 内容过期、验收工具没装 / 版本不对 / `.venv` 坏了 / 没有 Python 3.11+。
+- 下面几种只算提示，不影响退出码：路由区块过期（和当前的 `flow/routing.md` 渲染结果不同）、copy 副本过期、codex 的 `sandbox_mode` 不是 `danger-full-access`、选了 codex 宿主却没加 `codex` 函数那一段（或者是旧版；提示里写后果和修法 `python3 ~/.drover/pkg/install.py --host codex`，见[上面](#install-会改哪些地方)）、Node 低于 22、插件版本低于 0.7.0、插件在 herdr 里被禁用或自己的开关关着、`drover.env` 内容过期、验收工具没装 / 版本不对 / `.venv` 坏了 / 没有 Python 3.11+。`drover update` 结束时也跑一次检查，有提示项时那一行列出名字，后面跟"详情跑 python3 ~/.drover/pkg/install.py --check"。
 
 **更新**
 
@@ -333,6 +338,7 @@ python3 ~/.drover/pkg/install.py --uninstall --host codex # 只撤 Codex 那一�
   - 飞书 oncall 的 `drover.env`；插件本身只在安装记录里记着"是 drover 装的"时才 `herdr plugin uninstall`，你原来就装着的不动；
   - `~/.drover/tools` 里除 `herdr/` 以外的（验收工具、它们用的 Python / uv、语法包）；
   - shell 配置里 drover 加的 PATH 那一段（按安装记录找文件，只删这一段，改之前备份；文件是 install 新建的、删完是空的就整个删）；
+  - shell 配置里 drover 加的 `codex` 函数那一段（撤 codex 时就删，`--host codex` 也删；做法同上）；
   - 安装记录本身。
 - **保留**：`config.json`（重装时沿用，不要了可以手动删）、任务记录 `~/.drover/<slug>/`、worktree、herdr 的 agent 状态 hook、插件配置目录里的 `.env`（飞书配对还在，以后重装不用重新扫码）。
 - **自带的 herdr 留着**（`~/.drover/tools/herdr/`）：删了会断掉正在跑的会话。卸载的输出把它列在"没删的工具"里，附手动删法：先 `~/.drover/tools/herdr/bin/herdr server stop`（会结束所有正在跑的会话），再 `rm -rf ~/.drover/tools/herdr`。

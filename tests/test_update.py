@@ -313,6 +313,16 @@ class UpdateLinkTests(UpdateTestBase):
         self.assertTrue(lines[-1].startswith("下一步：") and "/clear" in lines[-1], p.stdout)
         self.assertEqual(self.head(self.clone), new)
 
+    def test_text_check_hints_point_to_check(self) -> None:
+        """--check 有提示项（装 codex 宿主、update 不改 shell 配置，codex 函数那一项只提示）：检查那一行说完名字，再说详情跑
+        install.py --check（后果和修法在那里）"""
+        self.clone_install("--host", "codex")
+        lines = self.update().stdout.splitlines()
+        line = next((x for x in lines if x.startswith("检查：")), "")
+        self.assertTrue(line.startswith("检查：安装完整（有提示："), lines)
+        self.assertIn("Herdr 窗口里手敲的 codex 自动加 --no-daemon", line)
+        self.assertTrue(line.endswith("），详情跑 python3 ~/.drover/pkg/install.py --check"), line)
+
 
 class UpdateCopyTests(UpdateTestBase):
     def test_copy_mode_stays_copy(self) -> None:

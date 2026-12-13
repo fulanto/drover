@@ -14755,7 +14755,8 @@ def update_text(res: dict) -> list:
     lines.append(line)
     chk = res["check"]
     if chk["ok"]:
-        lines.append("检查：安装完整" + (f"（有提示：{'、'.join(chk['warn'])}）" if chk["warn"] else ""))
+        # 提示项只写名字（10 行以内）；它们的后果和修法在 --check 里（比如 codex 函数那一项：update 不改 shell 配置）
+        lines.append("检查：安装完整" + (f"（有提示：{'、'.join(chk['warn'])}），详情跑 {chk['command']}" if chk["warn"] else ""))
     elif chk["failed"] or chk["missing_deps"]:
         parts = ([f"{'、'.join(chk['failed'])} 没装对"] if chk["failed"] else []) + \
                 ([f"缺必需依赖 {'、'.join(chk['missing_deps'])}"] if chk["missing_deps"] else [])

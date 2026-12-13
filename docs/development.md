@@ -113,6 +113,7 @@ python3 selftest/run.py -v                     # 每个用例跑完打一行（�
 python3 -m unittest discover -s selftest -v    # bin/drover 的自测（本机约 2 分钟）
 python3 tests/test_install.py                  # install.py / install.sh 的测试（约 50 秒）
 python3 tests/test_update.py                   # drover update 的 main 通道（跟 git）：快进后按原模式重跑 install、拉不下来时什么都不改、--dry-run、--auto（自动更新）
+python3 tests/test_codex_shell.py              # shell 配置里的 codex 函数那一段：交互问一次、--install-deps 写、非交互只提示、只选 Claude 不写、旧版要同意、写哪个文件、--check、卸载只删这一段；真 zsh / bash 里 source 它，Herdr 窗口里只给打开界面的用法加 --no-daemon、用户函数和同名别名
 python3 tests/test_update_release.py           # drover update 的 release 通道（跟发布包）：下新包、只留两版、装不了什么都不换、git clone 换成发布包
 python3 tests/test_entry.py                    # 入口脚本 install.sh 的下载跑法（查最新版、下包、校验、解包），sh 和 dash 各跑一遍
 python3 tests/test_pack.py                     # 打包脚本 scripts/pack.py

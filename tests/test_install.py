@@ -1426,7 +1426,9 @@ class NewLayoutTests(InstallTestBase):
 
     def test_copy_new_layout(self) -> None:
         self.write(self.codex / "config.toml", 'sandbox_mode = "danger-full-access"\n')
-        out = self.install_json("--host", "both", "--mode", "copy", *self.ws_args())
+        place_fake(self.fakebin / "codex", "#!/bin/sh\nexit 0\n")  # --install-deps 不去装 codex
+        # --install-deps：codex 函数那一段写进 shell 配置（不写的话 --check 里它是提示项）
+        out = self.install_json("--install-deps", "--host", "both", "--mode", "copy", *self.ws_args())
         self.assertTrue(out["ok"])
         self.assertFalse(self.pkg_dir.is_symlink())
         self.assertTrue(is_pkg(self.pkg_dir))
@@ -1444,7 +1446,8 @@ class NewLayoutTests(InstallTestBase):
 
     def test_check_all_ok_after_install(self) -> None:
         self.write(self.codex / "config.toml", 'sandbox_mode = "danger-full-access"\n')
-        self.install_json("--host", "both", *self.ws_args())
+        place_fake(self.fakebin / "codex", "#!/bin/sh\nexit 0\n")  # 同 test_copy_new_layout
+        self.install_json("--install-deps", "--host", "both", *self.ws_args())
         out = self.install_json("--check")
         self.assertTrue(out["ok"])
         self.assertEqual(set(out["verdicts"]), {"ok"}, json.dumps(out, ensure_ascii=False, indent=1))
