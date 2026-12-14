@@ -3306,7 +3306,7 @@ class RoutingOncallTests(InstallTestBase):
 
     def test_rendered_block_has_readable_relay_rules(self) -> None:
         """转达要让用户读一遍就能定：转达前先审有第 6 条（没按那几行写、缺来由、代价没查清的打回，不自己补、
-        不自己换成大白话再转）；"等你决定"第 6 条过了才转，先讲背景、再说每一项、然后是要定的事、最后才是选项，
+        不自己换成大白话再转）；"等你决定"第 6、7 条过了才转，先讲背景、再说每一项、然后是要定的事、最后才是选项，
         要先讲背景的用文字；用户没看懂时不再弹提问框，先回答他问的那一句、再用文字从头讲"""
         self.install_json("--host", "claude", *self.ws_args())
         text = self.agents.read_text()
@@ -3319,7 +3319,7 @@ class RoutingOncallTests(InstallTestBase):
             self.assertIn(phrase, sixth)
         decide = relay[relay.index("- **等你决定**"):relay.index("- **完成**")]
         head = decide.splitlines()[0]
-        steps = ("第 6 条过了才转", "先背景", "再说每一项是什么", "你要定的就 N 件事", "最后是选项、建议、答法")
+        steps = ("第 6、7 条过了才转", "先背景", "再说每一项是什么", "你要定的就 N 件事", "最后是选项、建议、答法")
         for step in steps:
             self.assertIn(step, head)
         order = [head.index(step) for step in steps]
@@ -3329,6 +3329,88 @@ class RoutingOncallTests(InstallTestBase):
         lost = next((line for line in decide.splitlines() if line.strip().startswith("- **用户没看懂**")), "")
         for phrase in ("不再弹提问框", "先直接回答他问的那一句", "用文字从头讲", "`drover prompt`", "不拿自己的推断讲"):
             self.assertIn(phrase, lost)
+
+    def test_rendered_block_has_ask_less_rules(self) -> None:
+        """少问：转达前先审有第 7 条"是不是想复杂了"（没先问做不做就给做法的打回；只问做不做的那件不因没列做法打回）；
+        编排者建议另起任务的不直接起、先问用户；和原任务没定的决定是同一件事的不另起"""
+        self.install_json("--host", "claude", *self.ws_args())
+        text = self.agents.read_text()
+        block = text[text.index(BEGIN):text.index(END)]
+        relay = block[block.index("## 追踪与转达"):block.index("## 派发约定")]
+        review = relay[relay.index("- **转达前先审**"):relay.index("- **等你决定**")]
+        self.assertIn("再看第 7 件（是不是想复杂了）", review.splitlines()[0])
+        seventh = next((line for line in review.splitlines() if line.strip().startswith("7. ")), "")
+        for phrase in ("是不是想复杂了", "没先问做不做", "比问题本身重", "把后面那件也一起问了", "引用了别的任务的决定",
+                       "打回", "不自己删选项", "不因为没列做法、没列源头改法打回", "只让它改成做不做",
+                       "只是其中一段内容跟着变的不算", "写明是哪一样、要它改成什么", "直接写\"这件先只问做不做\"",
+                       "拿不准就看这件不做、用户提的目标还算不算做到"):
+            self.assertIn(phrase, seventh)
+        split = block[block.index("- **后续还是新需求**"):block.index("- **已有任务的后续**")]
+        suggest = next(line for line in split.splitlines() if "建议另起任务" in line)
+        for phrase in ("不直接起", "先问用户", "用户说起，才照新需求起", "同一件事", "打回编排者",
+                       "那件该先问做不做的，照\"转达前先审\"第 7 条只让它改成做不做"):
+            self.assertIn(phrase, suggest)
+        self.assertNotIn("读到时同样照新需求起", block)
+        fresh = next(line for line in split.splitlines() if line.strip().startswith("- 新需求："))
+        for phrase in ("同一件事", "不另起"):
+            self.assertIn(phrase, fresh)
+
+    def test_rendered_block_has_named_decision_rules(self) -> None:
+        """好认：决定和选项都用 rollup 里的名字叫（第 6 条：没有名字、拿字母或"第几件"当称呼的算没写）；
+        "你要定的就 N 件事"带名字，提问框的短标签用决定名；答复转给编排者时带决定名和选项名，指代对不上就问用户"""
+        self.install_json("--host", "claude", *self.ws_args())
+        text = self.agents.read_text()
+        block = text[text.index(BEGIN):text.index(END)]
+        relay = block[block.index("## 追踪与转达"):block.index("## 派发约定")]
+        review = relay[relay.index("- **转达前先审**"):relay.index("- **等你决定**")]
+        sixth = next((line for line in review.splitlines() if line.strip().startswith("6. ")), "")
+        for phrase in ("每件决定第一行是它的名字", "不超过 8 个字", "每个选项以选项名开头", "拿字母", "\"第几件\"当称呼",
+                       "不自己起名字"):
+            self.assertIn(phrase, sixth)
+        decide = relay[relay.index("- **等你决定**"):relay.index("- **完成**")]
+        head = decide.splitlines()[0]
+        for phrase in ("用 rollup 里的名字叫", "不用字母，不给它们编号，不说\"第几件\"", "你要定的就 N 件事：<这几件的名字>"):
+            self.assertIn(phrase, head)
+        ask = next(line for line in decide.splitlines() if "用提问工具（见" in line)
+        for phrase in ("短标签用决定名", "选项用选项名"):
+            self.assertIn(phrase, ask)
+        answered = next(line for line in decide.splitlines() if line.strip().startswith("- 用户答复后"))
+        for phrase in ("答的是哪件决定、选了哪个选项", "对不上就问用户一句，不猜"):
+            self.assertIn(phrase, answered)
+
+    def test_rendered_block_has_one_task_at_a_time_rules(self) -> None:
+        """不挤：一次只发一个任务的决定（别的排着、只留一行"另有"，答完或说"下一个"再发；完成、受阻不排队）；
+        改版只讲增量（没变的只留名字，说"重新发"才完整发）；批非破坏性的确认框、没写进 rollup 的初步发现不出文字"""
+        self.install_json("--host", "claude", *self.ws_args())
+        text = self.agents.read_text()
+        block = text[text.index(BEGIN):text.index(END)]
+        relay = block[block.index("## 追踪与转达"):block.index("## 派发约定")]
+        decide = relay[relay.index("- **等你决定**"):relay.index("- **完成**")]
+        self.assertIn("一次只转一个任务的", decide.splitlines()[0])
+        queue = next(line for line in decide.splitlines() if line.strip().startswith("- **一次只发一个任务的决定**"))
+        for phrase in ("【转达】另有：<任务标题>也有 N 件等你定", "\"下一个\"", "按到的先后发下一份", "一条转达只转一个任务的决定",
+                       "完成、受阻不排队", "看板\"等你\"那组", "不猜着重发",
+                       "按\"受阻 → 等你决定 → 完成\"的顺序，这一轮只转最靠前的那一类",
+                       "有受阻的只转受阻的，没有受阻、有\"等你决定\"的只转决定", "其余的先不读"):
+            self.assertIn(phrase, queue)
+        self.assertNotIn("这一轮只转决定，完成、受阻的先不读", queue)
+        delta = next(line for line in decide.splitlines() if line.strip().startswith("- **改版只讲增量**"))
+        for phrase in ("先一行已定的", "内容没变", "上次转给用户的那一版", "\"重新发\""):
+            self.assertIn(phrase, delta)
+        marker = next(line for line in relay.splitlines() if "**`【转达】` 标记**" in line)
+        self.assertNotIn("几个任务一起转达时", marker)
+        self.assertIn("\"等你决定\"不和别的任务一起转", marker)
+        pending = next(line for line in relay.splitlines() if "**末尾附上其他在等你的**" in line)
+        self.assertIn("几个完成一起转时", pending)
+        for phrase in ("这一条转的是\"等你决定\"，写\"排着的答完这个我发，想先看哪个说一声\"",
+                       "转的是受阻、完成，写\"排着的稍后发，想先看哪个说一声\""):
+            self.assertIn(phrase, pending)
+        confirm = next(line for line in relay.splitlines() if line.startswith("- **编排者卡在确认框上**"))
+        self.assertIn("不向用户出文字", confirm)
+        stalled = next(line for line in relay.splitlines() if line.strip().startswith("- **进行中**"))
+        self.assertIn("初步发现不转给用户", stalled)
+        idle = next(line for line in relay.splitlines() if "只有 `EVENT timeout`" in line)
+        self.assertIn("非破坏性的确认框", idle)
 
     def test_rendered_block_has_board_rules(self) -> None:
         """主会话用 watch --main 追踪（Claude Code 放后台 Bash，Monitor 是退路），rollup 用 drover rollup 读，
