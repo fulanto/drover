@@ -443,8 +443,9 @@ class BriefCodingRulesTests(PlaybookTestBase):
             self.assertIn("## 编码规范（团队 profile：team；必须遵守）\n- TEAM-RULE-MARKER", prompt)
             self.assertIn(f"## 编码规范（个人覆盖：{self.tmp / 'mine'}；必须遵守）\n- MINE-RULE-MARKER", prompt)
             self.assertEqual("USER-RULE-MARKER" in prompt, kind == "codex")
-            # 只关编码规范：不执行迁移那条固定约束还在
+            # 只关编码规范：不执行迁移、表结构变更先问那两条固定约束还在
             self.assertIn("不执行迁移", prompt)
+            self.assertIn("只做任务书\"用户定的（原文）\"里写明的", prompt)
 
     def test_no_migration_constraint(self) -> None:
         # 固定约束：只写迁移文件和测试、不执行迁移、不写共享 / 生产数据库，迁移由编排者执行；claude、codex，
@@ -455,6 +456,20 @@ class BriefCodingRulesTests(PlaybookTestBase):
                 prompt = self.brief(kind, self.repo, *extra)["prompt"]
                 rules = prompt[prompt.index("## 约束"):prompt.index("\n## ", prompt.index("## 约束"))]
                 self.assertIn(line, rules)
+
+    def test_schema_change_constraint(self) -> None:
+        # 固定约束：表结构变更只做任务书"用户定的（原文）"里写明的（没有这一节也算没有），别的停下来问：摸底写进决策问题，
+        # 实施中标 NEED_INPUT；claude、codex，能不能提交都有，紧跟在"只写迁移文件和测试"那条后面（那条不变）
+        migration = "- 只写迁移文件和测试，不执行迁移，不对任何共享 / 生产数据库做写操作；迁移由编排者按仓库规则执行。"
+        line = ("- 表结构变更（新增表，加列、改列、删列，加索引、改索引；SQL、迁移文件、ORM 模型或实体注解、启动时自动建表的代码都算）"
+                "只做任务书\"用户定的（原文）\"里写明的。那里没有的不做（没有这一节也算），包括任务书别处写了却不在\"用户定的\"里的，"
+                "和你做到一半发现需要的：停下来问，摸底时写进摸底的决策问题，实施中写进 open_questions 并把 status 标 NEED_INPUT；"
+                "写清为什么需要、不改会怎样、要存什么、有没有不改表的做法。")
+        for kind in ("claude", "codex"):
+            for extra in ((), ("--commit-allowed",)):
+                prompt = self.brief(kind, self.repo, *extra)["prompt"]
+                rules = prompt[prompt.index("## 约束"):prompt.index("\n## ", prompt.index("## 约束"))]
+                self.assertIn(migration + "\n" + line + "\n", rules)
 
     def test_no_test_servers_in_user_herdr_constraint(self) -> None:
         # 固定约束：不在用户的 herdr 里起测试会话 / 测试 server / 测试 agent（具名会话和用户共用插件），要真实 herdr server 的
@@ -558,6 +573,25 @@ class BriefTemplateTests(PlaybookTestBase):
         self.assertIn("任务书写对的部分一句\"其余和任务书一致\"带过，不逐条确认", head)
         self.assertIn("第 1、4 部分写全、不限长；第 2、3 部分合计控制在 100 行左右", head)
         self.assertIn("报告里不重述摸底内容", head)
+
+    def test_report_lists_api_and_db_changes(self) -> None:
+        # 最终汇报要列对外接口变更、数据库变更，来源是 worker 报告：报告格式里固定有这两项（两种 kind 都有），
+        # 排在 changed_files 之后、root_cause 之前；写明什么算对外接口、没有写 none；worker 不执行迁移，数据写的是"你写的脚本、迁移"
+        for kind in ("claude", "codex"):
+            protocol = self.brief(kind, self.repo)["prompt"]
+            protocol = protocol[protocol.index("## 完成协议"):]
+            api = next((line for line in protocol.splitlines() if line.startswith("external_api_changes: <")), "")
+            db = next((line for line in protocol.splitlines() if line.startswith("db_changes: <")), "")
+            for phrase in ("对外接口变更，一处一行", "谁在调、调用方要不要跟着改", "给这个服务之外的调用方用的",
+                           "别的服务、App、前端调的 HTTP / RPC 接口", "命令行、库按给使用者的命令、参数、输出格式算",
+                           "调用方看得出区别的才算，内部函数不算", "没有写 none>"):
+                self.assertIn(phrase, api, kind)
+            for phrase in ("表结构变更（哪张表，新增表 / 加列 / 改列 / 删列 / 索引", "迁移文件，还是写在代码里、启动时自动建",
+                           "你写的改数据的脚本、迁移（清理、订正、回填）", "一处一行；没有写 none>"):
+                self.assertIn(phrase, db, kind)
+            order = [protocol.index(key) for key in ("\nchanged_files:", "\nexternal_api_changes: <", "\ndb_changes: <",
+                                                     "\nroot_cause: <")]
+            self.assertEqual(order, sorted(order), kind)
 
     def test_survey_section_template_hint(self) -> None:
         # 带 --survey 却没写"摸底时要写清"：报错带的模板里提醒只点影响决策的问题；"要做的"提示没核实的根因只写嫌疑

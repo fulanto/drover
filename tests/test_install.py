@@ -3533,6 +3533,56 @@ class RoutingOncallTests(InstallTestBase):
         for phrase in ("同一件事", "不另起"):
             self.assertIn(phrase, fresh)
 
+    def test_rendered_block_has_schema_change_rules(self) -> None:
+        """表结构变更先问：转达前先审有第 8 条（rollup 里提到这个任务的表结构变更，用户没点名、"已定"里也没有的打回，
+        不当成进度、部署说明转；问的就是它时四样要写全，缺的打回、不自己补；还在问做不做的那件只提一句的不算）；
+        首行写明什么时候看第 8 件，原来的"再看第 7 件"和"第 6、7 条过了才转"都还在"""
+        self.install_json("--host", "claude", *self.ws_args())
+        text = self.agents.read_text()
+        block = text[text.index(BEGIN):text.index(END)]
+        relay = block[block.index("## 追踪与转达"):block.index("## 派发约定")]
+        review = relay[relay.index("- **转达前先审**"):relay.index("- **等你决定**")]
+        lines = review.splitlines()
+        for phrase in ("再看第 7 件（是不是想复杂了）", "提到表结构变更的再看第 8 件（问过用户没有）", "前五件都过也要看"):
+            self.assertIn(phrase, lines[0])
+        eighth = next((line for line in lines if line.strip().startswith("8. ")), "")
+        for phrase in ("表结构变更问过没有", "这个任务要做或做了的表结构变更", "新增表，加列、改列、删列，加索引", "写在哪一节都算",
+                       "\"部署后会自动多一张表\"这种顺带一句也算", "用户原话点名要的", "\"已定\"里有用户定它的那一件", "否则打回",
+                       "写成一件决定来问", "dispatch.md 核心原则\"表结构变更先问用户\"", "不当成进度、部署说明转给用户",
+                       "为什么要改、不改会怎样、改了存什么、有没有不改表的做法（没有的写了为什么）", "缺的打回，不自己补",
+                       "还在问做不做的那件只提到最省的做法要加表的不算（第 7 条）"):
+            self.assertIn(phrase, eighth)
+        # 排在第 7 条之后、"任何一条不过"之前：不过照样是"不转给用户，打回编排者"
+        at = {key: next(i for i, line in enumerate(lines) if line.strip().startswith(key))
+              for key in ("7. ", "8. ", "- 任何一条不过")}
+        self.assertLess(at["7. "], at["8. "])
+        self.assertLess(at["8. "], at["- 任何一条不过"])
+        why = next(line for line in lines if line.strip().startswith("- 原因："))
+        self.assertIn("没问过的新表要到请用户部署时才顺带出现", why)
+        decide = relay[relay.index("- **等你决定**"):relay.index("- **完成**")]
+        self.assertIn("第 6、7 条过了才转", decide.splitlines()[0])
+
+    def test_rendered_block_has_final_report_rules(self) -> None:
+        """最终汇报固定带两行：转达前先审第 5 条看"完成"的结论里有没有"对外接口变更""数据库变更"（没有的写着"无"），
+        缺一行打回、不自己补，原来只看"验证"那几句还在；"完成"、任务收尾、几个任务一起收尾三处列的内容都补上了这两项"""
+        self.install_json("--host", "claude", *self.ws_args())
+        text = self.agents.read_text()
+        block = text[text.index(BEGIN):text.index(END)]
+        relay = block[block.index("## 追踪与转达"):block.index("## 派发约定")]
+        review = relay[relay.index("- **转达前先审**"):relay.index("- **等你决定**")]
+        fifth = next((line for line in review.splitlines() if line.strip().startswith("5. ")), "")
+        for phrase in ("状态是完成的，\"结论\"里还要有\"对外接口变更\"\"数据库变更\"两行（没有的写着\"无\"），缺一行就打回，不自己补",
+                       "\"验证\"每条都有结果和存档路径", "只看 rollup 这几行，不打开存档和别的文件",
+                       "没有\"验证\"、只写一句\"测试通过\"的也算不过"):
+            self.assertIn(phrase, fifth)
+        rows = {key: next((line for line in relay.splitlines() if line.strip().startswith(key)), "")
+                for key in ("- **完成**", "- **任务收尾**", "- 用户一次让几个任务收尾")}
+        self.assertIn("精简版的收尾汇总（提交、对外接口变更、数据库变更、配置、上线、清理）", rows["- **完成**"])
+        self.assertIn("变更、提交、对外接口变更、数据库变更、配置、上线）", rows["- **任务收尾**"])
+        for phrase in ("提交、对外接口变更、数据库变更、配置、上线几行合成一份总表",
+                       "对外接口变更（接口、变更、调用方要不要改、来源任务）；数据库变更；配置变更（"):
+            self.assertIn(phrase, rows["- 用户一次让几个任务收尾"])
+
     def test_rendered_block_has_named_decision_rules(self) -> None:
         """好认：决定和选项都用 rollup 里的名字叫（第 6 条：没有名字、拿字母或"第几件"当称呼的算没写）；
         "你要定的就 N 件事"带名字，提问框的短标签用决定名；答复转给编排者时带决定名和选项名，指代对不上就问用户"""

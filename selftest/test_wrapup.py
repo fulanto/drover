@@ -16,7 +16,10 @@ from pathlib import Path
 from selftest_repos import IntegrationCase
 
 DISPATCH = "# dispatch: {slug}\n\n涉及仓库：shop\n目标：{goal}\n\n## 执行记录\n\n- 目标：这行不是开头那行，不取\n"
-SECTIONS = ["## 变更总结", "## 提交", "## 数据库", "## 配置", "## 上线", "## 验证", "## 未决", "## 清理"]
+SECTIONS = ["## 变更总结", "## 提交", "## 对外接口变更", "## 数据库变更", "## 配置", "## 上线", "## 验证", "## 未决", "## 清理"]
+# 骨架"数据库变更"一节固定带的一行：迁移文件按路径认，写在代码里、启动时自动建的表认不出来，留给编排者填
+DB_CODE_LINE = ("- 写在代码里、启动时自动建的表结构变更，和改过的数据：（待填：各条目报告的 db_changes 和迁移执行记录；"
+                "都没有写\"无\"加半句理由）")
 
 
 class WrapupCase(IntegrationCase):
@@ -273,6 +276,7 @@ class WrapupTests(WrapupCase):
         self.assertEqual(line["files_total"], 10)
         text = draft.read_text()
         self.assertIn("| shop | db/migrations/0002_add_col.sql（新增，分支 main） | （待填） |", text)
+        self.assertIn(DB_CODE_LINE, text)  # 有迁移文件时也带：别的仓库可能把表写在代码里
         self.assertIn("config/application.yml（配置文件，新增）", text)
         self.assertIn("Dockerfile（部署文件，新增）", text)
         self.assertIn("| a.b |", text)
@@ -301,6 +305,16 @@ class WrapupTests(WrapupCase):
                      f"仍在 origin/main（远端头 {sha}）", "- 没推送的：无", "2/2 条通过",
                      "eslint . 退出码 1（失败 2 条", "其余 1 条退出码 0：pytest -q", str(wt), "（待填）"]:
             self.assertIn(want, text)
+        # 各节按模板的顺序；"对外接口变更"一节留待填；没有迁移文件时不再写成"→ 无"，固定那一行在
+        at = [text.index(f"\n{name}\n") for name in SECTIONS]
+        self.assertEqual(at, sorted(at))
+        api = text[text.index("## 对外接口变更"):text.index("## 数据库变更")]
+        self.assertIn("- （待填）（各条目报告的 external_api_changes，对照 diff 核过；没有写\"无\"加半句理由）", api)
+        db = text[text.index("## 数据库变更"):text.index("## 配置")]
+        self.assertEqual(db.splitlines()[1:3], ["- 推送范围里没有迁移文件", DB_CODE_LINE])
+        self.assertNotIn("→ 无", db)
+        self.assertNotIn("\n## 数据库\n", text)
+        self.assertIn("对外接口变更、数据库变更和执行情况", res["next"])
         self.assertEqual(res["draft"]["path"], str(draft))
         self.assertGreater(res["draft"]["todo"], 0)
         self.assertEqual(res["checks"][0]["upstream"], "origin/main")

@@ -5749,6 +5749,12 @@ def build_brief(a: argparse.Namespace, worktrees: list, task: str, evidence: lis
     # 迁移在集成检查通过后、推送前由编排者按仓库规则统一执行（flow/integrate.md 第 4 步：定时间戳、试跑、核对账本）；
     # worker 并行、各自看不到别人的迁移，自己执行的会和它重复或乱序，写共享库还会影响别的条目和别人。
     rules.append("- 只写迁移文件和测试，不执行迁移，不对任何共享 / 生产数据库做写操作；迁移由编排者按仓库规则执行。")
+    # 表结构变更先问用户（dispatch.md 核心原则）：上一条只管执行，等于明说可以写。出过任务书把一张新表当实现细节交给 worker
+    # （"表结构可以由你定"），用户到部署时才知道。worker 只认任务书里照抄的用户原文，别处写了、做到一半发现需要的都停下来问。
+    rules.append("- 表结构变更（新增表，加列、改列、删列，加索引、改索引；SQL、迁移文件、ORM 模型或实体注解、启动时自动建表的代码都算）"
+                 "只做任务书\"用户定的（原文）\"里写明的。那里没有的不做（没有这一节也算），包括任务书别处写了却不在\"用户定的\"里的，"
+                 "和你做到一半发现需要的：停下来问，摸底时写进摸底的决策问题，实施中写进 open_questions 并把 status 标 NEED_INPUT；"
+                 "写清为什么需要、不改会怎样、要存什么、有没有不改表的做法。")
     # herdr 的具名会话只隔离 socket 和会话数据，插件是共用的：有 worker 照 herdr 技能在具名测试会话里做实测，测试 server 一启动
     # 就跑了用户全局插件的 startup，把用户的飞书收信进程接到了测试会话上。在用户的 server 里起测试 agent 也一样，
     # 它的状态事件照样发给用户的插件。隔离的做法在 selftest/live_herdr.py（docs/development.md"要真实 herdr 的实测"）。
@@ -5797,6 +5803,8 @@ def build_brief(a: argparse.Namespace, worktrees: list, task: str, evidence: lis
     # 篇幅要求和"对话里只回复路径"：实际见过报告写到 18.7KB、生成约 3 分钟，还要在对话里再写一遍。
     # 编排者验收时自己重跑关键命令，verification 只要能对上命令和结果；报告文件找不到时让 worker 补写（第 6 节事件表）。
     # root_cause 附证据位置：编排者按位置核对根因，不靠 worker 的自述；还要写"为什么"，只说哪一层不算根因。
+    # external_api_changes、db_changes：最终汇报固定列对外接口变更、数据库变更（dispatch.md"完成"的结论那一段），来源是这两项，
+    # 编排者验收时对照 diff 核。worker 不执行迁移、不写共享库，所以数据写的是"你写的改数据的脚本、迁移"，不是"改过的数据"。
     repo_label = worktrees[0]["name"] if len(worktrees) == 1 else "<仓库名>"
     report = slug_dir / (a.name + '.md')
     parts.append("\n".join([
@@ -5807,6 +5815,11 @@ def build_brief(a: argparse.Namespace, worktrees: list, task: str, evidence: lis
         "summary: <3-5 句>",
         "changed_files:",
         f"  - <相对路径>（{repo_label}）",
+        "external_api_changes: <对外接口变更，一处一行：哪个接口（一句它是干什么的，加路径）、增 / 改 / 删了什么、谁在调、调用方要不要跟着改；"
+        "对外接口指给这个服务之外的调用方用的（别的服务、App、前端调的 HTTP / RPC 接口的路径、方法、参数、返回结构、错误码、鉴权，"
+        "收发的消息、事件；命令行、库按给使用者的命令、参数、输出格式算），调用方看得出区别的才算，内部函数不算；没有写 none>",
+        "db_changes: <表结构变更（哪张表，新增表 / 加列 / 改列 / 删列 / 索引；怎么建出来：迁移文件，还是写在代码里、启动时自动建）"
+        "和你写的改数据的脚本、迁移（清理、订正、回填），一处一行；没有写 none>",
         "root_cause: <修 bug 或改设计时一句：问题产生在哪一层、为什么（附证据位置）、改在哪一层；新增的特例 / 兜底 / 回落逐个列出并说明为什么必要；"
         "其他任务写 n/a>",
         "verification: <按\"完成证据\"逐条写，每条一行：命令 → 结果汇总行（如 `Tests run: 218, Failures: 0`、`164 passed`）"
@@ -12923,7 +12936,13 @@ def wrapup_draft(res: dict, lines: list) -> str:
                                                             "targets": []})["targets"].append(line["target"])
         return [(path, v) for (_, path), v in rows.items()]
 
-    out += ["", "## 数据库"]
+    # 对外接口变更：wrapup 不去认哪些改动是接口，只留一节待填，来源是各条目报告的 external_api_changes。
+    out += ["", "## 对外接口变更",
+            f"- {todo}（各条目报告的 external_api_changes，对照 diff 核过；没有写\"无\"加半句理由）"]
+
+    # 数据库变更：迁移文件按路径认；表结构写在代码里、启动时自动建的认不出来，所以固定留一行待填，不把"没有迁移文件"写成"无"
+    # （出过实体注解加的新表，推送范围里没有迁移文件）。有迁移文件时也留：跨仓任务里别的仓库可能把表写在代码里。
+    out += ["", "## 数据库变更"]
     migrations = collect("migrations")
     if migrations:
         out += ["| 仓库 | 迁移 | 测试环境 | 生产 | 核对 |", "|---|---|---|---|---|"]
@@ -12931,9 +12950,11 @@ def wrapup_draft(res: dict, lines: list) -> str:
             what = f"{path}（{FILE_STATUS_WORDS.get(v['status'], v['status'])}，分支 {'、'.join(v['targets'])}）"
             out.append(f"| {md_cell(v['repo'])} | {md_cell(what)} | {todo} | {todo} | {todo} |")
     elif lines:
-        out.append("- 推送范围里没有迁移文件 → 无（待填：确认）")
+        out.append("- 推送范围里没有迁移文件")
     else:
         out.append(f"- 没有推送记录，迁移按状态文件手写{todo}")
+    out.append("- 写在代码里、启动时自动建的表结构变更，和改过的数据：（待填：各条目报告的 db_changes 和迁移执行记录；"
+               "都没有写\"无\"加半句理由）")
 
     out += ["", "## 配置"]
     rows = []
@@ -13058,7 +13079,7 @@ def cmd_wrapup(a: argparse.Namespace) -> dict:
             raise DroverError(f"写不了骨架 {draft}：{exc}", draft=str(draft))
         timeline_note(slug_dir, "wrapup-summary", "wrapup", draft=str(draft))
         res["draft"] = {"path": str(draft), "todo": text.count(WRAPUP_TODO) + text.count("（待填：")}
-        res["next"] = (f"把 {draft} 里的（待填）换成实际内容（变更总结、数据库执行情况、配置说明、上线事项、未决），"
+        res["next"] = (f"把 {draft} 里的（待填）换成实际内容（变更总结、对外接口变更、数据库变更和执行情况、配置说明、上线事项、未决），"
                        "没有的写\"无\"加半句理由；配置一节的线索逐条核对")
     else:
         res["next"] = f"生成骨架：drover wrapup --slug {a.slug} --draft {slug_dir / 'wrapup.md'}"
