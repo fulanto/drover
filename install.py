@@ -63,6 +63,12 @@ CODEX_SKILLS = CODEX_HOME / "skills"
 CODEX_DROVER_SKILL = CODEX_SKILLS / "drover"
 CODEX_HERDR_SKILL = CODEX_SKILLS / "herdr"
 CODEX_CONFIG = CODEX_HOME / "config.toml"
+# Codex 读项目说明（主工作台的 AGENTS.md，drover 的路由规则在里面）的总字节上限：config.toml 顶层的 project_doc_max_bytes，
+# 没设是 32 KiB（openai/codex 的 codex-rs/config/src/config_toml.rs：DEFAULT_PROJECT_DOC_MAX_BYTES）。超出的部分直接截掉、
+# 只在启动时出一行英文警告；设成 0 时一个字节都不读、也不出警告（codex-rs/core/src/agents_md.rs）。
+CODEX_DOC_LIMIT_KEY = "project_doc_max_bytes"
+CODEX_DOC_LIMIT_DEFAULT = 32 * 1024
+CODEX_DOC_LIMIT_SUGGEST = 131072  # 建议值的起点：codex-cli 0.177.4 上实测，调到它之后 4 万字节的 AGENTS.md 整份读到、没有截断警告
 
 # 主工作台没有默认值、也不给建议值：每个人的代码目录各不相同，猜错了会凭空建一个目录、往里写 AGENTS.md。
 # 首次安装（config.json 里还没有 workspace）不传 --workspace 时，交互终端里问这一句，非交互时按缺参数退出（退出码 2）。
@@ -2301,8 +2307,9 @@ def plan_integration(ctx: Ctx, agent: str) -> Step:
 # ---------------------------------------------------------------- 计划项：Codex
 
 
-def codex_sandbox_mode() -> Optional[str]:
-    """config.toml 顶层（第一个 [表] 之前）的 sandbox_mode。不引 tomllib，3.9 也能跑。"""
+def codex_top_value(pattern: str) -> Optional[str]:
+    """config.toml 顶层（第一个 [表] 之前）第一处匹配 pattern 的行里的第 1 组；文件读不了、没有这样的行是 None。写在某个 [表]
+    里的不算：这里读的几个键 Codex 都只认顶层的。不引 tomllib，3.9 也能跑。"""
     try:
         text = CODEX_CONFIG.read_text()
     except OSError:
@@ -2311,10 +2318,43 @@ def codex_sandbox_mode() -> Optional[str]:
         s = line.strip()
         if s.startswith("["):
             break
-        m = re.match(r"""sandbox_mode\s*=\s*["']([^"']+)["']""", s)
+        m = re.match(pattern, s)
         if m:
             return m.group(1)
     return None
+
+
+def codex_sandbox_mode() -> Optional[str]:
+    return codex_top_value(r"""sandbox_mode\s*=\s*["']([^"']+)["']""")
+
+
+def codex_doc_limit() -> Optional[int]:
+    """config.toml 顶层的 project_doc_max_bytes，没设是 None。只认十进制整数：TOML 允许数字里带下划线（131_072）、行尾跟
+    # 注释；别的写法（十六进制等）按没设算。"""
+    raw = codex_top_value(CODEX_DOC_LIMIT_KEY + r"\s*=\s*\+?(\d[\d_]*)\s*(?:#.*)?$")
+    return int(raw.replace("_", "")) if raw else None
+
+
+def codex_doc_limit_suggest(size: int) -> int:
+    """size 字节的 AGENTS.md 建议把上限设成多少：从 CODEX_DOC_LIMIT_SUGGEST 起，不到 size 的 1.5 倍就翻倍（规则还会再长）。"""
+    value = CODEX_DOC_LIMIT_SUGGEST
+    while value * 2 < size * 3:
+        value *= 2
+    return value
+
+
+def agents_md_bytes(ctx: Ctx) -> tuple:
+    """(装完之后主工作台 AGENTS.md 的字节数, 磁盘上现在的字节数)，量不了的那个是 None。Codex 的上限按字节算，所以量 UTF-8
+    字节数。装完之后的：把当前渲染出的路由区块放进现有内容里再量，全新安装（文件还没有）、旧区块要被换掉时量到的都是装完的
+    大小。区块渲染不了、放不进去时（"主工作台路由区块"那一项报失败、不动文件）就是磁盘上现在的。"""
+    path = ctx.workspace_path / "AGENTS.md"
+    now = path.stat().st_size if path.is_file() else None
+    try:
+        block = render_block(ctx.workspace, str(ctx.workspace_path))
+        merged, _ = merge_block(path.read_text() if now is not None else "", block)
+    except (OSError, BlockError):
+        return now, now
+    return len(merged.encode()), now
 
 
 def plan_codex_herdr_skill(ctx: Ctx, claude_skill_planned: bool) -> Step:
@@ -2360,6 +2400,33 @@ def plan_codex_sandbox(ctx: Ctx) -> Step:
                      f"-s danger-full-access，不受影响；不经 {START_SHORT}、自己敲 codex 开主会话的才要自己带：敲 "
                      "codex --no-daemon -s danger-full-access，或者把 config.toml 顶层设成 sandbox_mode = \"danger-full-access\""
                      "（照样带 --no-daemon：不带的 codex 连共享后台服务，命令不在 Herdr 的窗格里跑，drover 认不出它是哪个窗口）。")
+
+
+def codex_doc_limit_note(size: int, limit: int) -> str:
+    """AGENTS.md（size 字节）比 Codex 的读取上限（limit）大时的提示：后果和修法。"""
+    key = CODEX_DOC_LIMIT_KEY
+    lost = (f"Codex 只读主工作台 AGENTS.md 的前 {limit} 字节，后面的直接丢掉（drover 的规则读不全），只在启动时出一行英文警告，"
+            "Codex 主会话会照着不全的规则干活" if limit else
+            f"{key} 设成 0 时 Codex 一个字节都不读主工作台的 AGENTS.md、也不出警告，Codex 主会话读不到 drover 的规则")
+    return (f"{lost}。修法：在 {disp(CODEX_CONFIG)} 顶层（第一个 [表] 之前）加一行 {key} = {codex_doc_limit_suggest(size)}"
+            "（已经有这一行的就是改大），新开的 Codex 会话生效。只用 Claude Code 当主会话的不受影响。")
+
+
+def plan_codex_doc_limit(ctx: Ctx) -> Step:
+    """装完之后的主工作台 AGENTS.md 比 Codex 的读取上限大时只提示：config.toml 是用户自己的 Codex 配置，和沙箱那一项一样
+    不替他改。没有主工作台（只有 --check 会遇到）、区块渲染不了又没有文件时量不了，那由"主工作台路由区块"那一项报。"""
+    key, label, path = "codex-doc-limit", "Codex 规则读取上限", disp(CODEX_CONFIG)
+    size, now = agents_md_bytes(ctx) if ctx.workspace else (None, None)
+    if size is None:
+        return Step(key, label, path, "量不了主工作台的 AGENTS.md（见\"主工作台路由区块\"那一项）")
+    configured = codex_doc_limit()
+    limit = CODEX_DOC_LIMIT_DEFAULT if configured is None else configured
+    origin = f"没设 {CODEX_DOC_LIMIT_KEY}，默认值" if configured is None else f"{CODEX_DOC_LIMIT_KEY} = {configured}"
+    basis = "" if size == now else "（按放好最新路由区块之后算）"
+    state = f"主工作台 AGENTS.md {size} 字节{basis}，Codex 读取上限 {limit} 字节（{origin}）"
+    if size <= limit:
+        return Step(key, label, path, state)
+    return Step(key, label, path, state, action="只提示，不自动改", level="warn", note=codex_doc_limit_note(size, limit))
 
 
 # ---------------------------------------------------------------- 计划项：飞书 oncall（内置的 herdr-oncall 插件）
@@ -3307,6 +3374,7 @@ def build_plan(ctx: Ctx) -> list:
             plan_codex_herdr_skill(ctx, claude_planned),
             plan_integration(ctx, "codex"),
             plan_codex_sandbox(ctx),
+            plan_codex_doc_limit(ctx),
             plan_codex_shell(ctx),
         ]
     # 飞书 oncall（宿主无关）：插件失败只记这一项失败，其余照装（和没装 herdr 时一样）。
@@ -4347,7 +4415,9 @@ EPILOG = f"""\
     ~/.codex/skills/drover               软链到 ~/.drover/pkg/codex/skills/drover（$drover 技能）
     ~/.codex/skills/herdr                没有时：有 ~/.claude/skills/herdr 就软链过去，否则用 herdr --skill 写一份
     herdr integration install codex      codex 的状态 hook 不是 current 时执行
-    ~/.codex/config.toml                 sandbox_mode 不是 danger-full-access 时只提示，不改
+    ~/.codex/config.toml                 sandbox_mode 不是 danger-full-access 时只提示，不改；装完之后的主工作台 AGENTS.md 比
+                                         Codex 的读取上限（顶层的 project_doc_max_bytes，没设是 32768 字节）大时也只提示、
+                                         不改：Codex 把超出的规则直接丢掉，提示里写着文件多大、上限多少、该加哪一行
     shell 启动文件末尾的 codex 函数      同意了才加（见上面"codex 函数"那一条）
                                          （Codex 不装主会话登记 hook 和读新规则 hook：codex 的 SessionStart 第一条消息时
                                          才跑，新 hook 还要手动信任；Codex 主会话按路由规则在
@@ -4424,15 +4494,16 @@ EPILOG = f"""\
   herdr plugin install / update（会执行只读的 herdr integration status、herdr plugin list；插件没装时不调会建目录的
   herdr plugin config-dir）。可以和 --uninstall 一起用。
 --check：检查每一项装没装对，以及依赖（必需 herdr、git、python3，claude / codex 至少一个，选定的宿主没装时写出装法；可选
-  code-review-graph、uv、bun、pnpm）、herdr integration 状态、codex sandbox_mode、配置的 profile 能不能解析到目录（解析不到算没装对：
+  code-review-graph、uv、bun、pnpm）、herdr integration 状态、codex sandbox_mode、Codex 规则读取上限（主工作台 AGENTS.md 比
+  config.toml 顶层的 project_doc_max_bytes 大，没设按 32768 字节算）、配置的 profile 能不能解析到目录（解析不到算没装对：
   团队规则会丢）、cd+git 拦截 hook、主会话登记 hook、读新规则 hook（没有、命令指向不对、脚本不在都算没装对）、飞书 oncall（接了的才查：没有
   Node、插件没装、drover.env 不在算没装对；Node 低于 22、插件版本低、被禁用、开关关着、drover.env 过期只提示；没接的不查、不算失败）、
   验收工具（没装、版本不对、.venv 坏了、没有 Python 3.11+ 只提示）、codex 函数（选了 codex 宿主却没加或是旧版只提示，
   提示里写后果和修法）。
   必需依赖缺失或有项没装对时退出码 1；
   没有 config.json（没装过）时主工作台里的几项报"查不了"、算没装对；
-  路由区块过期、copy 副本过期、沙箱设置、主工作台是家目录只算提示。drover update 结束时也跑一次，有提示项时那一行列出名字、
-  说详情跑 --check。
+  路由区块过期、copy 副本过期、沙箱设置、AGENTS.md 超过 Codex 的读取上限、主工作台是家目录只算提示。drover update 结束时也跑一次，
+  有提示项时那一行列出名字、说详情跑 --check。
 --uninstall：删指向 drover 的软链（指向别处的不动）、copy 模式的副本、发布包的两个目录（~/.drover/releases、
   ~/.drover/downloads，整个删）、AGENTS.md 里的区块；install 新建的 herdr 技能、
   CLAUDE.md（内容没改过时）一并删；~/.drover/bin 删完是空目录时一并删；权限规则只删安装记录里 install 加的那几条，

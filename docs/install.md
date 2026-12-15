@@ -274,6 +274,7 @@ python3 install.py --workspace ~/work --repo-dir ~/work/company --repo-dir ~/wor
 - `~/.codex/skills/herdr`（`$herdr` 技能）：已有就不动；没有时，有 `~/.claude/skills/herdr` 就软链过去，否则用 `herdr --skill` 写一份
 - `herdr integration install codex`：已经是 current 时不执行
 - `~/.codex/config.toml` 的 `sandbox_mode` 不是 `danger-full-access` 时**只打印提示，不改**（原因见[Codex 注意事项](usage.md#codex-注意事项)）
+- 装完之后的主工作台 `AGENTS.md` 比 Codex 的读取上限大时（`~/.codex/config.toml` 顶层的 `project_doc_max_bytes`，没设是 32768 字节；Codex 把超出的规则直接丢掉）同样**只打印提示，不改**：提示里写着文件多大、上限多少、该加哪一行（见[Codex 注意事项](usage.md#codex-注意事项)）
 - **shell 配置末尾一段 `codex` 小函数**（`# >>> drover codex >>>` / `# <<< drover codex <<<`，写哪个文件和 PATH 那一段一样：zsh 是 `~/.zshrc`，bash 在 macOS 上是 `~/.bash_profile`、Linux 上是 `~/.bashrc`）。为什么要：Herdr 窗口里手敲、不带 `--no-daemon` 的 `codex` 会连上 Codex 的共享后台服务，命令在后台服务启动那一刻的环境里跑，drover 认不出它在哪个窗口、当不了主会话（Codex 没有关掉这一点的配置或环境变量，只认命令行参数）。函数只在 Herdr 的窗口里（`HERDR_ENV=1`）、只对打开对话界面的用法（`codex`、`codex "提示词"`、只带选项的、`codex resume` / `fork` / `agents`）在最前面加一个 `--no-daemon`；已带 `--no-daemon` 或 `--remote` 的不再加（同一层两个 `--no-daemon`、`--no-daemon` 和 `--remote` 一起，Codex 都会报错退出）；Herdr 外面、`codex exec`、`login`、`mcp` 这类原样。认子命令按"不加的"那张表（`codex --help` 里除 `resume`、`fork`、`agents` 以外的全部）：以后 Codex 多了打开界面的子命令，自动带上。
   - 你自己定义了 `codex` 函数的以你的为准（定义在这一段前面的，这一段不定义；在后面的，后定义的生效）。`alias codex='codex …'` 这种同名别名照样经过函数（别名展开出来的 `codex` 落到函数上，两边都生效）；指向完整路径或 `npx` 的别名、用完整路径敲的、fish 这类 drover 不写配置的 shell 管不到，照[Codex 注意事项](usage.md#codex-注意事项)自己带 `--no-daemon`。
   - 什么时候写：和装依赖、加 PATH 同一次同意（交互终端里一句 `[Y/n]`，或者 `--install-deps`）；改之前备份；只选 Claude Code 的不写。非交互（agent 的 shell、`--json`、`drover update`）不写，只记一条提示，后果和修法写在提示里。内容和这一版不一样（旧版）时和没有一样处理，同样要同意才换。
@@ -298,7 +299,7 @@ python3 ~/.drover/pkg/install.py --check    # 装好以后在哪都能这样跑
 - 逐项列出装没装对（`✓` 对、`!` 提示、`✗` 没装对），以及依赖齐不齐。缺必需依赖时，那一行下面给出官方装法（`装法：…`）；herdr 装了但不在 PATH 里也算缺，会告诉你把哪个目录加进 PATH。
 - 不给 `--host` 时，按安装记录里的宿主查。
 - 必需依赖缺失，或者有项没装对，退出码 1。飞书 oncall 这几项：没有 Node、插件没装、`drover.env` 不在算没装对（没接飞书的不查，不算失败）。
-- 下面几种只算提示，不影响退出码：路由区块过期（和当前的 `flow/routing.md` 渲染结果不同）、copy 副本过期、codex 的 `sandbox_mode` 不是 `danger-full-access`、选了 codex 宿主却没加 `codex` 函数那一段（或者是旧版；提示里写后果和修法 `python3 ~/.drover/pkg/install.py --host codex`，见[上面](#install-会改哪些地方)）、Node 低于 22、插件版本低于 0.7.0、插件在 herdr 里被禁用或自己的开关关着、`drover.env` 内容过期、验收工具没装 / 版本不对 / `.venv` 坏了 / 没有 Python 3.11+。`drover update` 结束时也跑一次检查，有提示项时那一行列出名字，后面跟"详情跑 python3 ~/.drover/pkg/install.py --check"。
+- 下面几种只算提示，不影响退出码：路由区块过期（和当前的 `flow/routing.md` 渲染结果不同）、copy 副本过期、codex 的 `sandbox_mode` 不是 `danger-full-access`、主工作台 `AGENTS.md` 比 Codex 的读取上限（`project_doc_max_bytes`）大、选了 codex 宿主却没加 `codex` 函数那一段（或者是旧版；提示里写后果和修法 `python3 ~/.drover/pkg/install.py --host codex`，见[上面](#install-会改哪些地方)）、Node 低于 22、插件版本低于 0.7.0、插件在 herdr 里被禁用或自己的开关关着、`drover.env` 内容过期、验收工具没装 / 版本不对 / `.venv` 坏了 / 没有 Python 3.11+。`drover update` 结束时也跑一次检查，有提示项时那一行列出名字，后面跟"详情跑 python3 ~/.drover/pkg/install.py --check"。
 
 **更新**
 

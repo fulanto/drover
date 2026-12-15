@@ -162,6 +162,7 @@ curl -fsSL https://github.com/fulanto/drover/releases/latest/download/install.sh
 跑 `python3 ~/.drover/pkg/install.py --check`，结果给用户。`✓` 装对，`!` 只是提示，`✗` 没装对（[检查、更新、卸载](install.md#检查更新卸载)）。
 
 - `!` codex 的 `sandbox_mode` 不是 `danger-full-access`：告诉用户原因（[Codex 注意事项](usage.md#codex-注意事项)），不要改 `~/.codex/config.toml`。
+- `!` Codex 规则读取上限（主工作台 `AGENTS.md` 比 `project_doc_max_bytes` 大）：告诉用户 Codex 主会话会读不全 drover 的规则，把提示里要加进 `~/.codex/config.toml` 顶层的那一行原样给用户（[Codex 注意事项](usage.md#codex-注意事项)），不要改 `~/.codex/config.toml`。
 - herdr、claude 不在 PATH：汇总里"把命令所在的目录加进 PATH"那一项完成了的，告诉用户开一个新终端就好（install 已经把 `~/.local/bin`、`~/.drover/bin` 加进了那一项写的 shell 启动文件）。那一项只是提示的（用户的 shell 认不出等），告诉用户把 `export PATH="$HOME/.local/bin:$PATH"` 加进自己 shell 的启动文件，再开新终端；用户让你改，你才改。只缺 `~/.drover/bin` 时这一项不算提示：`drover start` 敲完整路径 `~/.drover/bin/drover start` 就行，想直接敲短的再加 `export PATH="$HOME/.drover/bin:$PATH"`。
 - `!` Node 低于 22：告诉用户能收到飞书推送，但飞书里的回复送不回来，升级 Node 就好。
 - `!` 验收工具没装上、或者没有 Python 3.11+：只是提示，处理办法同第 5 步"只记警告"那一条。

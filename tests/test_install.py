@@ -879,6 +879,181 @@ class CheckTests(InstallTestBase):
                          ["integration status", "plugin config-dir " + PLUGIN_ID, "plugin list --json"])
 
 
+# ---------------------------------------------------------------- Codex 规则读取上限（project_doc_max_bytes）
+
+
+DOC_LIMIT_LABEL = "Codex 规则读取上限"
+DOC_LIMIT_DEFAULT = 32768  # Codex 没设 project_doc_max_bytes 时读项目说明的上限（字节）
+DOC_LIMIT_FIX = "project_doc_max_bytes = 131072"  # 提示里让加进 config.toml 顶层的那一行（现在的规则文件算出来的建议值）
+
+
+class CodexDocLimitTests(InstallTestBase):
+    """Codex 只读主工作台 AGENTS.md 的前 project_doc_max_bytes 字节（config.toml 的顶层键，默认 32768），后面的直接丢掉。
+    drover 的路由区块本身就比默认值大：选了 codex 宿主、装完之后的 AGENTS.md 比上限大时 install / --check 只提示，
+    不改 config.toml。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.codex_config = self.codex / "config.toml"
+
+    def install_codex(self, *args: str, rc: int = 0) -> dict:
+        return self.install_json("--host", "codex", *self.ws_args(), *args, rc=rc)
+
+    def doc_step(self, out: dict) -> dict:
+        return self.step(out, "codex-doc-limit")
+
+    def agents_bytes(self) -> int:
+        return len(self.agents.read_bytes())
+
+    @staticmethod
+    def result_line(text: str) -> str:
+        return next(x for x in text.splitlines() if x.startswith("结果："))
+
+    def test_fresh_install_warns_and_leaves_config_alone(self) -> None:
+        """全新安装（AGENTS.md 装之前不存在）、config.toml 没设上限：输出里有这条提示，带实际字节数、32768 和要加的那一行；
+        config.toml 一个字节没变"""
+        config = 'model = "x"\n\n[tui]\nfoo = 1\n'
+        self.write(self.codex_config, config)
+        self.assertFalse(self.agents.exists())
+        p = self.run_install("--host", "codex", *self.ws_args())
+        size = self.agents_bytes()
+        self.assertGreater(size, DOC_LIMIT_DEFAULT)  # 路由区块本身就比默认上限大
+        self.assertIn(f"{DOC_LIMIT_LABEL}  ~/.codex/config.toml", p.stdout)
+        for part in (f"AGENTS.md {size} 字节", f"读取上限 {DOC_LIMIT_DEFAULT} 字节", "没设 project_doc_max_bytes",
+                     f"前 {DOC_LIMIT_DEFAULT} 字节", DOC_LIMIT_FIX, "只提示，不自动改", f"提示：{DOC_LIMIT_LABEL}："):
+            self.assertIn(part, p.stdout)
+        self.assertEqual(self.codex_config.read_bytes(), config.encode())
+
+    def test_no_config_file_counts_as_default(self) -> None:
+        """~/.codex/config.toml 根本没有：和没设一样按默认 32768 算；只提示，不算失败，也不新建 config.toml"""
+        out = self.install_codex()
+        st = self.doc_step(out)
+        self.assertEqual((st["level"], st["changes"], st["action"], st["path"]),
+                         ("warn", False, "只提示，不自动改", "~/.codex/config.toml"), st)
+        for part in (f"{self.agents_bytes()} 字节", str(DOC_LIMIT_DEFAULT), "没设"):
+            self.assertIn(part, st["state"])
+        # 提示里有后果、修法（加在顶层、新开的会话生效），也说了只用 Claude Code 当主会话的不受影响
+        for part in (DOC_LIMIT_FIX, "第一个 [表] 之前", "新开的 Codex 会话", "Claude Code"):
+            self.assertIn(part, st["note"])
+        self.assertIn(f"{DOC_LIMIT_LABEL}：{st['note']}", out["notes"])
+        self.assertTrue(out["ok"])
+        self.assertFalse(self.codex_config.exists())
+
+    def test_check_hint_until_limit_raised(self) -> None:
+        """--check：没设上限时这一项是提示（退出码照样 0，结果行"有提示"里有它）；顶层设了 131072（带下划线、行尾带注释的
+        写法也认）后不再是提示"""
+        self.install_codex()
+        size = self.agents_bytes()
+        out = self.install_json("--check")
+        self.assertTrue(out["ok"], dump_steps(out))
+        verdicts = dict(zip([s["key"] for s in out["steps"]], out["verdicts"]))
+        self.assertEqual(verdicts["codex-doc-limit"], "warn")
+        text = self.run_install("--check", rc=0).stdout
+        self.assertIn(f"[!] {DOC_LIMIT_LABEL}  ~/.codex/config.toml", text)
+        for part in (f"AGENTS.md {size} 字节", str(DOC_LIMIT_DEFAULT), DOC_LIMIT_FIX):
+            self.assertIn(part, text)
+        self.assertTrue(self.result_line(text).startswith("结果：安装完整；有提示："), self.result_line(text))
+        self.assertIn(DOC_LIMIT_LABEL, self.result_line(text))
+
+        for line in ("project_doc_max_bytes = 131072", "project_doc_max_bytes = 131_072  # 让 Codex 读全 drover 规则",
+                     "project_doc_max_bytes=131072"):
+            with self.subTest(line=line):
+                self.write(self.codex_config, f'model = "x"\n{line}\n\n[tui]\nfoo = 1\n')
+                st = self.doc_step(self.install_json("--check"))
+                self.assertEqual((st["level"], st["note"]), ("ok", ""), st)
+                for part in (f"{size} 字节", "131072"):
+                    self.assertIn(part, st["state"])  # 没超过也写出两个数，方便人对
+                text = self.run_install("--check").stdout
+                self.assertIn(f"[✓] {DOC_LIMIT_LABEL}  ~/.codex/config.toml", text)
+                self.assertNotIn(DOC_LIMIT_LABEL, self.result_line(text))
+
+    def test_size_is_what_install_will_leave(self) -> None:
+        """字节数按装完之后的内容算：磁盘上是个很小的旧区块（比上限小），计划里已经是换成新区块之后的字节数"""
+        self.write(self.agents, "# 我的工作台\n\n" + BEGIN + "\n旧的路由规则\n" + END + "\n\n## 本机补充\n\n- 个人内容\n")
+        self.assertLess(self.agents_bytes(), DOC_LIMIT_DEFAULT)
+        planned = self.doc_step(self.install_codex("--dry-run"))
+        self.assertEqual(planned["level"], "warn", planned)
+        self.install_codex()
+        self.assertIn(f"{self.agents_bytes()} 字节", planned["state"])
+        self.assertIn(DOC_LIMIT_FIX, planned["note"])
+
+    def test_limit_inside_table_does_not_count(self) -> None:
+        """上限只写在某个 [表] 里的不算（Codex 只认顶层的）：照样提示，按没设算"""
+        self.write(self.codex_config, 'model = "x"\n\n[profiles.big]\nproject_doc_max_bytes = 131072\n')
+        st = self.doc_step(self.install_codex())
+        self.assertEqual(st["level"], "warn", st)
+        for part in ("没设", str(DOC_LIMIT_DEFAULT)):
+            self.assertIn(part, st["state"])
+        self.assertIn(DOC_LIMIT_FIX, st["note"])
+
+    def test_limit_set_but_smaller_than_file(self) -> None:
+        """设了但比文件小的照样提示，提示里是设的值（40000），不是默认的 32768"""
+        self.write(self.codex_config, "project_doc_max_bytes = 40000\n")
+        st = self.doc_step(self.install_codex())
+        self.assertEqual(st["level"], "warn", st)
+        self.assertIn("40000", st["state"])
+        self.assertIn("前 40000 字节", st["note"])
+        self.assertIn(DOC_LIMIT_FIX, st["note"])
+        self.assertNotIn(str(DOC_LIMIT_DEFAULT), st["state"] + st["note"])
+
+    def test_zero_limit_warns(self) -> None:
+        """设成 0（Codex 这时一个字节都不读，也不出警告）照样提示"""
+        self.write(self.codex_config, "project_doc_max_bytes = 0\n")
+        st = self.doc_step(self.install_codex())
+        self.assertEqual(st["level"], "warn", st)
+        self.assertIn("project_doc_max_bytes = 0", st["state"])
+        self.assertIn("一个字节都不读", st["note"])
+        self.assertIn(DOC_LIMIT_FIX, st["note"])
+        self.assertNotIn(str(DOC_LIMIT_DEFAULT), st["state"] + st["note"])
+
+    def test_suggestion_doubles_for_large_file(self) -> None:
+        """文件很大时建议值翻倍（从 131072 起，不到文件字节数的 1.5 倍就翻倍）：区块外垫到 15 万字节，设了 131072 的照样
+        提示、让改成 262144；改成 262144 后不再提示"""
+        self.install_codex()  # 先装一次，量出只有区块时多大
+        block_only = self.agents.read_text()
+        pad = "x" * (150000 - len(block_only.encode()))
+        self.write(self.agents, "# 我的工作台\n\n" + pad + "\n\n" + block_only)
+        size = self.agents_bytes()
+        self.assertGreater(size, 131072)
+        self.write(self.codex_config, "project_doc_max_bytes = 131072\n")
+        st = self.doc_step(self.install_codex())
+        self.assertEqual(st["level"], "warn", st)
+        for part in (f"{size} 字节", "131072"):
+            self.assertIn(part, st["state"])
+        self.assertIn("project_doc_max_bytes = 262144", st["note"])
+        self.assertNotIn(DOC_LIMIT_FIX, st["note"])
+        self.write(self.codex_config, "project_doc_max_bytes = 262144\n")
+        self.assertEqual(self.doc_step(self.install_codex())["level"], "ok")
+
+    def test_claude_only_has_no_such_item(self) -> None:
+        """只选 claude 时没有这一项（Claude Code 读 AGENTS.md 没有这个上限）"""
+        out = self.install_json("--host", "claude", *self.ws_args())
+        self.assertNotIn("codex-doc-limit", [s["key"] for s in out["steps"]])
+        for text in (self.run_install("--host", "claude", *self.ws_args()).stdout, self.run_install("--check").stdout):
+            self.assertNotIn(DOC_LIMIT_LABEL, text)
+            self.assertNotIn("project_doc_max_bytes", text)
+
+    def test_broken_block_falls_back_to_file_on_disk(self) -> None:
+        """区块标记不成对（"主工作台路由区块"那一项报失败、不动文件）：这一项按磁盘上现有的文件算，不重复报失败"""
+        for pad, level in ((0, "ok"), (40000, "warn")):
+            with self.subTest(pad=pad):
+                broken = "# 工作台\n" + "x" * pad + "\n" + BEGIN + "\n没有结束标记\n"
+                self.write(self.agents, broken)
+                out = self.install_codex(rc=1)
+                self.assertEqual(self.step(out, "routing")["level"], "fail")
+                st = self.doc_step(out)
+                self.assertEqual(st["level"], level, st)
+                self.assertIn(f"{len(broken.encode())} 字节", st["state"])
+                self.assertEqual(self.agents.read_text(), broken)
+
+    def test_check_without_workspace(self) -> None:
+        """没装过（没有 config.json）时 --check：主工作台查不了由"主工作台路由区块"那一项报，这一项不跟着报"""
+        out = self.install_json("--check", "--host", "codex", rc=1)
+        self.assertEqual(self.step(out, "routing")["level"], "fail")
+        st = self.doc_step(out)
+        self.assertEqual((st["level"], st["note"]), ("ok", ""), st)
+
+
 # ---------------------------------------------------------------- --profile
 
 
@@ -1424,8 +1599,11 @@ class NewLayoutTests(InstallTestBase):
         self.assertTrue((PKG / "bin" / "drover").is_file())  # clone 本身不动
         self.assertFalse((self.home / ".herdr").exists())
 
+    # 假的 Codex 配置里两样都设好：沙箱、规则读取上限（不设的话这两项在 --check 里是提示）
+    CODEX_CONFIG_OK = 'sandbox_mode = "danger-full-access"\nproject_doc_max_bytes = 131072\n'
+
     def test_copy_new_layout(self) -> None:
-        self.write(self.codex / "config.toml", 'sandbox_mode = "danger-full-access"\n')
+        self.write(self.codex / "config.toml", self.CODEX_CONFIG_OK)
         place_fake(self.fakebin / "codex", "#!/bin/sh\nexit 0\n")  # --install-deps 不去装 codex
         # --install-deps：codex 函数那一段写进 shell 配置（不写的话 --check 里它是提示项）
         out = self.install_json("--install-deps", "--host", "both", "--mode", "copy", *self.ws_args())
@@ -1445,7 +1623,7 @@ class NewLayoutTests(InstallTestBase):
         self.assertEqual(os.listdir(self.state_home), ["config.json"])
 
     def test_check_all_ok_after_install(self) -> None:
-        self.write(self.codex / "config.toml", 'sandbox_mode = "danger-full-access"\n')
+        self.write(self.codex / "config.toml", self.CODEX_CONFIG_OK)
         place_fake(self.fakebin / "codex", "#!/bin/sh\nexit 0\n")  # 同 test_copy_new_layout
         self.install_json("--install-deps", "--host", "both", *self.ws_args())
         out = self.install_json("--check")

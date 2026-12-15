@@ -186,6 +186,7 @@ python3 ~/.drover/pkg/install.py --check    # 看权限规则装上没有
 - 必需依赖缺失（herdr、git、python3，claude / codex 一个都没有）：照那一行的"装法"装上；缺你选的宿主命令行可以重跑 install 时加 `--install-deps`；缺 herdr，发布包装的重跑 install 会把自带的那份取回来（见[自带的 herdr 坏了，或者不见了](#自带的-herdr-坏了或者不见了)），从 git clone 装的见上面"没装 herdr"；
 - `!` 路由区块过期：`flow/routing.md` 更新过、install 没重跑（比如从 git clone 装的只 `git pull` 了），跑一次 `~/.drover/bin/drover update`（或重跑 install）刷新区块；
 - `!` codex 的 `sandbox_mode`：见[Codex 注意事项](usage.md#codex-注意事项)。
+- `!` Codex 规则读取上限：主工作台 `AGENTS.md` 比 Codex 的读取上限大，Codex 主会话读不全 drover 的规则。照提示在 `~/.codex/config.toml` 顶层加 `project_doc_max_bytes` 那一行，见[Codex 注意事项](usage.md#codex-注意事项)。
 
 安装时报"没检测到 Claude Code 或 Codex"（退出码 2）：PATH 里没有 `claude` / `codex`，也没有 `~/.claude`、`~/.codex`。按提示里的官方命令装一个，或者用 `--host` 指定（见上面"没装 claude / codex"）。
 
