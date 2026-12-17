@@ -101,6 +101,8 @@ elif args[:2] == ["integration", "install"] and len(args) == 3:
     state[args[2]] = "current (v99)"
     save()
     print("installed " + args[2] + " hook (fake)")
+elif args == ["session", "list", "--json"]:
+    print(json.dumps({"sessions": state.get("sessions")}))
 elif args[:2] == ["plugin", "list"] and "--json" in args:
     if state.get("plugin_list_fail"):
         print(json.dumps({"error": {"code": "server_unavailable", "message": "fake: server not running"}}), file=sys.stderr)
@@ -2806,7 +2808,7 @@ class HelpTests(InstallTestBase):
 
 
 ENV_SECRET = "FEISHU_APP_SECRET=envfile-secret-91c2"
-# 更新前后是不同的插件目录。只接受只读 status 和插件不改归属的 restartPoller，不起真进程。
+# 更新前后是不同的插件目录。模拟只读 status、首次认领和接收程序换新，不起真进程。
 FAKE_ONCALL_NODE = """import json
 import sys
 from pathlib import Path
@@ -2817,12 +2819,27 @@ plugin = next(p for p in state["plugins"] if p["plugin_id"] == "com.codreamer.he
 assert Path(plugin["plugin_root"]).resolve() == Path.cwd()
 if sys.argv[2:] == ["src/actions/status.mjs"]:
     owner, pid = state.get("owner"), state.get("pid")
-    print(json.dumps({"ok": True, "version": state.get("status_version", plugin["version"]),
-                      "enabled": state.get("switch", True),
-                      "session": {"socket_path": "/here"},
-                      "owner": {"socket_path": owner, "current_session": owner == "/here"},
-                      "poller": {"pid": pid, "alive": bool(pid), "socket_path": owner,
-                                 "bound_to_owner": bool(owner), "current_session": owner == "/here"}}))
+    status = {"ok": True, "version": state.get("status_version", plugin["version"]),
+              "enabled": state.get("switch", True), "poller": {"alive": bool(pid)}}
+    if plugin["version"] != "0.7.0":
+        socket = state.get("binding", owner)
+        status.update(session={"socket_path": "/here"},
+                      roles={"main_agent_name": state.get("main_name", "drover")},
+                      main_agent={"found": state.get("main_found", False)},
+                      owner={"socket_path": owner, "current_session": owner == "/here"})
+        status["poller"].update(pid=pid, socket_path=socket, bound_to_owner=bool(owner) and socket == owner,
+                                current_session=socket == "/here")
+    print(json.dumps(status))
+elif "ensurePoller()" in sys.argv[4]:
+    assert 'claim: "first"' in sys.argv[4] and "pollHere" not in sys.argv[4]
+    assert sys.argv[5] == "/here"
+    state["claims"] = state.get("claims", 0) + 1
+    if not state.get("owner"):
+        state["owner"] = state.get("race_owner", "/here")
+    if state["owner"] == "/here":
+        state["pid"] = state.get("ensure_pid", 303)
+        state["binding"] = state.get("ensure_binding", "/here")
+    path.write_text(json.dumps(state))
 else:
     assert "restartPoller()" in sys.argv[-1]
     state["restarts"] = state.get("restarts", 0) + 1
@@ -2899,6 +2916,78 @@ class OncallPluginTests(InstallTestBase):
         self.assertEqual(self.herdr_state()["plugins"][0]["version"], "0.8.3")
         self.assertEqual(self.drover_env.read_text(), DROVER_ENV)
         self.assertFalse(self.load(self.state)["oncall"]["installed_by_drover"])
+
+    def legacy_poller(self, **settings) -> None:
+        self.set_plugin(version="0.7.0")
+        self.set_herdr(pid=101, owner=None, binding=None, sessions=[{"running": True, "socket_path": "/here"},
+                                                                  {"running": False, "socket_path": "/other"}], **settings)
+
+    def test_legacy_poller_first_claim_in_only_running_session(self) -> None:
+        self.legacy_poller()
+        self.install_json("--host", "codex", *self.ws_args(), "--dry-run")
+        self.assertNotIn("claims", self.herdr_state())
+        out = self.install_json("--host", "codex", *self.ws_args())
+        self.assertIn("0.8.3", self.step(out, "oncall-plugin")["result"])
+        self.install_json("--host", "codex")
+        state = self.herdr_state()
+        self.assertEqual((state["owner"], state["binding"], state["pid"], state["claims"]), ("/here", "/here", 303, 1))
+        self.assertEqual(self.plugin_calls(), [ONCALL_UPDATE])
+        self.assertNotIn("restarts", state)
+        self.assertFalse([c for c in self.herdr_calls() if c.startswith("plugin action")])
+
+    def test_only_active_pre_ownership_poller_can_be_claimed(self) -> None:
+        self.legacy_poller()
+        self.set_herdr(pid=None)
+        self.install_json("--host", "codex", *self.ws_args())
+        self.assertNotIn("claims", self.herdr_state())
+        self.set_plugin(version="0.8.2")
+        self.set_herdr(pid=101)
+        out = self.install_json("--host", "codex", rc=1)
+        self.assertIn("归属", self.step(out, "oncall-plugin")["result"])
+        self.assertNotIn("claims", self.herdr_state())
+        self.assertEqual(self.herdr_state()["pid"], 101)
+
+    def test_legacy_poller_waits_for_drover_main_among_multiple_sessions(self) -> None:
+        self.legacy_poller()
+        self.set_herdr(sessions=[{"running": True, "socket_path": path} for path in ("/here", "/other")])
+        out = self.install_json("--host", "codex", *self.ws_args(), rc=1)
+        self.assertIn("归属", self.step(out, "oncall-plugin")["result"])
+        self.assertNotIn("claims", self.herdr_state())
+        self.assertEqual(self.herdr_state()["pid"], 101)
+        self.set_herdr(main_found=True)
+        self.install_json("--host", "codex")
+        self.assertEqual(self.herdr_state()["pid"], 303)
+        self.assertEqual(self.plugin_calls(), [ONCALL_UPDATE])
+        self.assertNotIn("legacy_poller", self.load(self.state)["oncall"])
+
+    def test_legacy_poller_ambiguous_or_bound_does_not_claim(self) -> None:
+        self.legacy_poller(main_found=True, main_name="someone-else")
+        here = {"running": True, "socket_path": "/here"}
+        for sessions, binding in ((None, None), ([{"running": True, "socket_path": "/other"}], None),
+                                  ([here, {"socket_path": "/other"}], None), ([here], "/other")):
+            with self.subTest(sessions=sessions, binding=binding):
+                self.set_herdr(sessions=sessions, binding=binding)
+                out = self.install_json("--host", "codex", *self.ws_args(), rc=1)
+                self.assertIn("归属", self.step(out, "oncall-plugin")["result"])
+                self.assertNotIn("claims", self.herdr_state())
+                self.assertEqual(self.herdr_state()["pid"], 101)
+
+    def test_legacy_poller_concurrent_owner_wins(self) -> None:
+        self.legacy_poller(race_owner="/other")
+        out = self.install_json("--host", "codex", *self.ws_args(), rc=1)
+        self.assertIn("/other", self.step(out, "oncall-plugin")["result"])
+        state = self.herdr_state()
+        self.assertEqual((state["owner"], state["pid"]), ("/other", 101))
+        self.assertNotIn("restarts", state)
+
+    def test_legacy_poller_needs_new_pid_and_binding(self) -> None:
+        for pid, binding in ((101, "/here"), (303, None), (None, "/here")):
+            with self.subTest(pid=pid, binding=binding):
+                self.legacy_poller(ensure_pid=pid, ensure_binding=binding)
+                out = self.install_json("--host", "codex", *self.ws_args(), rc=1)
+                self.assertIn("接收程序", self.step(out, "oncall-plugin")["result"])
+                self.assertEqual(self.load(self.state)["oncall"]["old_poller_pid"], 101)
+                self.assertNotIn("restarts", self.herdr_state())
 
     def test_old_github_ref_switches_to_stable_without_taking_over_install(self) -> None:
         self.set_plugin(version="0.8.2", ref="main")

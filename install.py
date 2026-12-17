@@ -700,6 +700,7 @@ class Ctx:
     oncall_list_error: Optional[str] = None
     oncall_installed_now: bool = False   # 这次由 drover 装上了插件（写进安装记录，--uninstall 才会卸它）
     oncall_old_pid: Optional[int] = None  # 升级前的接收程序（0 表示没有 PID），还没核实换新时留给重试
+    oncall_legacy_poller: bool = False   # 旧 status 只报接收程序活着，未记录归属和 PID
     oncall_env_path: Optional[str] = None  # drover.env 的路径（知道了就写进安装记录，--uninstall 按它删）
     node: Optional[tuple] = None         # (node 路径, 版本)；找不到是 (None, None)
     feishu: Optional[str] = None         # 交互终端装完时飞书配没配：paired / unpaired；不查或查不了是 None
@@ -2692,23 +2693,78 @@ def poller_ready(status: dict, old_pid: Optional[int]) -> bool:
     return False
 
 
-def verify_oncall_update(ctx: Ctx) -> str:
-    plugin = installed_oncall(ctx)
-    # 默认会话是所有者时，构建里的 seed.mjs 已经重启过。不用 poll 动作（会改归属），
-    # 只在需要时从新目录调 restartPoller，它还会再查一次 ownership({ claim: "never" })。
-    if not poller_ready(updated_oncall_status(plugin), ctx.oncall_old_pid):
+def only_running_herdr(socket_path: str) -> bool:
+    """只排除明确停掉的会话。和插件 socketPath 一样，解析 socket 所在目录的软链。"""
+    try:
+        res = run_herdr(["session", "list", "--json"])
+        if res.returncode:
+            return False
+        data = json.loads(res.stdout)
+        sessions = (data.get("result") or data).get("sessions")
+        if not isinstance(sessions, list):
+            return False
+        running = [s for s in sessions if s.get("running") is not False]
+        if len(running) != 1 or running[0].get("running") is not True:
+            return False
+        path = Path(running[0]["socket_path"])
+        return path.is_absolute() and str(path.parent.resolve() / path.name) == socket_path
+    except (RuntimeError, OSError, subprocess.SubprocessError, ValueError, AttributeError, KeyError, TypeError):
+        return False
+
+
+def has_drover_main(status: dict) -> bool:
+    """插件在当前 herdr 里按配置的名字查主会话。用户可在 .env 里改名字，只有 drover 算。"""
+    return ((status.get("roles") or {}).get("main_agent_name") == "drover"
+            and (status.get("main_agent") or {}).get("found") is True)
+
+
+def claim_legacy_poller(ctx: Ctx, plugin: dict, status: dict) -> None:
+    """旧版没记归属。只在当前是唯一运行的 herdr 或它有 drover 主会话时，按插件首次事件认领。"""
+    poller = status["poller"]
+    socket = (status.get("session") or {}).get("socket_path")
+    if (poller.get("alive") is not True or not poller.get("pid") or poller.get("socket_path", "") is not None
+            or not socket or not (has_drover_main(status) or only_running_herdr(socket))):
+        raise RuntimeError("接收程序没有归属会话，无法安全认领。请在有 drover 主会话的 herdr 里重跑 drover update")
+    # 新版 status 第一次读到旧进程 PID。first 不覆盖并发认领，ensurePoller 在启动锁内复查绑定。
+    ctx.oncall_old_pid = poller["pid"]
+    run_oncall_node(plugin, "--input-type=module", "-e", """
+import { herdrSocket, loadDotEnv, modeEnabled, ownership } from "./src/lib/index.mjs";
+import { ensurePoller } from "./src/inbound/poller.mjs";
+loadDotEnv();
+if (modeEnabled() && herdrSocket().path === process.argv[1] && ownership({ claim: "first" }).mine) {
+    ensurePoller();
+}
+""", socket)
+
+
+def ensure_updated_poller(ctx: Ctx, plugin: dict) -> None:
+    status = updated_oncall_status(plugin)
+    if ctx.oncall_legacy_poller and status["owner"]["socket_path"] is None:
+        claim_legacy_poller(ctx, plugin, status)
+    elif poller_ready(status, ctx.oncall_old_pid):
+        return  # 默认会话是所有者时，构建里的 seed.mjs 已经重启过
+    else:
+        # restartPoller 还会再查一次 ownership({ claim: "never" })。
         run_oncall_node(plugin, "--input-type=module", "-e",
                         'import { restartPoller } from "./src/inbound/poller.mjs"; restartPoller()')
-        if not poller_ready(updated_oncall_status(plugin), ctx.oncall_old_pid):
-            raise RuntimeError("接收程序未换新或未绑定归属会话，请重跑 drover update")
+    if not poller_ready(updated_oncall_status(plugin), ctx.oncall_old_pid):
+        raise RuntimeError("接收程序未换新或未绑定归属会话，请重跑 drover update")
+
+
+def verify_oncall_update(ctx: Ctx) -> str:
+    plugin = installed_oncall(ctx)
+    ensure_updated_poller(ctx, plugin)
     ctx.oncall_old_pid = None
+    ctx.oncall_legacy_poller = False
     return f"已核实插件 {plugin['version']} 和接收程序状态"
 
 
 def update_oncall(ctx: Ctx, args: list, status: dict) -> str:
     if status.get("error"):
         raise RuntimeError(status["error"])
-    ctx.oncall_old_pid = (status.get("poller") or {}).get("pid") or 0
+    poller = status.get("poller") or {}
+    ctx.oncall_old_pid = poller.get("pid") or 0
+    ctx.oncall_legacy_poller = "owner" not in status and "pid" not in poller and poller.get("alive") is True
     run_plugin_cmd(args)
     return verify_oncall_update(ctx)
 
@@ -3321,6 +3377,8 @@ def oncall_record(ctx: Ctx) -> dict:
               "env": ctx.oncall_env_path or old.get("env")}
     if ctx.oncall_old_pid is not None:
         oncall["old_poller_pid"] = ctx.oncall_old_pid
+        if ctx.oncall_legacy_poller:
+            oncall["legacy_poller"] = True
     elif not oncall["installed_by_drover"] and not oncall["env"]:
         return {}
     return {"oncall": oncall}
@@ -3714,7 +3772,9 @@ def make_ctx(args: argparse.Namespace, hosts: list, mode: str, checking: bool = 
               dry_run=args.dry_run or checking, checking=checking, state=load_state(),
               deps_mode="no" if checking else deps_mode_of(args))
     ctx.oncall = oncall_enabled(ctx)
-    ctx.oncall_old_pid = (ctx.state.get("oncall") or {}).get("old_poller_pid")
+    oncall = ctx.state.get("oncall") or {}
+    ctx.oncall_old_pid = oncall.get("old_poller_pid")
+    ctx.oncall_legacy_poller = oncall.get("legacy_poller") is True
     ctx.quality_tools = quality_tools_enabled(existing)
     return ctx
 

@@ -47,4 +47,6 @@
 
 升级时会核对 `drover oncall status` 里的插件版本、`plugin_status.poller.pid`、`alive` 和 `bound_to_owner`。默认会话拥有 oncall 时，插件在构建中就会重启接收程序。发现进程已经换新、存活且绑定到所有者，drover 就不再重启。还没有会话认领、也没有运行中的接收程序时，等插件第一次在 Herdr 会话中运行。
 
+从 0.7.0 这类尚未记录归属的版本升级时，如果旧接收程序仍在运行且没有绑定，当前 Herdr 是唯一运行的会话，或其中有名为 `drover` 的主会话，插件会在升级时首次认领并换新接收程序。若提示无法安全认领，请在有 `drover` 主会话的 Herdr 里重跑 `~/.drover/bin/drover update`。
+
 要是升级提示接收程序没换新，请在 `plugin_status.owner.socket_path` 对应的 Herdr 会话里重跑 `~/.drover/bin/drover update`。drover 只在当前会话拥有 oncall 时补重启，随后再次核对，不会替你切换归属。无需重新扫码。
