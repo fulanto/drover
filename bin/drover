@@ -5140,7 +5140,7 @@ def cmd_start(a: argparse.Namespace) -> int:
 
 # 和 install.py 一致（tests/test_install.py 断言两边相同）：插件 id、带按角色通知的最低版本、drover 写给插件的 drover.env。
 ONCALL_PLUGIN_ID = "com.codreamer.herdr.oncall"
-ONCALL_MIN_VERSION = "0.7.0"
+ONCALL_MIN_VERSION = "0.8.3"
 ONCALL_ENV_NAME = "drover.env"
 ONCALL_ENV_TEXT = """\
 # 由 drover 的 install.py 写入：重装时整份覆盖，卸载时删除。
@@ -5242,9 +5242,9 @@ def oncall_hints(plugin: dict, view: dict, status: Optional[dict]) -> list:
     hints = []
     source = (plugin.get("source") or {}).get("kind")
     if not view["plugin"]["version_ok"]:
-        hints.append(f"插件版本 {plugin.get('version')} 低于 {ONCALL_MIN_VERSION}，还没有按角色通知：" +
+        hints.append(f"插件版本 {plugin.get('version')} 低于 {ONCALL_MIN_VERSION}，可能误判 Codex 输入框里的草稿。" +
                      (f"本地链接的插件，到 {plugin.get('plugin_root')} 里 git pull" if source == "local"
-                      else f"重跑 {INSTALL_PY_CMD} 会更新它"))
+                      else f"启用插件并接入 oncall 后运行 {UPDATE_CMD} 更新"))
     if plugin.get("enabled") is False:
         hints.append(f"插件在 herdr 里被禁用了：herdr plugin enable {ONCALL_PLUGIN_ID}")
     env = view["drover_env"]
@@ -5281,8 +5281,7 @@ def run_status_script(plugin: dict) -> tuple[Optional[dict], Optional[str]]:
     source = (plugin.get("source") or {}).get("kind")
     if not root or not (Path(root) / ONCALL_STATUS_SCRIPT).is_file():
         how = (f"本地链接的插件，到 {root} 里 git pull" if source == "local" else f"重跑 {INSTALL_PY_CMD} 会更新它")
-        return None, (f"插件 {plugin.get('version')} 太旧，没有 status 脚本（{ONCALL_STATUS_SCRIPT}，"
-                      f"{ONCALL_MIN_VERSION} 起才有）：{how}")
+        return None, f"插件 {plugin.get('version')} 太旧或安装不完整，没有 status 脚本（{ONCALL_STATUS_SCRIPT}）：{how}"
     p = run_plugin_script(root, ONCALL_STATUS_SCRIPT)
     lines = [line for line in (p.stdout or "").splitlines() if line.strip()]
     status = None

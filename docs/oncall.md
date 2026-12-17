@@ -41,4 +41,10 @@
 
 **装和关**：要就 `python3 ~/.drover/pkg/install.py --oncall`（copy 方式装的再加 `--mode copy`；记在 `config.json`，以后重跑、`drover update` 都照旧；以前装 drover 时已经装上的不用加，照旧保留、照旧更新）。不要了：`python3 ~/.drover/pkg/install.py --no-oncall`（copy 方式装的同样再加 `--mode copy`；同样记住，以后重跑也不装；已经装上的插件不会被卸，要卸就 `herdr plugin uninstall com.codreamer.herdr.oncall`）。
 
-基于 [herdr-oncall](https://github.com/fulanto/herdr-oncall) 插件，接了飞书时 install 自动安装和更新（之后插件每几个小时自己跟 `stable` 更新）。你以前单独装过它的，install 把它算作已经接上：保留你的安装和飞书配对，只补一个 `drover.env`（不想让 drover 动它就 `--no-oncall`）。
+接入后，照常运行 `~/.drover/bin/drover update` 就会把已启用的 GitHub 旧版 [herdr-oncall](https://github.com/fulanto/herdr-oncall) 升到 `stable`，最低 **0.8.3**。这版修正了 Codex 输入框的草稿判断，空框可以接收提醒，有草稿时继续排队。以前单独装过的也算接入，配对保留，卸载 drover 时也会留下你自己装的插件。要让 drover 跳过插件，重跑安装程序时加 `--no-oncall`，见[安装说明](install.md#install-会改哪些地方)。
+
+## 接收程序与会话归属
+
+升级时会核对 `drover oncall status` 里的插件版本、`plugin_status.poller.pid`、`alive` 和 `bound_to_owner`。默认会话拥有 oncall 时，插件在构建中就会重启接收程序。发现进程已经换新、存活且绑定到所有者，drover 就不再重启。还没有会话认领、也没有运行中的接收程序时，等插件第一次在 Herdr 会话中运行。
+
+要是升级提示接收程序没换新，请在 `plugin_status.owner.socket_path` 对应的 Herdr 会话里重跑 `~/.drover/bin/drover update`。drover 只在当前会话拥有 oncall 时补重启，随后再次核对，不会替你切换归属。无需重新扫码。

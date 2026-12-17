@@ -116,16 +116,26 @@ elif args[:2] == ["plugin", "install"]:
     if appends:
         with open(appends[0], "a") as f:
             f.write(appends[1])
-    plugins.append({"plugin_id": PLUGIN, "version": state.get("install_version", "0.7.0"), "enabled": True,
+    plugins[:] = [p for p in plugins if p.get("plugin_id") != PLUGIN]
+    owner, repo = args[2].split("/", 1)
+    plugins.append({"plugin_id": PLUGIN, "version": state.get("install_version", "0.8.3"), "enabled": True,
                     "plugin_root": str(HERE / "plugin-root"),
-                    "source": {"kind": "github", "owner": "fulanto", "repo": "herdr-oncall", "requested_ref": "stable"}})
+                    "source": {"kind": "github", "owner": owner, "repo": repo, "requested_ref": args[args.index("--ref") + 1]}})
     config_dir(PLUGIN).mkdir(parents=True, exist_ok=True)
     save()
     print("installed " + PLUGIN + " (fake)")
 elif args[:2] == ["plugin", "update"] and len(args) >= 3:
+    if state.get("plugin_update_fail"):
+        print("fake: update failed", file=sys.stderr)
+        sys.exit(1)
     for p in plugins:
         if p.get("plugin_id") == args[2]:
-            p["version"] = state.get("update_version", "0.7.0")
+            p["version"] = state.get("update_version", "0.8.3")
+            p["plugin_root"] = str(HERE / "plugin-root")
+            p["enabled"] = state.get("update_enabled", True)
+    if state.get("build_pid"):
+        state["pid"] = state["build_pid"]
+    state["plugin_list_fail"] = state.get("fail_recheck", False)
     save()
     print("updated " + args[2] + " (fake)")
 elif args[:2] == ["plugin", "uninstall"] and len(args) >= 3:
@@ -303,9 +313,13 @@ class InstallTestBase(unittest.TestCase):
     def set_node(self, version) -> None:
         (self.fakebin / "node-version.txt").write_text(version + "\n")
 
-    def plugin_entry(self, version: str = "0.7.0", source: str = "github", enabled: bool = True) -> dict:
+    def plugin_entry(self, version: str = "0.8.3", source: str = "github", enabled: bool = True,
+                     ref: str = "stable") -> dict:
+        origin = {"kind": source}
+        if source == "github":
+            origin.update(owner="fulanto", repo="herdr-oncall", requested_ref=ref)
         return {"plugin_id": PLUGIN_ID, "version": version, "enabled": enabled,
-                "plugin_root": str(self.tmp / "plugin-root"), "source": {"kind": source}}
+                "plugin_root": str(self.tmp / "plugin-root"), "source": origin}
 
     def set_plugin(self, **kw) -> None:
         """假 herdr 里"已经装着"插件（用户自己装的）：配置目录照真的一样已经在。"""
@@ -2792,13 +2806,43 @@ class HelpTests(InstallTestBase):
 
 
 ENV_SECRET = "FEISHU_APP_SECRET=envfile-secret-91c2"
-STATUS_OFF_RUN_NODE = """#!/bin/bash
-# 假的 run-node.sh：插件自己的开关关着（status 脚本报 enabled: false）
-echo '{"ok": true, "version": "0.7.0", "enabled": false}'
+# 更新前后是不同的插件目录。只接受只读 status 和插件不改归属的 restartPoller，不起真进程。
+FAKE_ONCALL_NODE = """import json
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+state = json.loads(path.read_text())
+plugin = next(p for p in state["plugins"] if p["plugin_id"] == "com.codreamer.herdr.oncall")
+assert Path(plugin["plugin_root"]).resolve() == Path.cwd()
+if sys.argv[2:] == ["src/actions/status.mjs"]:
+    owner, pid = state.get("owner"), state.get("pid")
+    print(json.dumps({"ok": True, "version": state.get("status_version", plugin["version"]),
+                      "enabled": state.get("switch", True),
+                      "session": {"socket_path": "/here"},
+                      "owner": {"socket_path": owner, "current_session": owner == "/here"},
+                      "poller": {"pid": pid, "alive": bool(pid), "socket_path": owner,
+                                 "bound_to_owner": bool(owner), "current_session": owner == "/here"}}))
+else:
+    assert "restartPoller()" in sys.argv[-1]
+    state["restarts"] = state.get("restarts", 0) + 1
+    if state.get("owner") == "/here" and not state.get("restart_stuck"):
+        state["pid"] = 303
+    path.write_text(json.dumps(state))
 """
 
 
 class OncallPluginTests(InstallTestBase):
+    def setUp(self) -> None:
+        super().setUp()
+        place_fake(self.fakebin / "codex", "#!/bin/sh\nexit 0\n")
+        script = self.tmp / "fake_oncall.py"
+        script.write_text(FAKE_ONCALL_NODE)
+        for root in (self.tmp / "plugin-root", self.fakebin / "plugin-root"):
+            self.write(root / "bin" / "run-node.sh",
+                       f"""exec '{sys.executable}' '{script}' '{self.fakebin / "herdr-state.json"}' "$@"\n""")
+            self.write(root / "src" / "actions" / "status.mjs", "// fake\n")
+
     def write_user_env(self) -> bytes:
         """插件配置目录里用户自己的 .env（飞书配对、密钥）：drover 不能碰它。"""
         self.write(self.oncall_dir / ".env", f"CHANNEL=feishu\n{ENV_SECRET}\n")
@@ -2835,23 +2879,154 @@ class OncallPluginTests(InstallTestBase):
         self.assertTrue(self.load(self.state)["oncall"]["installed_by_drover"])  # 重跑不会把"drover 装的"冲掉
 
     def test_github_old_version_updates(self) -> None:
-        """GitHub 装的、低于 0.7.0：执行 herdr plugin update，不重装；不算 drover 装的"""
-        self.set_plugin(version="0.6.6", source="github")
+        """GitHub 装的、低于 0.8.3：执行 herdr plugin update，不重装；不算 drover 装的"""
+        self.set_plugin(version="0.8.2")
+        self.set_herdr(owner="/here", pid=101, build_pid=202)
+        user_env = self.write_user_env()
         dry = self.install_json("--host", "claude", *self.ws_args(), "--dry-run")
         self.assertIn("herdr " + ONCALL_UPDATE, self.step(dry, "oncall-plugin")["action"])
         self.assertEqual(self.plugin_calls(), [])
         out = self.install_json("--host", "claude", *self.ws_args())
         step = self.step(out, "oncall-plugin")
         self.assertEqual(step["level"], "warn")
-        self.assertIn("低于 0.7.0", step["state"])
+        self.assertIn("低于 0.8.3", step["state"])
         self.assertEqual(self.plugin_calls(), [ONCALL_UPDATE])
-        self.assertEqual(self.herdr_state()["plugins"][0]["version"], "0.7.0")
+        self.assertIn("0.8.3", step["result"])
+        self.assertEqual(self.herdr_state()["pid"], 202)
+        self.assertNotIn("restarts", self.herdr_state())
+        self.assertFalse([c for c in self.herdr_calls() if c.startswith("plugin action")])
+        self.assertEqual((self.oncall_dir / ".env").read_bytes(), user_env)
+        self.assertEqual(self.herdr_state()["plugins"][0]["version"], "0.8.3")
         self.assertEqual(self.drover_env.read_text(), DROVER_ENV)
         self.assertFalse(self.load(self.state)["oncall"]["installed_by_drover"])
 
+    def test_old_github_ref_switches_to_stable_without_taking_over_install(self) -> None:
+        self.set_plugin(version="0.8.2", ref="main")
+        user_env = self.write_user_env()
+        self.set_herdr(install_version="0.8.4", owner="/here", pid=101)
+        out = self.install_json("--host", "codex", *self.ws_args(), "--mode", "copy")
+        self.assertEqual(self.plugin_calls(), [ONCALL_INSTALL])
+        self.assertIn("0.8.4", self.step(out, "oncall-plugin")["result"])
+        self.assertEqual(self.herdr_state()["plugins"][0]["source"]["requested_ref"], "stable")
+        self.assertEqual(self.herdr_state()["pid"], 303)
+        self.assertEqual(self.herdr_state()["restarts"], 1)
+        self.assertEqual((self.oncall_dir / ".env").read_bytes(), user_env)
+        state = self.load(self.state)
+        self.assertFalse(state["oncall"]["installed_by_drover"])
+        self.assertEqual((state["mode"], state["hosts"]), ("copy", ["codex"]))
+        self.install_json("--mode", "copy", "--host", "codex")
+        self.assertEqual(self.herdr_state()["restarts"], 1)
+        self.assertEqual(self.plugin_calls(), [ONCALL_INSTALL])
+
+    def test_unchanged_version_fails_then_retries(self) -> None:
+        self.set_plugin(version="0.8.2")
+        self.set_herdr(update_version="0.8.2")
+        out = self.install_json("--host", "codex", *self.ws_args(), rc=1)
+        result = self.step(out, "oncall-plugin")["result"]
+        self.assertTrue(result.startswith("失败"), result)
+        self.assertIn("0.8.2", result)
+        self.assertIn("0.8.3", result)
+        self.assertNotIn("installed_commit", self.load(self.state))
+        before = self.snapshot()
+        check = self.install_json("--check")
+        self.assertEqual(self.step(check, "oncall-plugin")["level"], "warn")
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.plugin_calls(), [ONCALL_UPDATE])
+        self.set_herdr(update_version="0.8.3")
+        self.install_json("--mode", "link", "--host", "codex")
+        self.assertEqual(self.plugin_calls(), [ONCALL_UPDATE, ONCALL_UPDATE])
+        self.assertNotIn("restarts", self.herdr_state())  # 没有归属记录不认领
+
+    def test_update_command_and_recheck_failures(self) -> None:
+        for setting, message in (("plugin_update_fail", "fake: update failed"), ("fail_recheck", "plugin list"),
+                                 ("update_enabled", "禁用"), ("status_version", "0.8.2")):
+            with self.subTest(setting=setting):
+                self.set_plugin(version="0.8.2")
+                self.set_herdr(plugin_list_fail=False, plugin_update_fail=setting == "plugin_update_fail",
+                               fail_recheck=setting == "fail_recheck", update_enabled=setting != "update_enabled",
+                               status_version="0.8.2" if setting == "status_version" else "0.8.3")
+                out = self.install_json("--host", "codex", *self.ws_args(), rc=1)
+                self.assertIn(message, self.step(out, "oncall-plugin")["result"])
+                self.assertFalse(out["ok"])
+        self.assertNotIn("restarts", self.herdr_state())
+
+    def test_install_too_old_retries_as_update(self) -> None:
+        self.set_herdr(install_version="0.8.2")
+        out = self.install_json("--host", "codex", *self.ws_args(), "--oncall", rc=1)
+        self.assertIn("0.8.2", self.step(out, "oncall-plugin")["result"])
+        self.install_json("--mode", "link", "--host", "codex")
+        self.assertEqual(self.plugin_calls(), [ONCALL_INSTALL, ONCALL_UPDATE])
+        self.assertTrue(self.load(self.state)["oncall"]["installed_by_drover"])
+
+    def test_missing_ref_reinstall_still_too_old(self) -> None:
+        self.set_plugin(version="0.6.6", ref=None)
+        (self.tmp / "plugin-root" / "src" / "actions" / "status.mjs").unlink()
+        self.set_herdr(install_version="0.8.2")
+        out = self.install_json("--host", "codex", *self.ws_args(), rc=1)
+        self.assertIn("0.8.2", self.step(out, "oncall-plugin")["result"])
+        self.assertEqual(self.plugin_calls(), [ONCALL_INSTALL])
+        self.assertFalse(self.load(self.state)["oncall"]["installed_by_drover"])
+
+    def test_switch_ref_keeps_github_source(self) -> None:
+        plugin = self.plugin_entry(version="0.8.2", ref="main")
+        plugin["source"].update(owner="team", repo="plugins", subdir="oncall")
+        self.set_herdr(plugins=[plugin])
+        self.install_json("--host", "codex", *self.ws_args())
+        self.assertEqual(self.plugin_calls(), ["plugin install team/plugins/oncall --ref stable --yes"])
+
+    def test_status_failed_before_upgrade_does_not_guess_switch_or_pid(self) -> None:
+        self.set_plugin(version="0.8.2")
+        self.set_herdr(owner="/here", pid=101)
+        (self.tmp / "plugin-root" / "bin" / "run-node.sh").write_text("exit 1\n")
+        out = self.install_json("--host", "codex", *self.ws_args(), rc=1)
+        self.assertIn("status", self.step(out, "oncall-plugin")["result"])
+        self.assertEqual(self.plugin_calls(), [])
+
+    def test_retry_after_failed_list_checks_old_poller(self) -> None:
+        self.set_plugin(version="0.8.2")
+        self.set_herdr(owner="/here", pid=101, fail_recheck=True)
+        self.install_json("--host", "codex", *self.ws_args(), rc=1)
+        self.set_herdr(plugin_list_fail=False)
+        self.install_json("--mode", "link", "--host", "codex")
+        self.assertEqual(self.herdr_state()["pid"], 303)
+        self.assertEqual(self.plugin_calls(), [ONCALL_UPDATE])
+
+    def test_other_owner_replaced_by_build_needs_no_restart(self) -> None:
+        self.set_plugin(version="0.8.2")
+        self.set_herdr(owner="/other", pid=101, build_pid=202)
+        self.install_json("--host", "codex", *self.ws_args())
+        self.assertEqual(self.herdr_state()["pid"], 202)
+        self.assertNotIn("restarts", self.herdr_state())
+        self.assertFalse([c for c in self.herdr_calls() if c.startswith("plugin action")])
+
+    def test_poller_not_replaced_retries_without_updating_again(self) -> None:
+        self.set_plugin(version="0.8.2")
+        self.set_herdr(owner="/here", pid=101, restart_stuck=True)
+        out = self.install_json("--host", "codex", *self.ws_args(), rc=1)
+        self.assertIn("接收程序", self.step(out, "oncall-plugin")["result"])
+        self.assertEqual(self.herdr_state()["pid"], 101)
+        self.set_herdr(restart_stuck=False)
+        self.install_json("--check")
+        self.assertEqual(self.herdr_state()["restarts"], 1)
+        self.install_json("--mode", "link", "--host", "codex")
+        self.assertEqual(self.herdr_state()["pid"], 303)
+        self.assertEqual(self.plugin_calls(), [ONCALL_UPDATE])
+
+    def test_other_owner_never_claimed(self) -> None:
+        self.set_plugin(version="0.8.2")
+        self.set_herdr(owner="/other", pid=101)
+        out = self.install_json("--host", "codex", *self.ws_args(), rc=1)
+        self.assertIn("/other", self.step(out, "oncall-plugin")["result"])
+        self.assertEqual(self.herdr_state()["pid"], 101)
+        self.set_herdr(pid=202)  # 归属会话自行换新了
+        self.install_json("--mode", "link", "--host", "codex")
+        self.assertEqual(self.plugin_calls(), [ONCALL_UPDATE])
+        self.assertNotIn("restarts", self.herdr_state())
+        self.assertFalse([c for c in self.herdr_calls() if c.startswith("plugin action")])
+
     def test_github_current_only_writes_env(self) -> None:
         """GitHub 装的、版本够：只写 drover.env（整份），同目录的 .env 一个字节都不动"""
-        self.set_plugin(version="0.7.0", source="github")
+        self.set_plugin(version="0.9.0", ref="main")
         user_env = self.write_user_env()
         mtime = (self.oncall_dir / ".env").stat().st_mtime_ns
         self.write(self.drover_env, "MAIN_AGENT_NAME=someone-else\n")  # 旧的 / 被手改过的 drover.env：整份覆盖
@@ -2876,7 +3051,7 @@ class OncallPluginTests(InstallTestBase):
         self.assertIn(str(self.tmp / "plugin-root"), step["note"])
         self.assertEqual(self.plugin_calls(), [])
         self.assertEqual(self.drover_env.read_text(), DROVER_ENV)
-        self.set_plugin(version="0.7.0", source="local")
+        self.set_plugin(version="0.8.3", source="local")
         self.assertEqual(self.step(self.install_json("--check"), "oncall-plugin")["level"], "ok")
 
     def test_disabled_only_hints(self) -> None:
@@ -2891,10 +3066,8 @@ class OncallPluginTests(InstallTestBase):
 
     def test_switch_off_only_hints(self) -> None:
         """插件自己的开关关着（status 脚本报 enabled: false）：只提示 drover oncall on"""
-        self.set_plugin(version="0.7.0", source="github")
-        root = self.tmp / "plugin-root"
-        self.write(root / "bin" / "run-node.sh", STATUS_OFF_RUN_NODE)
-        self.write(root / "src" / "actions" / "status.mjs", "// fake\n")
+        self.set_plugin(version="0.8.2")
+        self.set_herdr(switch=False)
         out = self.install_json("--host", "claude", *self.ws_args())
         step = self.step(out, "oncall-plugin")
         self.assertEqual((step["level"], step["changes"]), ("warn", False))
@@ -2976,7 +3149,7 @@ class OncallPluginTests(InstallTestBase):
         self.assertTrue(out["oncall"])
         self.assertIn("herdr " + ONCALL_UPDATE, self.step(out, "oncall-plugin")["action"])
         self.assertEqual(self.plugin_calls(), [ONCALL_INSTALL, ONCALL_UPDATE])
-        self.assertEqual(self.herdr_state()["plugins"][0]["version"], "0.7.0")
+        self.assertEqual(self.herdr_state()["plugins"][0]["version"], "0.8.3")
         self.assertEqual(self.drover_env.read_text(), DROVER_ENV)
         self.assertEqual(self.load(self.state)["oncall"], {"installed_by_drover": True, "env": str(self.drover_env)})
         self.assertNotIn("oncall", self.load(self.config))  # 不替用户写选择
@@ -3004,7 +3177,7 @@ class OncallPluginTests(InstallTestBase):
         self.assertTrue(any("飞书配对" in k for k in out["kept"]))
 
         # 用户自己装的插件：drover.env 删，插件不卸
-        self.set_plugin(version="0.7.0", source="github")
+        self.set_plugin(version="0.8.3", source="github")
         self.install_json("--host", "claude", *self.ws_args())
         self.assertFalse(self.load(self.state)["oncall"]["installed_by_drover"])
         before = len([c for c in self.herdr_calls() if c.startswith("plugin uninstall")])
@@ -3106,8 +3279,7 @@ class OncallPluginTests(InstallTestBase):
         self.assertIn("没装", self.step(bad, "oncall-env")["state"])
         self.assertEqual(self.plugin_calls(), [ONCALL_INSTALL])  # --check 只查不装
 
-    def test_herdr_installed_in_same_run(self) -> None:
-        """herdr 是这次才装上的：装完再查插件、再装，drover.env 跟着写"""
+    def install_with_new_herdr(self) -> None:
         nobin = self.tmp / "nobin"
         nobin.mkdir()
         (nobin / "claude").write_text("#!/bin/sh\nexit 0\n")
@@ -3119,8 +3291,17 @@ class OncallPluginTests(InstallTestBase):
         env = dict(self.env, PATH=os.pathsep.join([str(nobin), *dirs]), **{INSTALLER_ENV: f"sh '{script}'"})
         out = self.install_json("--install-deps", "--host", "claude", *self.ws_args(), "--oncall", env=env)
         self.assertEqual(self.step(out, "oncall-plugin")["state"], "herdr 还没装")
-        self.assertEqual(self.plugin_calls(), [ONCALL_INSTALL])
         self.assertEqual(self.drover_env.read_text(), DROVER_ENV)
+
+    def test_herdr_installed_in_same_run(self) -> None:
+        self.install_with_new_herdr()
+        self.assertEqual(self.plugin_calls(), [ONCALL_INSTALL])
+
+    def test_old_plugin_found_after_installing_herdr(self) -> None:
+        self.set_plugin(version="0.8.2")
+        self.install_with_new_herdr()
+        self.assertEqual(self.plugin_calls(), [ONCALL_UPDATE])
+        self.assertEqual(self.herdr_state()["plugins"][0]["version"], "0.8.3")
 
 
 def disp_home(home: Path, p: Path) -> str:
@@ -3297,7 +3478,7 @@ PAIR_URL = "https://example.invalid/pair?user_code=TEST-0001"
 # 假的插件 status 脚本（contract 第 5 节的形状）：飞书配没配看假 herdr 状态文件里的 feishu_paired。
 FAKE_STATUS = '''import json
 state = json.load(open({state!r}))
-print(json.dumps({{"ok": True, "version": "0.7.0", "enabled": True,
+print(json.dumps({{"ok": True, "version": "0.8.3", "enabled": True,
                   "channels": {{"selected": ["feishu"], "telegram": {{"paired": False}},
                                "feishu": {{"paired": bool(state.get("feishu_paired")), "replies_supported": True}}}}}}))
 '''

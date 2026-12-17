@@ -153,7 +153,7 @@ PROMPT_HOOK_TIMEOUT = 10  # 秒
 ONCALL_PLUGIN_ID = "com.codreamer.herdr.oncall"
 ONCALL_REPO = "fulanto/herdr-oncall"
 ONCALL_REF = "stable"
-ONCALL_MIN_VERSION = "0.7.0"  # 带按角色通知（只为主会话推送、编排者 / worker 卡久了才升级）的第一版
+ONCALL_MIN_VERSION = "0.8.3"  # 修正 Codex 输入框的草稿判断
 ONCALL_LEGACY_IDS = ["oncall", "oncall.telegram", "fulanto.oncall"]
 ONCALL_ENV_NAME = "drover.env"
 ONCALL_ENV_TEXT = """\
@@ -699,6 +699,7 @@ class Ctx:
     oncall_plugins: Optional[list] = None  # herdr plugin list --json 的插件列表（缓存）；查不了时是 None
     oncall_list_error: Optional[str] = None
     oncall_installed_now: bool = False   # 这次由 drover 装上了插件（写进安装记录，--uninstall 才会卸它）
+    oncall_old_pid: Optional[int] = None  # 升级前的接收程序（0 表示没有 PID），还没核实换新时留给重试
     oncall_env_path: Optional[str] = None  # drover.env 的路径（知道了就写进安装记录，--uninstall 按它删）
     node: Optional[tuple] = None         # (node 路径, 版本)；找不到是 (None, None)
     feishu: Optional[str] = None         # 交互终端装完时飞书配没配：paired / unpaired；不查或查不了是 None
@@ -2591,51 +2592,125 @@ def plugin_env() -> dict:
     return {**os.environ, **({"HERDR_BIN_PATH": exe} if exe else {})}
 
 
-def oncall_switch_off(plugin: dict) -> bool:
-    """插件自己的开关（drover oncall off）关着没有：只有带 status 脚本的版本才看得到，看不到就当开着。"""
+def run_oncall_node(plugin: dict, *args: str) -> str:
+    root = plugin["plugin_root"]
+    res = subprocess.run(["/bin/bash", str(Path(root) / "bin" / "run-node.sh"), *args], cwd=root,
+                         env={**plugin_env(), "HERDR_PLUGIN_ROOT": root}, stdin=subprocess.DEVNULL,
+                         capture_output=True, text=True, timeout=30, check=True)
+    return res.stdout
+
+
+def oncall_status(plugin: dict) -> dict:
+    """直接读这份插件的 status，不认领会话。旧版没有脚本和有脚本但执行失败要区分。"""
     root = plugin.get("plugin_root") or ""
     if not root or not (Path(root) / ONCALL_STATUS_SCRIPT).is_file():
-        return False
+        return {}
     try:
-        res = subprocess.run(["/bin/bash", str(Path(root) / "bin" / "run-node.sh"), ONCALL_STATUS_SCRIPT], cwd=root,
-                             env=plugin_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
-        lines = [line for line in res.stdout.splitlines() if line.strip()]
-        data = json.loads(lines[-1]) if res.returncode == 0 and lines else {}
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return False
-    return isinstance(data, dict) and data.get("enabled") is False
+        lines = run_oncall_node(plugin, ONCALL_STATUS_SCRIPT).strip().splitlines()
+        data = json.loads(lines[-1]) if lines else {}
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return {"error": f"插件 status 执行失败：{exc}"}
+    if not isinstance(data, dict) or not data.get("ok"):
+        return {"error": "插件 status 没返回有效状态"}
+    return data
 
 
 def herdr_plugin_cmd(*args: str) -> str:
     return "herdr " + shlex.join(["plugin", *args])
 
 
-ONCALL_INSTALL_ARGS = ["install", ONCALL_REPO, "--ref", ONCALL_REF, "--yes"]
-ONCALL_UPDATE_ARGS = ["update", ONCALL_PLUGIN_ID, "--yes"]
+def oncall_install_args(repo: str = ONCALL_REPO) -> list:
+    return ["install", repo, "--ref", ONCALL_REF, "--yes"]
 
 
-def run_plugin_cmd(args: list, what: str) -> str:
+def oncall_update_args(source: dict) -> list:
+    """update 沿用安装时的 ref。和插件的 src/lib/update.mjs 一样，旧 ref 用原仓库和子目录切到 stable。"""
+    if source.get("requested_ref") == ONCALL_REF:
+        return ["update", ONCALL_PLUGIN_ID, "--yes"]
+    repo = "/".join(filter(None, (source.get("owner"), source.get("repo"), source.get("subdir"))))
+    return oncall_install_args(repo or ONCALL_REPO)
+
+
+def run_plugin_cmd(args: list) -> None:
     try:
         res = run_herdr(["plugin", *args], timeout=ONCALL_INSTALL_TIMEOUT)
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"{herdr_plugin_cmd(*args)} 超过 {ONCALL_INSTALL_TIMEOUT} 秒没跑完；{ONCALL_SKIP_HINT}")
-    out = "；".join(line.strip() for line in (res.stdout + "\n" + res.stderr).strip().splitlines()[-3:] if line.strip())
     if res.returncode != 0:
-        raise RuntimeError(f"{herdr_plugin_cmd(*args)} 退出码 {res.returncode}：{out[:300]}。{what}；{ONCALL_SKIP_HINT}")
-    return out[:200] or "完成"
+        out = "；".join(line.strip() for line in (res.stdout + "\n" + res.stderr).strip().splitlines()[-3:] if line.strip())
+        raise RuntimeError(f"{herdr_plugin_cmd(*args)} 退出码 {res.returncode}：{out[:300]}。"
+                           f"常见原因：访问不了 GitHub、herdr 没在运行、没有 Node；{ONCALL_SKIP_HINT}")
+
+
+def installed_oncall(ctx: Ctx) -> dict:
+    """命令成功也可能原样保留旧版。重读 herdr 实际选用的版本和目录。"""
+    forget_plugins(ctx)
+    plugin = oncall_plugin(ctx)
+    if not plugin:
+        raise RuntimeError(ctx.oncall_list_error or f"herdr plugin list 里找不到 {ONCALL_PLUGIN_ID}")
+    if plugin.get("enabled") is not True:
+        raise RuntimeError("装完插件仍被禁用或无法确认启用状态")
+    source = plugin.get("source") or {}
+    if source.get("kind") != "github" or source.get("requested_ref") != ONCALL_REF:
+        raise RuntimeError(f"装完插件后未能确认来源是 GitHub 的 {ONCALL_REF} 分支")
+    version = plugin.get("version")
+    if version_tuple(version) < version_tuple(ONCALL_MIN_VERSION):
+        raise RuntimeError(f"装完插件版本仍是 {version}，需要 {ONCALL_MIN_VERSION} 或更高。请重跑 drover update")
+    return plugin
 
 
 def install_oncall(ctx: Ctx) -> str:
-    msg = run_plugin_cmd(ONCALL_INSTALL_ARGS, "常见原因：访问不了 GitHub、herdr 没在运行、没有 Node")
+    run_plugin_cmd(oncall_install_args())
     ctx.oncall_installed_now = True
-    forget_plugins(ctx)
-    return msg
+    plugin = installed_oncall(ctx)
+    return f"已装 {plugin['version']}（{ONCALL_REF}）"
 
 
-def update_oncall(ctx: Ctx) -> str:
-    msg = run_plugin_cmd(ONCALL_UPDATE_ARGS, "常见原因：访问不了 GitHub、herdr 没在运行")
-    forget_plugins(ctx)
-    return msg
+def updated_oncall_status(plugin: dict) -> dict:
+    status = oncall_status(plugin)
+    if status.get("error"):
+        raise RuntimeError(status["error"])
+    if status.get("version") != plugin["version"]:
+        raise RuntimeError(f"插件列表报 {plugin['version']}，status 报 {status.get('version') or '未知'}，无法核实接收程序")
+    if not status.get("enabled") or not status.get("owner") or not status.get("poller"):
+        raise RuntimeError("插件未开启或 status 无法核实接收程序和会话归属")
+    return status
+
+
+def poller_ready(status: dict, old_pid: Optional[int]) -> bool:
+    """status 的 version 是磁盘上的版本。接收程序还要看 PID 换过、活着、绑在归属会话上。"""
+    owner, poller = status["owner"], status["poller"]
+    if not owner["socket_path"]:
+        if old_pid or poller["alive"]:
+            raise RuntimeError("接收程序没有归属会话，请在使用 oncall 的 herdr 会话里确认归属后重跑 drover update")
+        return True  # 等插件第一次在会话里运行
+    if poller["pid"] not in (None, 0, old_pid) and poller["alive"] and poller["bound_to_owner"]:
+        return True
+    if owner.get("current_session") is not True:
+        raise RuntimeError(f"接收程序尚未换新，未切换归属。请在归属的 herdr 会话（{owner['socket_path']}）"
+                           "里重跑 drover update")
+    return False
+
+
+def verify_oncall_update(ctx: Ctx) -> str:
+    plugin = installed_oncall(ctx)
+    # 默认会话是所有者时，构建里的 seed.mjs 已经重启过。不用 poll 动作（会改归属），
+    # 只在需要时从新目录调 restartPoller，它还会再查一次 ownership({ claim: "never" })。
+    if not poller_ready(updated_oncall_status(plugin), ctx.oncall_old_pid):
+        run_oncall_node(plugin, "--input-type=module", "-e",
+                        'import { restartPoller } from "./src/inbound/poller.mjs"; restartPoller()')
+        if not poller_ready(updated_oncall_status(plugin), ctx.oncall_old_pid):
+            raise RuntimeError("接收程序未换新或未绑定归属会话，请重跑 drover update")
+    ctx.oncall_old_pid = None
+    return f"已核实插件 {plugin['version']} 和接收程序状态"
+
+
+def update_oncall(ctx: Ctx, args: list, status: dict) -> str:
+    if status.get("error"):
+        raise RuntimeError(status["error"])
+    ctx.oncall_old_pid = (status.get("poller") or {}).get("pid") or 0
+    run_plugin_cmd(args)
+    return verify_oncall_update(ctx)
 
 
 def ensure_oncall_plugin(ctx: Ctx) -> str:
@@ -2645,7 +2720,8 @@ def ensure_oncall_plugin(ctx: Ctx) -> str:
         raise RuntimeError(f"{ctx.oncall_list_error}；{ONCALL_SKIP_HINT}")
     plugin = oncall_plugin(ctx)
     if plugin:
-        return f"已装 {plugin.get('version')}（{(plugin.get('source') or {}).get('kind')}）"
+        step = plan_installed_oncall(ctx, plugin)
+        return step.run() if step.run else "；".join(filter(None, [step.state, step.note]))
     problem = node_problem(ctx)
     if problem:
         raise RuntimeError(f"没装插件：{problem}；{ONCALL_SKIP_HINT}")
@@ -2665,15 +2741,14 @@ def plugin_waiting_node(ctx: Ctx, problem: str, install_text: str, legacy_note: 
 
 
 def plan_oncall_plugin(ctx: Ctx) -> Step:
-    """herdr-oncall 插件：没装就从 GitHub 装（跟 stable，之后插件自己更新）；GitHub 装的版本不够就 update；本地链接的
-    不动（版本低时提示 git pull）；在 herdr 里被禁用的、插件自己的开关关着的，不替你打开，只提示。"""
+    """没装就从 GitHub 装（跟 stable），装过的按来源、开关和版本决定。"""
     key, label, path = ONCALL_PLUGIN_STEP
     if not ctx.oncall:
         return Step(key, label, path, ONCALL_OFF)
-    install_text = herdr_plugin_cmd(*ONCALL_INSTALL_ARGS)
+    install_text = herdr_plugin_cmd(*oncall_install_args())
     if ctx.herdr_planned and not herdr_bin():
         return Step(key, label, path, "herdr 还没装", level="fail", run=lambda: ensure_oncall_plugin(ctx),
-                    action=f"装好 herdr 后：没装插件就执行 {install_text}")
+                    action=f"装好 herdr 后检查插件，没装就执行 {install_text}")
     plugins = oncall_plugins(ctx)
     if plugins is None:
         return Step(key, label, path, f"查不了：{ctx.oncall_list_error}",
@@ -2689,27 +2764,42 @@ def plan_oncall_plugin(ctx: Ctx) -> Step:
             return plugin_waiting_node(ctx, problem, install_text, legacy_note)
         return Step(key, label, path, "没装", run=lambda: install_oncall(ctx), level="fail", note=legacy_note,
                     action=f"执行 {install_text}（从 GitHub 装，之后插件每几个小时自己跟 stable 更新）")
+    return plan_installed_oncall(ctx, plugin, legacy_note)
+
+
+def plan_installed_oncall(ctx: Ctx, plugin: dict, legacy_note: str = "") -> Step:
     version = plugin.get("version")
-    source = (plugin.get("source") or {}).get("kind") or "未知来源"
+    kind = (plugin.get("source") or {}).get("kind") or "未知来源"
     root = plugin.get("plugin_root") or ""
-    desc = f"已装 {version}（{'本地链接 ' + disp(root) if source == 'local' else source}）"
-    low = version_tuple(version) < version_tuple(ONCALL_MIN_VERSION)
+    desc = f"已装 {version}（{'本地链接 ' + disp(root) if kind == 'local' else kind}）"
     if plugin.get("enabled") is False:
-        return Step(key, label, path, desc + "，在 herdr 里被禁用了", action="不替你打开（也不更新）", level="warn",
+        return Step(*ONCALL_PLUGIN_STEP, desc + "，在 herdr 里被禁用了", action="不替你打开（也不更新）", level="warn",
                     note="；".join(filter(None, [f"插件被禁用了，飞书和桌面面板都不会响；要用就 herdr plugin enable "
                                                 f"{ONCALL_PLUGIN_ID}，再重跑 {rerun()}", legacy_note])))
-    notes = [legacy_note] if legacy_note else []
-    if not low and oncall_switch_off(plugin):
-        notes.append("插件自己的开关关着（不推送、不收飞书消息）：要用就 ~/.drover/bin/drover oncall on")
-    note = "；".join(notes)
-    if low and source == "local":
-        return Step(key, label, path, f"{desc}，低于 {ONCALL_MIN_VERSION}", action="不动（本地链接，install 不更新它）",
-                    level="warn", note="；".join(filter(None, [
-                        f"本地链接的插件版本 {version} 低于 {ONCALL_MIN_VERSION}（还没有按角色通知）：到 {disp(root)} 里 git pull", note])))
-    if low:
-        return Step(key, label, path, f"{desc}，低于 {ONCALL_MIN_VERSION}", level="warn", note=note,
-                    action=f"执行 {herdr_plugin_cmd(*ONCALL_UPDATE_ARGS)}", run=lambda: update_oncall(ctx))
-    return Step(key, label, path, desc, level="warn" if notes else "ok", note=note)
+    status = oncall_status(plugin)
+    if status.get("enabled") is False:
+        return Step(*ONCALL_PLUGIN_STEP, desc, action="不替你打开（也不更新）", level="warn",
+                    note="；".join(filter(None, ["插件自己的开关关着（不推送、不收飞书消息）：要用就 ~/.drover/bin/drover oncall on",
+                                               legacy_note])))
+    return plan_oncall_version(ctx, plugin, desc, status, legacy_note)
+
+
+def plan_oncall_version(ctx: Ctx, plugin: dict, desc: str, status: dict, legacy_note: str) -> Step:
+    source = plugin.get("source") or {}
+    kind = source.get("kind")
+    if version_tuple(plugin.get("version")) < version_tuple(ONCALL_MIN_VERSION):
+        desc += f"，低于 {ONCALL_MIN_VERSION}"
+        if kind != "github":
+            hint = f"到 {disp(plugin.get('plugin_root') or '')} 里 git pull" if kind == "local" else "请核实安装来源"
+            return Step(*ONCALL_PLUGIN_STEP, desc, action="不动（只更新 GitHub 安装）", level="warn",
+                        note="；".join(filter(None, [f"旧版可能误判 Codex 输入框里的草稿，{hint}", legacy_note])))
+        args = oncall_update_args(source)
+        return Step(*ONCALL_PLUGIN_STEP, desc, level="warn", note=legacy_note, action=f"执行 {herdr_plugin_cmd(*args)}",
+                    run=lambda: update_oncall(ctx, args, status))
+    if kind == "github" and ctx.oncall_old_pid is not None:
+        return Step(*ONCALL_PLUGIN_STEP, desc, level="warn", note=legacy_note, action="核实上次升级后接收程序是否已换新",
+                    run=lambda: verify_oncall_update(ctx))
+    return Step(*ONCALL_PLUGIN_STEP, desc, level="warn" if legacy_note else "ok", note=legacy_note)
 
 
 def oncall_config_dir() -> Path:
@@ -3101,7 +3191,7 @@ def drover_cli(*args: str, timeout: int = 120) -> dict:
 
 
 def feishu_state() -> Optional[str]:
-    """飞书配没配（drover oncall status）：paired / unpaired。插件没装、版本不够（没有 status 脚本）、在 herdr 里被禁用、
+    """飞书配没配（drover oncall status）：paired / unpaired。插件没装、版本不够、在 herdr 里被禁用、
     查不了时 None（不引导，汇总里照常提示 drover oncall pair）。"""
     out = drover_cli("oncall", "status")
     plugin = (out.get("drover") or {}).get("plugin") or {}
@@ -3224,6 +3314,18 @@ def put_block(path: Path, block: str) -> None:
     path.write_text(new)
 
 
+def oncall_record(ctx: Ctx) -> dict:
+    """卸载只撤 drover 装的插件和写的 drover.env。插件已换版、接收程序还没核实的，下次接着核实。"""
+    old = ctx.state.get("oncall") or {}
+    oncall = {"installed_by_drover": bool(old.get("installed_by_drover") or ctx.oncall_installed_now),
+              "env": ctx.oncall_env_path or old.get("env")}
+    if ctx.oncall_old_pid is not None:
+        oncall["old_poller_pid"] = ctx.oncall_old_pid
+    elif not oncall["installed_by_drover"] and not oncall["env"]:
+        return {}
+    return {"oncall": oncall}
+
+
 def merged_state(ctx: Ctx, installed_commit: Optional[str]) -> dict:
     """新的安装记录 = 上次的记录 + 这次的宿主、模式、新建文件、加的（和换掉的）规则和 hook、备份。installed_commit 是这次装好的
     提交（drover 自己的各项都装好了才有，见 installed_now），没有就留着上次的。"""
@@ -3243,12 +3345,7 @@ def merged_state(ctx: Ctx, installed_commit: Optional[str]) -> dict:
         "added_hooks": merge_recorded(old.get("added_hooks"), ctx.dropped_hooks, ctx.added_hooks),
         "backups": list(old.get("backups") or []) + [str(p) for p in ctx.backups],
     }
-    # 飞书 oncall：插件是不是 drover 装的（--uninstall 只卸 drover 装的）、drover.env 在哪（--uninstall 按它删）。
-    old_oncall = old.get("oncall") or {}
-    oncall = {"installed_by_drover": bool(old_oncall.get("installed_by_drover") or ctx.oncall_installed_now),
-              "env": ctx.oncall_env_path or old_oncall.get("env")}
-    if oncall["installed_by_drover"] or oncall["env"]:
-        data["oncall"] = oncall
+    data.update(oncall_record(ctx))
     data.update(deps_record(ctx, old))
     commit = installed_commit or old.get("installed_commit")
     if commit:
@@ -3617,6 +3714,7 @@ def make_ctx(args: argparse.Namespace, hosts: list, mode: str, checking: bool = 
               dry_run=args.dry_run or checking, checking=checking, state=load_state(),
               deps_mode="no" if checking else deps_mode_of(args))
     ctx.oncall = oncall_enabled(ctx)
+    ctx.oncall_old_pid = (ctx.state.get("oncall") or {}).get("old_poller_pid")
     ctx.quality_tools = quality_tools_enabled(existing)
     return ctx
 
@@ -4431,10 +4529,10 @@ EPILOG = f"""\
     Node                                 一个 node 都没有：用 nvm 装 Node 22 到 ~/.nvm（见上文"缺依赖时"）；低于 18 插件跑不了
                                          （算失败，只提示升级），18～21 收不到飞书回复（提示）
     herdr plugin com.codreamer.herdr.oncall
-                                         没装：herdr plugin install fulanto/herdr-oncall --ref stable --yes（从 GitHub 装，
-                                         之后插件自己跟 stable 更新）；GitHub 装的低于 0.7.0：herdr plugin update
-                                         com.codreamer.herdr.oncall --yes；本地链接的不动（版本低时提示 git pull）；
-                                         在 herdr 里被禁用、插件自己的开关关着：不替你打开，只提示；旧 id 只提示
+                                         没装时执行 {herdr_plugin_cmd(*oncall_install_args())}。
+                                         GitHub 旧版（低于 {ONCALL_MIN_VERSION}）跟 stable 的执行 herdr plugin update {ONCALL_PLUGIN_ID} --yes，
+                                         其余重新装到 stable。装后重查版本，升级时还核实接收程序，只在归属会话补重启。
+                                         本地链接、在 herdr 里被禁用、插件自己的开关关着的都只提示，不更新
     <插件配置目录>/drover.env            herdr plugin config-dir 给的目录；整份覆盖（主会话名、编排者前缀、升级阈值、
                                          不引用的飞书消息送主会话、主会话只推飞书提问的回答和以【转达】开头的转达）。
                                          同目录的 .env（飞书配对、密钥）不读不写
