@@ -120,7 +120,7 @@ elif args[:2] == ["plugin", "install"]:
             f.write(appends[1])
     plugins[:] = [p for p in plugins if p.get("plugin_id") != PLUGIN]
     owner, repo = args[2].split("/", 1)
-    plugins.append({"plugin_id": PLUGIN, "version": state.get("install_version", "0.8.3"), "enabled": True,
+    plugins.append({"plugin_id": PLUGIN, "version": state.get("install_version", "0.8.4"), "enabled": True,
                     "plugin_root": str(HERE / "plugin-root"),
                     "source": {"kind": "github", "owner": owner, "repo": repo, "requested_ref": args[args.index("--ref") + 1]}})
     config_dir(PLUGIN).mkdir(parents=True, exist_ok=True)
@@ -132,7 +132,7 @@ elif args[:2] == ["plugin", "update"] and len(args) >= 3:
         sys.exit(1)
     for p in plugins:
         if p.get("plugin_id") == args[2]:
-            p["version"] = state.get("update_version", "0.8.3")
+            p["version"] = state.get("update_version", "0.8.4")
             p["plugin_root"] = str(HERE / "plugin-root")
             p["enabled"] = state.get("update_enabled", True)
     if state.get("build_pid"):
@@ -315,7 +315,7 @@ class InstallTestBase(unittest.TestCase):
     def set_node(self, version) -> None:
         (self.fakebin / "node-version.txt").write_text(version + "\n")
 
-    def plugin_entry(self, version: str = "0.8.3", source: str = "github", enabled: bool = True,
+    def plugin_entry(self, version: str = "0.8.4", source: str = "github", enabled: bool = True,
                      ref: str = "stable") -> dict:
         origin = {"kind": source}
         if source == "github":
@@ -2896,8 +2896,8 @@ class OncallPluginTests(InstallTestBase):
         self.assertTrue(self.load(self.state)["oncall"]["installed_by_drover"])  # 重跑不会把"drover 装的"冲掉
 
     def test_github_old_version_updates(self) -> None:
-        """GitHub 装的、低于 0.8.3：执行 herdr plugin update，不重装；不算 drover 装的"""
-        self.set_plugin(version="0.8.2")
+        """GitHub 装的、低于 0.8.4：执行 herdr plugin update，不重装；不算 drover 装的"""
+        self.set_plugin(version="0.8.3")
         self.set_herdr(owner="/here", pid=101, build_pid=202)
         user_env = self.write_user_env()
         dry = self.install_json("--host", "claude", *self.ws_args(), "--dry-run")
@@ -2906,14 +2906,14 @@ class OncallPluginTests(InstallTestBase):
         out = self.install_json("--host", "claude", *self.ws_args())
         step = self.step(out, "oncall-plugin")
         self.assertEqual(step["level"], "warn")
-        self.assertIn("低于 0.8.3", step["state"])
+        self.assertIn("低于 0.8.4", step["state"])
         self.assertEqual(self.plugin_calls(), [ONCALL_UPDATE])
-        self.assertIn("0.8.3", step["result"])
+        self.assertIn("0.8.4", step["result"])
         self.assertEqual(self.herdr_state()["pid"], 202)
         self.assertNotIn("restarts", self.herdr_state())
         self.assertFalse([c for c in self.herdr_calls() if c.startswith("plugin action")])
         self.assertEqual((self.oncall_dir / ".env").read_bytes(), user_env)
-        self.assertEqual(self.herdr_state()["plugins"][0]["version"], "0.8.3")
+        self.assertEqual(self.herdr_state()["plugins"][0]["version"], "0.8.4")
         self.assertEqual(self.drover_env.read_text(), DROVER_ENV)
         self.assertFalse(self.load(self.state)["oncall"]["installed_by_drover"])
 
@@ -2927,7 +2927,7 @@ class OncallPluginTests(InstallTestBase):
         self.install_json("--host", "codex", *self.ws_args(), "--dry-run")
         self.assertNotIn("claims", self.herdr_state())
         out = self.install_json("--host", "codex", *self.ws_args())
-        self.assertIn("0.8.3", self.step(out, "oncall-plugin")["result"])
+        self.assertIn("0.8.4", self.step(out, "oncall-plugin")["result"])
         self.install_json("--host", "codex")
         state = self.herdr_state()
         self.assertEqual((state["owner"], state["binding"], state["pid"], state["claims"]), ("/here", "/here", 303, 1))
@@ -3014,14 +3014,14 @@ class OncallPluginTests(InstallTestBase):
         result = self.step(out, "oncall-plugin")["result"]
         self.assertTrue(result.startswith("失败"), result)
         self.assertIn("0.8.2", result)
-        self.assertIn("0.8.3", result)
+        self.assertIn("0.8.4", result)
         self.assertNotIn("installed_commit", self.load(self.state))
         before = self.snapshot()
         check = self.install_json("--check")
         self.assertEqual(self.step(check, "oncall-plugin")["level"], "warn")
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(self.plugin_calls(), [ONCALL_UPDATE])
-        self.set_herdr(update_version="0.8.3")
+        self.set_herdr(update_version="0.8.4")
         self.install_json("--mode", "link", "--host", "codex")
         self.assertEqual(self.plugin_calls(), [ONCALL_UPDATE, ONCALL_UPDATE])
         self.assertNotIn("restarts", self.herdr_state())  # 没有归属记录不认领
@@ -3033,7 +3033,7 @@ class OncallPluginTests(InstallTestBase):
                 self.set_plugin(version="0.8.2")
                 self.set_herdr(plugin_list_fail=False, plugin_update_fail=setting == "plugin_update_fail",
                                fail_recheck=setting == "fail_recheck", update_enabled=setting != "update_enabled",
-                               status_version="0.8.2" if setting == "status_version" else "0.8.3")
+                               status_version="0.8.2" if setting == "status_version" else "0.8.4")
                 out = self.install_json("--host", "codex", *self.ws_args(), rc=1)
                 self.assertIn(message, self.step(out, "oncall-plugin")["result"])
                 self.assertFalse(out["ok"])
@@ -3140,7 +3140,7 @@ class OncallPluginTests(InstallTestBase):
         self.assertIn(str(self.tmp / "plugin-root"), step["note"])
         self.assertEqual(self.plugin_calls(), [])
         self.assertEqual(self.drover_env.read_text(), DROVER_ENV)
-        self.set_plugin(version="0.8.3", source="local")
+        self.set_plugin(version="0.8.4", source="local")
         self.assertEqual(self.step(self.install_json("--check"), "oncall-plugin")["level"], "ok")
 
     def test_disabled_only_hints(self) -> None:
@@ -3238,7 +3238,7 @@ class OncallPluginTests(InstallTestBase):
         self.assertTrue(out["oncall"])
         self.assertIn("herdr " + ONCALL_UPDATE, self.step(out, "oncall-plugin")["action"])
         self.assertEqual(self.plugin_calls(), [ONCALL_INSTALL, ONCALL_UPDATE])
-        self.assertEqual(self.herdr_state()["plugins"][0]["version"], "0.8.3")
+        self.assertEqual(self.herdr_state()["plugins"][0]["version"], "0.8.4")
         self.assertEqual(self.drover_env.read_text(), DROVER_ENV)
         self.assertEqual(self.load(self.state)["oncall"], {"installed_by_drover": True, "env": str(self.drover_env)})
         self.assertNotIn("oncall", self.load(self.config))  # 不替用户写选择
@@ -3266,7 +3266,7 @@ class OncallPluginTests(InstallTestBase):
         self.assertTrue(any("飞书配对" in k for k in out["kept"]))
 
         # 用户自己装的插件：drover.env 删，插件不卸
-        self.set_plugin(version="0.8.3", source="github")
+        self.set_plugin(version="0.8.4", source="github")
         self.install_json("--host", "claude", *self.ws_args())
         self.assertFalse(self.load(self.state)["oncall"]["installed_by_drover"])
         before = len([c for c in self.herdr_calls() if c.startswith("plugin uninstall")])
@@ -3390,7 +3390,7 @@ class OncallPluginTests(InstallTestBase):
         self.set_plugin(version="0.8.2")
         self.install_with_new_herdr()
         self.assertEqual(self.plugin_calls(), [ONCALL_UPDATE])
-        self.assertEqual(self.herdr_state()["plugins"][0]["version"], "0.8.3")
+        self.assertEqual(self.herdr_state()["plugins"][0]["version"], "0.8.4")
 
 
 def disp_home(home: Path, p: Path) -> str:
@@ -3567,7 +3567,7 @@ PAIR_URL = "https://example.invalid/pair?user_code=TEST-0001"
 # 假的插件 status 脚本（contract 第 5 节的形状）：飞书配没配看假 herdr 状态文件里的 feishu_paired。
 FAKE_STATUS = '''import json
 state = json.load(open({state!r}))
-print(json.dumps({{"ok": True, "version": "0.8.3", "enabled": True,
+print(json.dumps({{"ok": True, "version": "0.8.4", "enabled": True,
                   "channels": {{"selected": ["feishu"], "telegram": {{"paired": False}},
                                "feishu": {{"paired": bool(state.get("feishu_paired")), "replies_supported": True}}}}}}))
 '''

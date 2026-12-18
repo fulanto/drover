@@ -41,7 +41,7 @@
 
 **装和关**：要就 `python3 ~/.drover/pkg/install.py --oncall`（copy 方式装的再加 `--mode copy`；记在 `config.json`，以后重跑、`drover update` 都照旧；以前装 drover 时已经装上的不用加，照旧保留、照旧更新）。不要了：`python3 ~/.drover/pkg/install.py --no-oncall`（copy 方式装的同样再加 `--mode copy`；同样记住，以后重跑也不装；已经装上的插件不会被卸，要卸就 `herdr plugin uninstall com.codreamer.herdr.oncall`）。
 
-接入后，照常运行 `~/.drover/bin/drover update` 就会把已启用的 GitHub 旧版 [herdr-oncall](https://github.com/fulanto/herdr-oncall) 升到 `stable`，最低 **0.8.3**。这版修正了 Codex 输入框的草稿判断，空框可以接收提醒，有草稿时继续排队。以前单独装过的也算接入，配对保留，卸载 drover 时也会留下你自己装的插件。要让 drover 跳过插件，重跑安装程序时加 `--no-oncall`，见[安装说明](install.md#install-会改哪些地方)。
+接入后，照常运行 `~/.drover/bin/drover update` 就会把已启用的 GitHub 旧版 [herdr-oncall](https://github.com/fulanto/herdr-oncall) 升到 `stable`，最低 **0.8.4**。这版让 Codex 待决卡片跨过 drover 唤醒继续保留，并忽略自动看板消息，避免把尚未回答的问题提前关掉。以前单独装过的也算接入，配对保留，卸载 drover 时也会留下你自己装的插件。要让 drover 跳过插件，重跑安装程序时加 `--no-oncall`，见[安装说明](install.md#install-会改哪些地方)。
 
 ## 接收程序与会话归属
 

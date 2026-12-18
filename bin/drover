@@ -4078,6 +4078,7 @@ ROLLUP_ATTENTION = ("等你决定", "完成", "受阻", "需要换编排者")
 # /clear、重挂 watch 之后就分不清；记到磁盘上，watch --main、board、orch-status 都按它判断。
 MAIN_SEEN_FILE = "main-seen.json"  # 主会话用 drover rollup 读过的那一份：digest、status、规范化后的行、读的时间
 ANSWERED_FILE = "answered.json"  # drover prompt 给编排者发过答复：at、当时 rollup 的 digest
+MAIN_RELAY_FILE = "main-relay.json"  # 主会话读后，按当前会话 transcript 核对真实提问 / 转达正文
 MAIN_WATCH_FILE = "main-watch.json"  # watch --main 报过什么、什么时候报的（去重、到时间再报），重挂不丢
 # watch --main 每一轮写的心跳（pid、at）。它报出一件事就退出，靠主会话处理完再重挂；那一轮卡在选项框上、被打断、没重挂时，
 # 以前没有任何东西发现（真实时间线：一个"等你决定"380 分钟后才被读到）。常驻的看板看到"主会话在处理"不空、心跳停了
@@ -4136,6 +4137,611 @@ def read_rollup(path: Path) -> Optional[dict]:
     lines = rollup_lines(text)
     return {"text": text, "fields": fields, "status": re.sub(r"\s+", "", fields.get("状态") or ""),
             "lines": lines, "digest": lines_digest(lines), "mtime": mtime}
+
+
+_MAIN_RELAY_CONTEXT: Optional[dict] = None
+_MAIN_RELAY_CONTEXT_MTIME: Optional[float] = None
+_MAIN_RELAY_CONTEXT_CHECKED: Optional[float] = None
+
+
+def current_main_relay_context(refresh: bool = False) -> dict:
+    """Resolve the registered main pane to its current Herdr agent session.
+
+    ``main-session.json`` identifies the pane, while Herdr's current
+    ``agent_session.value`` identifies the transcript that is allowed to prove
+    a relay.  The latter is deliberately read on demand so a stale session
+    record cannot validate a newer conversation.  A per-process cache avoids
+    one Herdr call per task in a watch round and is invalidated when the main
+    session record changes.
+    """
+    global _MAIN_RELAY_CONTEXT, _MAIN_RELAY_CONTEXT_MTIME, _MAIN_RELAY_CONTEXT_CHECKED
+    try:
+        mtime = MAIN_SESSION_FILE.stat().st_mtime
+    except OSError:
+        mtime = None
+    now = time.time()
+    if (not refresh and _MAIN_RELAY_CONTEXT is not None and mtime == _MAIN_RELAY_CONTEXT_MTIME
+            and _MAIN_RELAY_CONTEXT_CHECKED is not None and now - _MAIN_RELAY_CONTEXT_CHECKED < 2):
+        return _MAIN_RELAY_CONTEXT
+    record = read_json_dict(MAIN_SESSION_FILE)
+    pane = record.get("pane_id")
+    context: dict = {"pane_id": pane}
+    if pane:
+        with contextlib.suppress(Exception):
+            ok, result = herdr(["agent", "get", pane], timeout=10)
+            agent = result.get("agent") if ok else None
+            session = agent.get("agent_session") if isinstance(agent, dict) else None
+            value = session.get("value") if isinstance(session, dict) else None
+            context["agent_status"] = agent.get("agent_status")
+            if isinstance(value, str) and value:
+                context.update({"session_id": value, "kind": session.get("kind"),
+                                "agent": (session.get("agent") or agent.get("agent") or "").lower()})
+    _MAIN_RELAY_CONTEXT, _MAIN_RELAY_CONTEXT_MTIME, _MAIN_RELAY_CONTEXT_CHECKED = context, mtime, now
+    return context
+
+
+def relay_session_file(context: dict) -> Optional[Path]:
+    """Locate the current Codex or Claude JSONL session without scanning it."""
+    session_id, agent = context.get("session_id"), context.get("agent")
+    if not isinstance(session_id, str) or not session_id:
+        return None
+    if context.get("kind") == "path":
+        path = Path(session_id)
+        return path if path.is_file() else None
+    if not re.fullmatch(r"[\w-]+", session_id):
+        return None
+    if agent == "codex":
+        root = Path(os.environ.get("CODEX_HOME") or HOME / ".codex") / "sessions"
+        ending = re.compile(rf"[-_]{re.escape(session_id)}\.jsonl$")
+        try:
+            days = sorted((p for p in root.glob("*/*/*") if p.is_dir()), reverse=True)
+        except OSError:
+            return None
+        for day in days:
+            with contextlib.suppress(OSError):
+                for path in sorted(day.glob("*.jsonl"), key=lambda p: p.name, reverse=True):
+                    if ending.search(path.name):
+                        return path
+        return None
+    if agent == "claude":
+        root = Path(os.environ.get("CLAUDE_CONFIG_DIR") or os.environ.get("CLAUDE_HOME") or HOME / ".claude") / "projects"
+        with contextlib.suppress(OSError):
+            for path in sorted(root.glob("*/" + session_id + ".jsonl"), key=lambda p: str(p), reverse=True):
+                if path.is_file():
+                    return path
+    return None
+
+
+def relay_read_state(path: Path) -> dict:
+    state = read_json_dict(path / MAIN_RELAY_FILE)
+    if not isinstance(state.get("versions"), dict):
+        state["versions"] = {}
+    if not isinstance(state.get("calls"), dict):
+        state["calls"] = {}
+    return state
+
+
+def relay_write_state(path: Path, state: dict) -> None:
+    """Keep relay state bounded and merge writes from board/watch observers."""
+    lock_path = path / ".main-relay.lock"
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    with flock_file(lock_path, 5) as got:
+        if got is False:
+            return
+        latest = read_json_dict(path / MAIN_RELAY_FILE)
+        latest_versions = latest.get("versions") if isinstance(latest.get("versions"), dict) else {}
+        current_versions = state.get("versions") if isinstance(state.get("versions"), dict) else {}
+        merged = dict(latest_versions)
+        terminal = {"relayed", "answered", "rejected", "skipped"}
+        for digest, current in current_versions.items():
+            previous = merged.get(digest)
+            if not isinstance(previous, dict):
+                merged[digest] = current
+                continue
+            if previous.get("status") in terminal and current.get("status") not in terminal:
+                continue
+            rank = {"read": 1, "supplemented": 1, "queued": 2, "relayed": 3,
+                    "answered": 5, "rejected": 5, "skipped": 5}
+            current_rank = rank.get(current.get("status"), 0)
+            previous_rank = rank.get(previous.get("status"), 0)
+            if current_rank >= previous_rank:
+                merged_version = {**previous, **current}
+            else:
+                merged_version = {**current, **previous}
+            if (current.get("session_id") == previous.get("session_id")
+                    and current.get("path") == previous.get("path")):
+                cursors = [value for value in (current.get("cursor"), previous.get("cursor"))
+                           if isinstance(value, int)]
+                if cursors:
+                    merged_version["cursor"] = max(cursors)
+                calls = {}
+                for source in (previous.get("calls"), current.get("calls")):
+                    if isinstance(source, dict):
+                        calls.update(source)
+                if calls:
+                    merged_version["calls"] = calls
+            merged[digest] = merged_version
+        state["versions"] = merged
+        versions = state.get("versions") or {}
+        if len(versions) > 12:
+            keep = sorted(versions.items(), key=lambda item: float((item[1] or {}).get("read_at") or 0))[-12:]
+            state["versions"] = dict(keep)
+        calls = state.get("calls") or {}
+        if len(calls) > 32:
+            state["calls"] = dict(list(calls.items())[-32:])
+        for version in state["versions"].values():
+            if isinstance(version, dict) and isinstance(version.get("calls"), dict) and len(version["calls"]) > 16:
+                version["calls"] = dict(list(version["calls"].items())[-16:])
+        write_json_atomic(path / MAIN_RELAY_FILE, state)
+
+
+RELAY_TERMINAL = {"relayed", "answered", "rejected", "skipped"}
+RELAY_ACTIONS = {"answer": "answered", "reject": "rejected", "skip": "skipped", "supplement": "supplemented",
+                 "queue": "queued"}
+
+
+def relay_version(task: Optional[dict], roll: Optional[dict]) -> tuple[Optional[dict], Optional[dict]]:
+    if not task or not roll:
+        return None, None
+    state = relay_read_state(Path(task["dir"]))
+    version = state["versions"].get(roll["digest"])
+    return state, version if isinstance(version, dict) else None
+
+
+def relay_action(task: Optional[dict], roll: Optional[dict], action: str, digest: Optional[str] = None) -> dict:
+    """Apply an idempotent action only to the current rollup digest."""
+    if not task or not roll:
+        return {"ok": False, "reason": "找不到当前任务版本"}
+    if digest and digest != roll["digest"]:
+        return {"ok": False, "reason": "版本已变化，拒绝处理旧版行动", "digest": roll["digest"]}
+    state, version = relay_version(task, roll)
+    if state is None or version is None:
+        return {"ok": False, "reason": "当前版本还没有主会话读记录，请先用 drover rollup 读取"}
+    old = version.get("status")
+    if action == "queue" and not roll["status"].startswith("等你决定"):
+        return {"ok": False, "reason": "只有待决事项可以排队", "status": old}
+    if old in RELAY_TERMINAL - {"relayed"}:
+        return {"ok": True, "status": old, "digest": roll["digest"], "changed": False}
+    if old == "relayed" and action == "skip":
+        version.update({"status": "skipped", "action": action, "action_at": time.time(), "was_relayed": True})
+        relay_write_state(Path(task["dir"]), state)
+        return {"ok": True, "status": "skipped", "digest": roll["digest"], "changed": True}
+    if old == "relayed" and action != "answer":
+        return {"ok": True, "status": old, "digest": roll["digest"], "changed": False}
+    if action == "answer" and old != "relayed":
+        return {"ok": False, "reason": "当前版本尚未核对到真实转达，不能记为用户答复", "status": old}
+    status = RELAY_ACTIONS.get(action)
+    if status is None:
+        return {"ok": False, "reason": f"未知待办动作：{action}"}
+    now = time.time()
+    if action == "supplement":
+        if old not in ("read", "queued", "supplemented"):
+            return {"ok": False, "reason": "当前版本不能记录补充", "status": old}
+        version.update({"status": old if old != "supplemented" else "read", "action": action,
+                        "action_at": now, "supplemented_at": now,
+                        "supplement_count": int(version.get("supplement_count") or 0) + 1})
+        relay_write_state(Path(task["dir"]), state)
+        return {"ok": True, "status": status, "digest": roll["digest"], "changed": True}
+    version.update({"status": status, "action": action, "action_at": now})
+    relay_write_state(Path(task["dir"]), state)
+    return {"ok": True, "status": status, "digest": roll["digest"], "changed": True}
+
+
+def relay_request_texts(arguments: Any) -> list[str]:
+    """Extract question titles from request_user_input arguments."""
+    try:
+        data = json.loads(arguments) if isinstance(arguments, str) else arguments
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    out = []
+    questions = data.get("questions")
+    if not isinstance(questions, list):
+        questions = [data]
+    for question in questions:
+        if not isinstance(question, dict):
+            continue
+        for key in ("title", "header"):
+            value = question.get(key)
+            if isinstance(value, str) and value.strip():
+                out.append(value.strip())
+    return out
+
+
+def relay_record_text(record: Any) -> tuple[str, Optional[str], Optional[str]]:
+    """Return (assistant text, function name, call id) for one transcript row."""
+    if not isinstance(record, dict):
+        return "", None, None
+    payload = record.get("payload") if isinstance(record.get("payload"), dict) else record
+    if not isinstance(payload, dict):
+        return "", None, None
+    if payload.get("type") == "function_call":
+        return "", payload.get("name") if isinstance(payload.get("name"), str) else None, payload.get("call_id")
+    if payload.get("type") == "function_call_output":
+        return "", "__output__", payload.get("call_id")
+    if payload.get("type") == "task_complete":
+        text = payload.get("last_agent_message")
+        return (text.strip() if isinstance(text, str) else ""), None, None
+    if record.get("type") == "assistant" and isinstance(record.get("message"), dict):
+        message = record["message"]
+        blocks = message.get("content") if isinstance(message.get("content"), list) else []
+        for block in blocks:
+            if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name") == "request_user_input_async":
+                return "", "request_user_input_async", block.get("id")
+        if message.get("stop_reason") != "end_turn":
+            return "", None, None
+        text = "\n".join(block.get("text", "") for block in blocks
+                          if isinstance(block, dict) and block.get("type") == "text")
+        return text.strip(), None, None
+    if record.get("type") == "user" and isinstance(record.get("message"), dict):
+        blocks = record["message"].get("content") if isinstance(record["message"].get("content"), list) else []
+        for block in blocks:
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                return "", "__output__", block.get("tool_use_id")
+    if payload.get("role") != "assistant":
+        return "", None, None
+    content = payload.get("content")
+    chunks = []
+    if isinstance(content, str):
+        chunks.append(content)
+    elif isinstance(content, list):
+        for item in content:
+            if isinstance(item, str):
+                chunks.append(item)
+            elif isinstance(item, dict) and item.get("type") in ("output_text", "text") and isinstance(item.get("text"), str):
+                chunks.append(item["text"])
+    return "\n".join(chunks), None, None
+
+
+def relay_output_accepted(record: Any) -> bool:
+    if not isinstance(record, dict):
+        return False
+    payload = record.get("payload") if isinstance(record.get("payload"), dict) else record
+    value = payload.get("output") if isinstance(payload, dict) and payload.get("type") == "function_call_output" else None
+    if record.get("type") == "user" and isinstance(record.get("message"), dict):
+        for block in record["message"].get("content", []):
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                value = block.get("content")
+                if isinstance(value, list):
+                    value = "\n".join(item.get("text", "") for item in value if isinstance(item, dict))
+                break
+    if value is None:
+        return False
+    try:
+        value = json.loads(value) if isinstance(value, str) else value
+    except (TypeError, ValueError):
+        return False
+    return isinstance(value, dict) and value.get("accepted") is True
+
+
+def relay_call_arguments(record: dict) -> Any:
+    payload = record.get("payload") if isinstance(record.get("payload"), dict) else record
+    if isinstance(payload, dict) and payload.get("type") == "function_call":
+        return payload.get("arguments")
+    if record.get("type") == "assistant" and isinstance(record.get("message"), dict):
+        for block in record["message"].get("content", []):
+            if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name") == "request_user_input_async":
+                return block.get("input")
+    return None
+
+
+def relay_terms(task: Optional[dict], roll: Optional[dict]) -> list[str]:
+    """Return exact, task-specific labels used by the relay convention."""
+    values = []
+    if roll:
+        values.append(roll.get("fields", {}).get("标题"))
+    if task:
+        values.append(task.get("slug"))
+        directory = task.get("dir")
+        if directory:
+            with contextlib.suppress(OSError):
+                request = Path(directory) / "request.md"
+                title = REQUEST_TITLE_RE.search(request.read_text(errors="replace"))
+                if title:
+                    values.append(title.group(1))
+    out = []
+    for value in values:
+        if isinstance(value, str):
+            value = re.sub(r"\s+", " ", value).strip(" -：:")
+            if value and value not in out:
+                out.append(value)
+    return out
+
+
+def relay_identity(task: dict, roll: dict) -> dict:
+    """Persist the exact labels for one rollup version before transcript scanning."""
+    labels = relay_terms(task, roll)
+    targets = [line for line in roll.get("lines", []) if line.startswith(("目标：", "目标:"))]
+    intents = []
+    section_lines = rollup_section(roll.get("lines", []), "需要你决定")
+    for line in section_lines:
+        # dispatch.md names a decision on its own Markdown-bold line.  Only
+        # that line is an identity marker.  The explanatory fields below it
+        # are content and must never become matching terms.
+        match = re.match(r"^\s*(?:[-*]\s*)?\*\*(.+?)\*\*\s*$", line)
+        if match:
+            value = re.sub(r"\s+", " ", match.group(1)).strip()
+            if value and value not in labels and value not in intents:
+                intents.append(value)
+    if not intents:
+        structural = ("来由", "是什么", "你要定的就是", "选项", "建议", "答法")
+        for line in section_lines:
+            value = re.sub(r"^[-*]\s*", "", line).strip()
+            if value and not value.startswith(structural) and value not in labels:
+                intents.append(value)
+    return {"labels": labels, "targets": targets, "intents": intents}
+
+
+def relay_question_matches(title: str, task: dict, roll: dict) -> bool:
+    """Match one real question to its task without accepting a substring or a footnote."""
+    value = re.sub(r"\s+", " ", title).strip()
+    identity = relay_identity(task, roll)
+    for label in identity["labels"]:
+        if value == label:
+            return relay_label_is_unambiguous(task, roll, label) and not identity["intents"]
+        if value.startswith(f"{label}等你决定") or value.startswith(f"{label}：") or value.startswith(f"{label}:"):
+            suffix = value[len(label):]
+            return relay_label_is_unambiguous(task, roll, label) and (
+                not identity["intents"] or any(intent in suffix for intent in identity["intents"]))
+    return False
+
+
+def relay_label_is_unambiguous(task: dict, roll: dict, label: str) -> bool:
+    """Only legacy title matching is allowed when no explicit version marker exists."""
+    identity = relay_identity(task, roll)
+    if label not in identity["labels"]:
+        return False
+    matches = 0
+    for other in top_orch_tasks():
+        other_roll = read_rollup(other["dir"] / "rollup.md")
+        if other_roll and label in relay_terms(other, other_roll):
+            matches += 1
+            if matches > 1:
+                return False
+    return True
+
+
+def relay_target_is_unambiguous(task: dict, roll: dict, target: str) -> bool:
+    """Do not use a shared goal line to prove two different task versions."""
+    matches = 0
+    for other in top_orch_tasks():
+        other_roll = read_rollup(other["dir"] / "rollup.md")
+        if other_roll and target in relay_identity(other, other_roll)["targets"]:
+            matches += 1
+            if matches > 1:
+                return False
+    return True
+
+
+def relay_body_evidence(text: str, task: Optional[dict], roll: Optional[dict]) -> Optional[str]:
+    if not task or not roll:
+        return None
+    body = text.strip()
+    if not body.startswith("【转达】"):
+        return None
+    first = body.splitlines()[0].strip()
+    if re.match(r"^【转达】(?:另有|其他在等你的|其他在等)", first):
+        return None
+    identity = relay_identity(task, roll)
+    header = first[len("【转达】"):].strip()
+    if roll["status"].startswith("等你决定"):
+        label = header.split("等你决定", 1)[0].strip()
+        if label not in identity["labels"] or not relay_label_is_unambiguous(task, roll, label):
+            return None
+        return first if not identity["intents"] or any(intent in header[len(label):] for intent in identity["intents"]) else None
+    for line in body.splitlines():
+        candidate = line.strip()
+        if candidate.startswith("【转达】"):
+            candidate = candidate[len("【转达】"):].strip()
+        if candidate.startswith(("目标：", "目标:")) and candidate in identity["targets"]:
+            if relay_target_is_unambiguous(task, roll, candidate):
+                return candidate
+    return None
+
+
+def relay_observe(task: Optional[dict], roll: Optional[dict]) -> dict:
+    """Observe only new lines in the current main session transcript.
+
+    The cursor is created when the main session reads a rollup.  Consequently
+    old evidence, a prior session, and a later rollup digest cannot validate
+    this version.  Platform acknowledgements and send-main results never enter
+    this function.
+    """
+    if not task or not roll:
+        return {}
+    directory = Path(task["dir"])
+    state = relay_read_state(directory)
+    version = state["versions"].get(roll["digest"])
+    if not isinstance(version, dict):
+        return {}
+    if version.get("status") == "relayed":
+        return version
+    context = current_main_relay_context()
+    path = relay_session_file(context)
+    if not path:
+        return version
+    if version.get("path") is None and version.get("session_id") == context.get("session_id"):
+        with contextlib.suppress(OSError):
+            version.update({"path": str(path), "cursor": path.stat().st_size})
+            relay_write_state(directory, state)
+        return version
+    if version.get("path") != str(path) or version.get("session_id") != context.get("session_id"):
+        # A session was unavailable or changed after the rollup was read.
+        # Bind the new session at its present end, never replaying old evidence
+        # and never carrying calls or a cursor across sessions.
+        with contextlib.suppress(OSError):
+            version.update({"session_id": context.get("session_id"), "path": str(path),
+                            "cursor": path.stat().st_size, "calls": {}})
+            relay_write_state(directory, state)
+        return version
+    try:
+        size = path.stat().st_size
+        cursor = int(version.get("cursor") or 0)
+        if cursor > size:
+            cursor = 0
+        with path.open("rb") as fh:
+            fh.seek(cursor)
+            raw = fh.read()
+        lines = raw.splitlines(keepends=True)
+    except (OSError, ValueError):
+        return version
+    consumed = 0
+    changed = False
+    calls = version.setdefault("calls", {})
+    for line in lines:
+        if not line.endswith((b"\n", b"\r")):
+            break
+        consumed += len(line)
+        try:
+            record = json.loads(line.decode(errors="replace"))
+        except ValueError:
+            continue
+        text, kind, call_id = relay_record_text(record)
+        if kind in ("request_user_input_async", "request_user_input") and call_id:
+            titles = relay_request_texts(relay_call_arguments(record))
+            matching = [title for title in titles if relay_question_matches(title, task, roll)]
+            if matching:
+                calls[str(call_id)] = {"titles": matching, "at": time.time()}
+                changed = True
+        elif kind == "__output__" and call_id and relay_output_accepted(record):
+            call = calls.get(str(call_id)) or {}
+            for title in call.get("titles", []):
+                if relay_question_matches(title, task, roll):
+                    version.update({"status": "relayed", "kind": "question", "evidence": title,
+                                    "evidence_at": time.time(), "relayed_at": time.time(),
+                                    "call_id": str(call_id)})
+                    changed = True
+                    break
+        elif text:
+            evidence = relay_body_evidence(text, task, roll)
+            if evidence is None:
+                continue
+            version.update({"status": "relayed", "kind": "body", "evidence": evidence[:400],
+                            "evidence_at": time.time(), "relayed_at": time.time()})
+            changed = True
+    version["cursor"] = cursor + consumed
+    if consumed or changed:
+        relay_write_state(directory, state)
+    return version
+
+
+def relay_mark_read(task: Optional[dict], roll: dict) -> None:
+    """Record a read cursor; reading alone never becomes a relay."""
+    if not task:
+        return
+    directory = Path(task["dir"])
+    relay_observe(task, roll)
+    context = current_main_relay_context(refresh=True)
+    path = relay_session_file(context)
+    cursor = 0
+    path_text = None
+    if path:
+        with contextlib.suppress(OSError):
+            cursor = path.stat().st_size
+            path_text = str(path)
+    state = relay_read_state(directory)
+    old = state["versions"].get(roll["digest"]) or {}
+    identity = relay_identity(task, roll)
+    same_session = (old.get("session_id") == context.get("session_id")
+                    and old.get("path") == path_text)
+    if old and not same_session:
+        cursor = path.stat().st_size if path else 0
+        old["calls"] = {}
+    old.update({"digest": roll["digest"], "read_at": old.get("read_at") or time.time(),
+                "arrived_at": old.get("arrived_at") or roll["mtime"],
+                "cursor": old.get("cursor", cursor) if same_session else cursor,
+                "session_id": context.get("session_id"),
+                "path": path_text, "status": old.get("status") or "read",
+                "identity": identity, "calls": old.get("calls") or {}})
+    state["versions"][roll["digest"]] = old
+    relay_write_state(directory, state)
+
+
+def relay_task_for_dir(directory: Path) -> dict:
+    meta = read_json_dict(directory / "orch.json")
+    return {"dir": directory, "slug": meta.get("slug") or directory.name, "name": meta.get("name"),
+            "kind": meta.get("kind")}
+
+
+def relay_pending(task: Optional[dict], roll: Optional[dict], idle_only: bool = False) -> bool:
+    """Whether a read attention version still lacks transcript evidence."""
+    if not task or not roll or not roll["status"].startswith(ROLLUP_ATTENTION):
+        return False
+    _, version = relay_version(task, roll)
+    context = current_main_relay_context()
+    if not context.get("session_id"):
+        # A completed Codex rollup with no registered transcript must stay in
+        # wrapup until a real session can prove the relay.  Decision rollups
+        # remain quiet because there is no safe transcript to inspect.
+        seen = read_json_dict(Path(task["dir"]) / MAIN_SEEN_FILE)
+        read_current = seen.get("digest") == roll["digest"]
+        return (task.get("kind") == "codex" and roll["status"].startswith("完成") and read_current
+                and (not version or version.get("status") in ("read", "queued", "supplemented")))
+    if not version:
+        return False
+    if idle_only and context.get("agent_status") in ("working", "blocked"):
+        return False
+    version = relay_observe(task, roll)
+    return version.get("status") in ("read", "supplemented")
+
+
+def relay_item(task: dict, roll: dict, version: dict, unread: bool = False) -> dict:
+    return {"slug": task["slug"], "name": task["name"], "status": roll["status"],
+            "relay_status": version.get("status"), "digest": roll["digest"], "unread": unread,
+            "title": task_title(task, roll), "read_at": version.get("read_at") or roll["mtime"],
+            "arrived_at": version.get("arrived_at") or roll["mtime"]}
+
+
+def relay_next() -> dict:
+    """Return the one global item the main session may act on now.
+
+    Watch only wakes the session. This command owns the one-decision queue and
+    returns metadata, never another task's question text.
+    """
+    candidates = []
+    awaiting_decisions = set()
+    context = current_main_relay_context()
+    agents = {item.get("name"): item for item in (list_agents() or []) if isinstance(item, dict)}
+    for task in top_orch_tasks():
+        roll = read_rollup(task["dir"] / "rollup.md")
+        if roll is None or not roll["status"].startswith(ROLLUP_ATTENTION):
+            continue
+        status = "unknown"
+        if roll["status"].startswith("完成"):
+            status = (agents.get(task["name"]) or {}).get("agent_status") or "gone"
+        if closed_after_done(task["dir"], roll, status):
+            continue
+        unread, _ = rollup_flags(task["dir"], roll)
+        _, version = relay_version(task, roll)
+        if version and context.get("session_id") and version.get("status") in ("read", "queued", "supplemented", "relayed"):
+            version = relay_observe(task, roll)
+        if version and version.get("status") == "relayed" and roll["status"].startswith("等你决定"):
+            awaiting_decisions.add(roll["digest"])
+        if not unread and not version:
+            continue
+        effective = (version or {}).get("status") if version else "unread"
+        if effective == "supplemented":
+            effective = "read"
+        if effective not in ("read", "queued", "unread"):
+            continue
+        candidates.append((task, roll, version or {"status": "unread", "arrived_at": roll["mtime"]},
+                           unread or not version, effective))
+    pending = []
+    for task, roll, version, unread, effective in candidates:
+        if awaiting_decisions and (effective == "queued" or roll["status"].startswith("等你决定")):
+            continue
+        priority = 0 if roll["status"].startswith("受阻") else 1 if roll["status"].startswith("等你决定") else 2
+        arrived = float(version.get("arrived_at") or version.get("read_at") or roll["mtime"])
+        pending.append((priority, arrived, task["slug"], relay_item(task, roll, version, unread)))
+    pending.sort(key=lambda row: row[:3])
+    candidates = pending
+    current = candidates[0][-1] if candidates else None
+    return {"current": current, "remaining": max(0, len(candidates) - 1),
+            "receipt": "当前待处理项已列出" if current else "没有待处理事项，本轮结束"}
 
 
 def clock(t: float, fmt: str = "%m-%d %H:%M:%S") -> str:
@@ -4233,12 +4839,12 @@ def rollup_wrapup(roll: Optional[dict]) -> tuple[bool, Optional[str], bool]:
     return (True, None, False) if roll and roll["status"].startswith("完成") else (False, "还没完成", False)
 
 
-def task_wrapup(roll: Optional[dict], unread: bool) -> tuple[bool, Optional[str]]:
+def task_wrapup(roll: Optional[dict], unread: bool, unrelayed: bool = False) -> tuple[bool, Optional[str]]:
     """看板的收尾格、一键收尾名单（wrapup_ready）用的 (能不能收尾, 不能的原因)：编排者在 rollup 里说可以（rollup_wrapup），而且
     主会话读过这一版。还没审、没转达的结论不能被一句"全部收尾"收掉（会删掉用户还没看到结论的任务的 worktree），原因写
     WRAPUP_UNREAD_REASON；编排者自己写了先别的照它的原因。"""
     can, hold, _ = rollup_wrapup(roll)
-    return (False, WRAPUP_UNREAD_REASON) if can and unread else (can, hold)
+    return (False, WRAPUP_UNREAD_REASON) if can and (unread or unrelayed) else (can, hold)
 
 
 def rollup_flags(slug_dir: Path, roll: Optional[dict]) -> tuple[bool, Optional[float]]:
@@ -4261,7 +4867,9 @@ def closed_after_done(d: Path, roll: Optional[dict], agent_status: str) -> bool:
     都没有时间线，有时间线的完成任务都读过，不这样升级后它们会一起翻出来。"""
     if agent_status != "gone" or roll is None or not roll["status"].startswith("完成"):
         return False
-    return not rollup_flags(d, roll)[0] or not (d / TIMELINE_FILE).exists()
+    unread = rollup_flags(d, roll)[0]
+    unrelayed = relay_pending(relay_task_for_dir(d), roll)
+    return not unread and not unrelayed or not (d / TIMELINE_FILE).exists()
 
 
 def write_json_atomic(path: Path, obj: dict) -> None:
@@ -5140,7 +5748,7 @@ def cmd_start(a: argparse.Namespace) -> int:
 
 # 和 install.py 一致（tests/test_install.py 断言两边相同）：插件 id、带按角色通知的最低版本、drover 写给插件的 drover.env。
 ONCALL_PLUGIN_ID = "com.codreamer.herdr.oncall"
-ONCALL_MIN_VERSION = "0.8.3"
+ONCALL_MIN_VERSION = "0.8.4"
 ONCALL_ENV_NAME = "drover.env"
 ONCALL_ENV_TEXT = """\
 # 由 drover 的 install.py 写入：重装时整份覆盖，卸载时删除。
@@ -5242,7 +5850,7 @@ def oncall_hints(plugin: dict, view: dict, status: Optional[dict]) -> list:
     hints = []
     source = (plugin.get("source") or {}).get("kind")
     if not view["plugin"]["version_ok"]:
-        hints.append(f"插件版本 {plugin.get('version')} 低于 {ONCALL_MIN_VERSION}，可能误判 Codex 输入框里的草稿。" +
+        hints.append(f"插件版本 {plugin.get('version')} 低于 {ONCALL_MIN_VERSION}，可能把看板自动提醒误当成用户对 Codex 提问的答复。" +
                      (f"本地链接的插件，到 {plugin.get('plugin_root')} 里 git pull" if source == "local"
                       else f"启用插件并接入 oncall 后运行 {UPDATE_CMD} 更新"))
     if plugin.get("enabled") is False:
@@ -5485,7 +6093,30 @@ def send_prompt(name: str, text: str, timeout_ms: int) -> dict:
             "status": agent_status(name), "hint": PROMPT_HINTS.get(code, "先 herdr agent read 看屏幕再决定。")}
 
 
+def relay_prompt_preflight(task: Optional[dict], roll: Optional[dict], purpose: str, digest: Optional[str]) -> dict:
+    """Validate a main-session relay action before the worker receives it."""
+    if not task or not roll:
+        return {"ok": False, "reason": "找不到当前任务版本，请先读 rollup"}
+    if purpose in ("answer", "reject") and not digest:
+        return {"ok": False, "reason": "答复或打回必须带当前版本 digest"}
+    version = relay_observe(task, roll)
+    status = version.get("status")
+    if digest and digest != roll["digest"]:
+        return {"ok": False, "reason": "版本已变化，拒绝处理旧版行动", "digest": roll["digest"]}
+    if purpose == "answer" and status != "relayed":
+        return {"ok": False, "reason": "当前版本尚未核对到真实转达，不能记为用户答复", "status": status}
+    if purpose == "reject" and status in ("relayed", "answered", "rejected", "skipped"):
+        return {"ok": False, "reason": "当前版本已转达或已处理，不能重复打回", "status": status}
+    if purpose == "supplement" and status not in ("read", "queued", "supplemented"):
+        return {"ok": False, "reason": "当前版本不能记录补充", "status": status}
+    return {"ok": True, "status": status, "digest": roll["digest"]}
+
+
 def cmd_prompt(a: argparse.Namespace) -> dict:
+    purpose_arg = getattr(a, "purpose", None)
+    legacy_mode = purpose_arg is None
+    purpose = purpose_arg or "answer"
+    digest = getattr(a, "digest", None)
     if a.text is not None:
         text, source = a.text, "--text"
     else:
@@ -5498,11 +6129,67 @@ def cmd_prompt(a: argparse.Namespace) -> dict:
     if a.dry_run:
         return {"ok": True, "dry_run": True,
                 "planned": [prompt_plan(a.name, f"<{source} 的内容，{len(text)} 字符>", a.timeout)]}
+    task_meta = latest_orch_metas().get(a.name)
+    task = relay_task_for_dir(task_meta["dir"]) if task_meta else None
+    roll = read_rollup(task["dir"] / "rollup.md") if task else None
+    is_main = main_caller()[0] if not legacy_mode and task else False
+    preflight = {"ok": True}
+    if not legacy_mode and is_main:
+        preflight = relay_prompt_preflight(task, roll, purpose, digest)
+        if not preflight.get("ok"):
+            return {"ok": False, "purpose": purpose, "relay_action": preflight}
     warning = unread_warning(a.name)
     sent = deliver(a.name, text, a.timeout)
     if sent["ok"]:
-        record_answered(a.name, text)
-    return {**sent, **({"warning": warning} if warning else {})}
+        relay_allowed = legacy_mode or is_main
+        if purpose == "answer":
+            action = (relay_action(task, roll, "answer", digest)
+                      if relay_allowed else {"ok": False, "reason": "非主会话只发送消息，不更新主会话转达状态"})
+            legacy_answer = ((legacy_mode or (task_meta and task_meta["meta"].get("kind") == "claude" and not digest))
+                             and action.get("reason", "").startswith("当前版本还没有主会话读记录"))
+            if (action.get("ok") or legacy_answer) and task_meta and not task_meta["meta"].get("parent"):
+                record_answered(a.name, text)
+        elif purpose == "reject":
+            action = (relay_action(task, roll, "reject", digest)
+                      if relay_allowed else {"ok": False, "reason": "非主会话只发送消息，不更新主会话转达状态"})
+        else:
+            action = (relay_action(task, roll, "supplement", digest)
+                      if relay_allowed else {"ok": False, "reason": "非主会话只发送消息，不更新主会话转达状态"})
+        result = {**sent, "purpose": purpose, "relay_action": action}
+        if not legacy_mode and is_main:
+            result["next"] = relay_next()
+        if warning:
+            result["warning"] = warning
+        return result
+    return {**sent, "purpose": purpose, **({"warning": warning} if warning else {})}
+
+
+def relay_target(args: argparse.Namespace) -> tuple[Optional[dict], Optional[dict]]:
+    if args.name:
+        found = latest_orch_metas().get(args.name)
+        directory = found["dir"] if found else None
+    else:
+        directory = STATE_HOME / args.slug if args.slug else None
+    if directory is None or not directory.is_dir():
+        return None, None
+    task = relay_task_for_dir(directory)
+    return task, read_rollup(directory / "rollup.md")
+
+
+def cmd_relay(a: argparse.Namespace) -> dict:
+    is_main, why = main_caller()
+    if not is_main:
+        raise DroverError(f"relay 只给主会话用：{why}")
+    if a.relay_action == "next":
+        return {"ok": True, **relay_next()}
+    task, roll = relay_target(a)
+    if not task or not roll:
+        raise DroverError("找不到当前任务或 rollup")
+    action = "queue" if a.relay_action == "queue" else "skip"
+    result = relay_action(task, roll, action, a.digest)
+    if not result.get("ok"):
+        return {"ok": False, "relay_action": result, "next": relay_next()}
+    return {"ok": True, "relay_action": result, "next": relay_next()}
 
 
 def unread_warning(name: str) -> Optional[str]:
@@ -6714,7 +7401,12 @@ def main_watch_task(task: dict, agent: Optional[dict], cache: dict, idle_seconds
     elif now - since >= idle_seconds and state.get("stalled_since") != since:
         events.append(f"stalled({int((now - since) // 60)}m)")
         state["stalled_since"] = since
-    if rollup_flags(d, roll)[0] and main_repeat_due(state, "rollup_emitted", "rollup_emitted_at", roll["digest"], now):
+    unread = rollup_flags(d, roll)[0]
+    if unread and main_repeat_due(state, "rollup_emitted", "rollup_emitted_at", roll["digest"], now):
+        events.append(f"rollup:{roll['status']}")
+    elif relay_pending(task, roll, idle_only=True) and main_repeat_due(state, "relay_emitted", "relay_emitted_at", roll["digest"], now):
+        # Keep the existing outer event prefix.  This is a recovery reminder
+        # for a read-but-unproven relay, not evidence that a relay happened.
         events.append(f"rollup:{roll['status']}")
     if state != before:
         write_json_atomic(path, state)
@@ -6791,9 +7483,17 @@ def watch_main(a: argparse.Namespace) -> int:
             # 名字位置写 drover：是 drover 自己的事，不是哪个编排者的
             lines = [f"drover {event}" for event in restarted + drover_main_events(now)]
             # 每轮重新找编排者：watch 起来之后 orch-start 的新任务、resume 换上的编排者都能跟上，不用重挂。
-            for task in top_orch_tasks(a.agents):
-                lines += [f"{task['name']} {event}"
-                          for event in main_watch_task(task, by_name.get(task["name"]), cache, idle_seconds, now)]
+            def watch_priority(task: dict) -> tuple:
+                agent = by_name.get(task["name"])
+                if agent and agent.get("agent_status") in ("blocked", "api-error"):
+                    return 0, task["slug"]
+                roll = read_rollup(task["dir"] / "rollup.md")
+                status = roll["status"] if roll else ""
+                priority = 1 if status.startswith("受阻") else 2 if status.startswith("等你决定") else 3 if status.startswith("完成") else 4
+                return priority, task["slug"]
+            for task in sorted(top_orch_tasks(a.agents), key=watch_priority):
+                task_events = main_watch_task(task, by_name.get(task["name"]), cache, idle_seconds, now)
+                lines += [f"{task['name']} {event}" for event in task_events]
             lines = [f"EVENT {line} @{time.strftime('%H:%M:%S')}" for line in lines]
             held = main_wake_pending()
             if a.wake:
@@ -7182,11 +7882,16 @@ def board_row(task: dict, agent: Optional[dict], roll: Optional[dict], screen_st
     agent_status = agent.get("agent_status", "unknown") if agent else "gone"
     shown = screen_status or agent_status
     unread, answered_at = rollup_flags(d, roll)
+    unrelayed = relay_pending(task, roll)
     stalled = stall_since(d, info)
     reasons = []
     if unread:
         reasons.append(board_reason("unread", f"新的{status}（未读，{ago(now - roll['mtime'], '写的')}）",
                                     roll["mtime"], "rollup"))
+    if unrelayed:
+        relay_at = as_float((relay_read_state(d).get("versions", {}).get(roll["digest"]) or {}).get("read_at"))
+        reasons.append(board_reason("unrelayed", f"已读但未实际转达（{ago(now - (relay_at or roll['mtime']), '读的')}）",
+                                    relay_at or roll["mtime"], "main-relay"))
     if shown == "blocked":
         reasons.append(board_reason("blocked", held_for("卡在确认框", since, now), since, "agent-state"))
     if shown == "api-error":
@@ -7213,7 +7918,7 @@ def board_row(task: dict, agent: Optional[dict], roll: Optional[dict], screen_st
         if answered:
             reasons.append(board_reason("answered", BOARD_ANSWERED, answered_at, "answered"))
     reason = "、".join(r["text"] for r in reasons) or None
-    can_wrapup, hold = task_wrapup(roll, unread)
+    can_wrapup, hold = task_wrapup(roll, unread, unrelayed)
     state, state_since = info["state"], info["since"]
     end = state_since if state == "完成" else now  # 总耗时：完成的算到这一段完成开始
     clicked_at = as_float(read_json_dict(d / WRAPUP_CLICKED_FILE).get("at"))
@@ -8489,6 +9194,12 @@ def cmd_rollup(a: argparse.Namespace) -> int:
     is_main, why = main_caller()
     if not is_main:
         head.insert(0, f"# 不是主会话（{why}），没记已读；下面是和主会话上次读的比")
+    if getattr(a, "with_digest", False) and is_main:
+        # This opt-in line is for the main session to bind a later relay
+        # action to the exact rollup it just read.  The default human output
+        # remains byte-for-byte unchanged, and the marker is never part of
+        # the rollup body sent to the user.
+        head.append(f"# 本版 digest（内部）：{roll['digest']}")
     text = roll["text"]
     sys.stdout.write("\n".join(head) + "\n\n" + text + ("" if text.endswith("\n") else "\n"))
     sys.stdout.flush()
@@ -8496,6 +9207,7 @@ def cmd_rollup(a: argparse.Namespace) -> int:
         return 0
     write_json_atomic(d / MAIN_SEEN_FILE, {"digest": roll["digest"], "status": roll["status"], "lines": roll["lines"],
                                            "read_at": time.time(), "rollup_mtime": roll["mtime"]})
+    relay_mark_read(relay_task_for_dir(d), roll)
     if seen.get("digest") != roll["digest"]:  # 时间线：主会话读到这一版（同一版重读不记），统计主会话读晚了多久
         timeline_note(d, "main-read", "rollup", status=roll["status"], rollup_mtime=round(roll["mtime"], 3))
     return 0
@@ -15582,10 +16294,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--send", action="store_true", help="生成后立刻发给 agent（和 prompt 一样，看到它开工就返回）")
     p.add_argument("--dry-run", action="store_true", help="只输出生成的 prompt，不写文件、不发送")
 
-    p = sub.add_parser("prompt", help="从文件或 --text 读取 prompt 发给 agent；发给编排者成功后记一份 answered.json（看板用）",
+    p = sub.add_parser("prompt", help="从文件或 --text 读取 prompt 发给 agent；按 --purpose 记录补充、答复或打回",
                        description="发给 agent，看到它开工（working）或停下就返回。name 是编排者（对得上某个 ~/.drover/*/orch.json "
                                    f"的 name，多条取最新的）时，发送成功后写 ~/.drover/<slug>/{ANSWERED_FILE}（发送时间、当时 rollup 的 "
-                                   "digest）：看板据此把\"等你决定、已转答复\"的任务算成编排者在做；同时在任务的时间线"
+                                   "digest）：只有 --purpose answer 且本版已核对真实转达时才写 answered.json；同时在任务的时间线"
                                    f"（{TIMELINE_FILE}）记一条 answered（带开头 {PROMPT_HEAD_CHARS} 个字），内容以\"收尾\"开头的再记一条"
                                    " wrapup-sent；发给 worker 不写。发给顶层编排者时，它的 rollup 在主会话上次读之后又改过（未读），"
                                    "照发，返回里多一个 warning：先读新版本、确认答复对的是哪一版。")
@@ -15596,7 +16308,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--timeout", type=int, default=PROMPT_TIMEOUT_MS,
                    help=f"最多等多少毫秒，默认 {PROMPT_TIMEOUT_MS}：看到 agent 开工（working）或停下（idle / done / blocked）"
                         "就返回，正常 1 秒内；只有 herdr 迟迟报不出新状态时才等满。之后交给 watch")
+    p.add_argument("--purpose", choices=("supplement", "answer", "reject"), default=None,
+                   help="这次给编排者的消息用途：补充、真实答复、打回。不传保留旧命令的收尾/worker 兼容路径")
+    p.add_argument("--digest", help="主会话已读的内部版本关联，只在本地核对，不显示给用户")
     p.add_argument("--dry-run", action="store_true", help="只显示要执行的命令")
+
+    p = sub.add_parser("relay", help="主会话按当前版本处理读过的全局待办")
+    actions = p.add_mutually_exclusive_group(required=True)
+    actions.add_argument("--next", dest="relay_action", action="store_const", const="next",
+                         help="列出当前应处理的一项和剩余数量")
+    actions.add_argument("--queue", dest="relay_action", action="store_const", const="queue",
+                         help="把当前版本排到本轮后面")
+    actions.add_argument("--skip", dest="relay_action", action="store_const", const="skip",
+                         help="跳过当前版本，本轮不再外发")
+    p.add_argument("--slug", help="任务代号")
+    p.add_argument("--name", help="编排者名")
+    p.add_argument("--digest", help="当前已读版本的内部关联")
 
     p = sub.add_parser("watch", help="轮询 agent 状态，变化时输出 EVENT 行；--main 是主会话专用的（只报要处理的事）",
                        description=WATCH_DESCRIPTION, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -15645,6 +16372,8 @@ def build_parser() -> argparse.ArgumentParser:
     which.add_argument("--slug", help="任务 slug（读 ~/.drover/<slug>/rollup.md）")
     which.add_argument("--name", help="编排者名（watch --main 的 EVENT 行里的名字）：按 orch.json 的 name 找任务，"
                                       "多条取 orch.json 修改时间最新的")
+    p.add_argument("--with-digest", action="store_true",
+                   help="主会话专用：在本次 rollup 原文前附本版内部 digest，供后续 prompt/relay 核对；默认不输出")
 
     p = sub.add_parser("board", help="任务看板：一行一个任务，按等你 / 进行中 / 完成分组，每组一张表，每次现场生成",
                        description=BOARD_DESCRIPTION, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -16021,6 +16750,7 @@ HANDLERS = {
     "oncall": cmd_oncall,
     "brief": cmd_brief,
     "prompt": cmd_prompt,
+    "relay": cmd_relay,
     "accept": cmd_accept,
     "review": cmd_review,
     "collect": cmd_collect,
@@ -16045,6 +16775,13 @@ def usage_problem(a: argparse.Namespace) -> Optional[str]:
             return "--wake 只给 watch --main 用"
         if not a.main and not a.agents:
             return "watch 要写 agent 名（只有 --main 时可以不写）"
+    if a.command == "relay":
+        if a.relay_action == "next" and (a.slug or a.name or a.digest):
+            return "relay --next 不需要任务或版本参数"
+        if a.relay_action in ("queue", "skip") and not (a.slug or a.name):
+            return "relay --queue / --skip 要配 --slug 或 --name"
+        if a.name and a.slug:
+            return "relay --slug 和 --name 二选一"
     if a.command == "board":
         if a.excepts and not a.pending:
             return "--except 只给 board --pending 用"

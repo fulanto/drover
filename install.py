@@ -153,7 +153,7 @@ PROMPT_HOOK_TIMEOUT = 10  # 秒
 ONCALL_PLUGIN_ID = "com.codreamer.herdr.oncall"
 ONCALL_REPO = "fulanto/herdr-oncall"
 ONCALL_REF = "stable"
-ONCALL_MIN_VERSION = "0.8.3"  # 修正 Codex 输入框的草稿判断
+ONCALL_MIN_VERSION = "0.8.4"  # 保持 Codex 待决卡片跨 drover 唤醒，自动看板消息不关闭它
 ONCALL_LEGACY_IDS = ["oncall", "oncall.telegram", "fulanto.oncall"]
 ONCALL_ENV_NAME = "drover.env"
 ONCALL_ENV_TEXT = """\
@@ -2848,7 +2848,7 @@ def plan_oncall_version(ctx: Ctx, plugin: dict, desc: str, status: dict, legacy_
         if kind != "github":
             hint = f"到 {disp(plugin.get('plugin_root') or '')} 里 git pull" if kind == "local" else "请核实安装来源"
             return Step(*ONCALL_PLUGIN_STEP, desc, action="不动（只更新 GitHub 安装）", level="warn",
-                        note="；".join(filter(None, [f"旧版可能误判 Codex 输入框里的草稿，{hint}", legacy_note])))
+                        note="；".join(filter(None, [f"旧版可能把看板自动提醒误当成用户对 Codex 提问的答复，{hint}", legacy_note])))
         args = oncall_update_args(source)
         return Step(*ONCALL_PLUGIN_STEP, desc, level="warn", note=legacy_note, action=f"执行 {herdr_plugin_cmd(*args)}",
                     run=lambda: update_oncall(ctx, args, status))

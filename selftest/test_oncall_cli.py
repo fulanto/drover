@@ -41,7 +41,7 @@ PAIRED_STDOUT = "feishu: already paired · app cli_fake · open_id ou_" + "alrea
 
 def contract_status(**over) -> dict:
     status = {
-        "ok": True, "version": "0.8.3", "enabled": True,
+        "ok": True, "version": "0.8.4", "enabled": True,
         "channels": {"selected": ["feishu"], "feishu": {"paired": True, "replies_supported": True},
                      "telegram": {"paired": False}},
         "node": {"version": "22.11.0"}, "poller": {"alive": True}, "panel": "ready",
@@ -67,7 +67,7 @@ class OncallCliTests(DroverTestCase):
         # 插件自己的 .env（飞书配对的密钥在这里）：drover 不能读它，输出里不能出现里面的值
         (self.config_dir / ".env").write_text(f"CHANNEL=feishu\nFEISHU_APP_SECRET={ENV_SECRET}\n")
         self.d = self.load_drover()  # 只用它的常量（ONCALL_ENV_TEXT 等）
-        self.set_plugin(version="0.8.3", source="github", status=contract_status())
+        self.set_plugin(version="0.8.4", source="github", status=contract_status())
         self.set_main(registered=True)
 
     def drover(self, *args: str, rc=0):
@@ -204,7 +204,7 @@ class OncallCliTests(DroverTestCase):
         paired = contract_status()
         status = contract_status()
         status["channels"]["feishu"]["paired"] = False
-        self.set_plugin(version="0.8.3", source="github", status=status)
+        self.set_plugin(version="0.8.4", source="github", status=status)
         (self.root / "status-paired.json").write_text(json.dumps(paired) + "\n")
         out = self.drover_json("oncall", "pair", "--wait", "10")
         self.assertEqual((out["ok"], out["paired"], out["link"]), (True, True, PAIR_URL))
@@ -218,7 +218,7 @@ class OncallCliTests(DroverTestCase):
         self.set_action_stdout(pair_feishu=PAIR_STDOUT)
         status = contract_status()
         status["channels"]["feishu"]["paired"] = False
-        self.set_plugin(version="0.8.3", source="github", status=status)
+        self.set_plugin(version="0.8.4", source="github", status=status)
         out = self.drover_json("oncall", "pair", "--wait", "1", rc=1)
         self.assertEqual((out["ok"], out["paired"], out["link"]), (False, False, PAIR_URL))
         self.assertIn("还没配对上", out["error"])
@@ -238,7 +238,7 @@ class OncallCliTests(DroverTestCase):
         self.assertNotIn("telegram", p.stdout.lower())  # 提示里也不提
         status = contract_status()
         status["channels"]["telegram"] = {"paired": True}
-        self.set_plugin(version="0.8.3", source="github", status=status)
+        self.set_plugin(version="0.8.4", source="github", status=status)
         out = self.drover_json("oncall", "status")
         self.assertEqual(out["plugin_status"]["channels"]["telegram"], {"paired": True})
 
@@ -251,7 +251,7 @@ class OncallCliTests(DroverTestCase):
         self.assertFalse([c for c in self.herdr_calls() if c[:3] == ["plugin", "action", "invoke"]])
 
     def test_action_failure_reported(self) -> None:
-        self.set_plugin(version="0.8.3", source="github", status=contract_status(), plugin_action_fail=True)
+        self.set_plugin(version="0.8.4", source="github", status=contract_status(), plugin_action_fail=True)
         out = self.drover_json("oncall", "test", rc=1)
         self.assertFalse(out["ok"])
         self.assertEqual(out["error"]["code"], "plugin_action_failed")
@@ -277,7 +277,7 @@ class OncallCliTests(DroverTestCase):
         status = contract_status()
         status["channels"]["feishu"].update(app_secret=STATUS_SECRET, open_id="ou_" + STATUS_SECRET,
                                             token_present=True)
-        self.set_plugin(version="0.8.3", source="github", status=status)
+        self.set_plugin(version="0.8.4", source="github", status=status)
         self.write_drover_env()
         p = self.drover("oncall", "status")
         out = json.loads(p.stdout)
@@ -290,7 +290,7 @@ class OncallCliTests(DroverTestCase):
         self.assertEqual(ps["channels"]["feishu"]["open_id"], "<redacted>")
         self.assertIs(ps["channels"]["feishu"]["token_present"], True)  # 布尔值（有没有）照常透传
         view = out["drover"]
-        self.assertEqual(view["plugin"], {"version": "0.8.3", "min_version": "0.8.3", "version_ok": True,
+        self.assertEqual(view["plugin"], {"version": "0.8.4", "min_version": "0.8.4", "version_ok": True,
                                           "source": "github", "herdr_enabled": True, "plugin_root": str(self.root)})
         self.assertEqual(view["drover_env"], {"path": str(self.config_dir / "drover.env"), "present": True,
                                               "up_to_date": True})
@@ -303,7 +303,7 @@ class OncallCliTests(DroverTestCase):
         """status 的提示：drover.env 不在、主会话没登记、插件自己的开关关着、herdr 里被禁用、飞书没配对"""
         status = contract_status(enabled=False)
         status["channels"]["feishu"]["paired"] = False
-        self.set_plugin(version="0.8.3", source="github", status=status, enabled=False)
+        self.set_plugin(version="0.8.4", source="github", status=status, enabled=False)
         self.set_main(registered=False)
         out = self.drover_json("oncall", "status")
         hints = "\n".join(out["hints"])
@@ -332,7 +332,7 @@ class OncallCliTests(DroverTestCase):
                                 "current_session": False}
             if owner is not None:
                 status["owner"] = {"since": 1795442264000, "via": "action poll", **owner}
-            self.set_plugin(version="0.8.3", source="github", status=status)
+            self.set_plugin(version="0.8.4", source="github", status=status)
             out = self.drover_json("oncall", "status")
             self.assertEqual(out["plugin_status"].get("owner"), status.get("owner"))  # 新字段原样透传
             return out["hints"]
@@ -351,11 +351,11 @@ class OncallCliTests(DroverTestCase):
                 self.assertEqual(hints(owner), [])
 
     def test_status_pre_fix_version_has_script(self) -> None:
-        self.set_plugin(version="0.8.2", source="github", status=contract_status(version="0.8.2"))
+        self.set_plugin(version="0.8.3", source="github", status=contract_status(version="0.8.3"))
         self.write_drover_env()
         out = self.drover_json("oncall", "status")
         self.assertFalse(out["drover"]["plugin"]["version_ok"])
-        self.assertIn("0.8.3", out["hints"][0])
+        self.assertIn("0.8.4", out["hints"][0])
         self.assertIn("Codex", out["hints"][0])
         self.assertNotIn("还没有按角色通知", out["hints"][0])
 
@@ -365,7 +365,7 @@ class OncallCliTests(DroverTestCase):
         self.write_drover_env()
         out = self.drover_json("oncall", "status", rc=1)
         self.assertIn("太旧", out["error"])
-        self.assertNotIn("0.8.3 起才有", out["error"])
+        self.assertNotIn("0.8.4 起才有", out["error"])
         self.assertIn("git pull", out["error"])
         self.assertFalse(out["drover"]["plugin"]["version_ok"])
         self.assertTrue(out["drover"]["drover_env"]["present"])
@@ -375,7 +375,7 @@ class OncallCliTests(DroverTestCase):
 
     def test_status_script_failure(self) -> None:
         """status 脚本没给出 JSON：ok: false，带退出码说明"""
-        self.set_plugin(version="0.8.3", source="github", status=contract_status())
+        self.set_plugin(version="0.8.4", source="github", status=contract_status())
         (self.root / "status.json").write_text("not json\n")
         out = self.drover_json("oncall", "status", rc=1)
         self.assertIn("没给出 JSON", out["error"])
@@ -393,7 +393,7 @@ class OncallCliTests(DroverTestCase):
         self.assertEqual(self.d.ONCALL_MIN_VERSION, inst.ONCALL_MIN_VERSION)
         self.assertEqual(self.d.ONCALL_ENV_TEXT, inst.ONCALL_ENV_TEXT)
         self.assertEqual(self.d.ONCALL_ENV_NAME, inst.ONCALL_ENV_NAME)
-        self.assertEqual(self.d.ONCALL_MIN_VERSION, "0.8.3")
+        self.assertEqual(self.d.ONCALL_MIN_VERSION, "0.8.4")
         lines = [line for line in self.d.ONCALL_ENV_TEXT.splitlines() if line and not line.startswith("#")]
         self.assertEqual(lines, ["MAIN_AGENT_NAME=drover", "SUPERVISOR_PREFIX=orch-", "SUPERVISOR_ESCALATE_SEC=300",
                                  "SUPERVISOR_ESCALATE_SEC_CODEX=120", "SUPERVISED_ESCALATE_SEC=600",

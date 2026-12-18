@@ -2486,8 +2486,8 @@ class RollupCommandTests(BoardTestCase):
     def test_other_pane_not_recorded(self) -> None:
         """别的 pane（编排者）读：开头多一行"不是主会话（这个 pane 是…，登记的主会话在…），没记已读"，其余和主会话这时读到的
         一字不差；main-seen.json、时间线的 main-read 都不写，看板照样算未读。主会话（Claude Code 的 hook 写的记录）再读 → 记已读；
-        改了之后编排者再读，main-seen.json 一个字节都不变、看板又算未读，主会话读了才不算。认主会话不调 herdr（herdr-calls.log
-        不多一条），herdr 连不上也一样"""
+        改了之后编排者再读，main-seen.json 一个字节都不变、看板又算未读，主会话读了才不算。主会话转达核对会读取登记 pane 的当前
+        agent_session，herdr 连不上时仍只按主会话 pane 记已读"""
         self.task("t-a", "orch-a", "等你决定", sections={"需要你决定": ["- 选 A 还是 B"]})
         self.set_agents(**{"orch-a": {"status": "done", "screen": NORMAL}})
         self.register_main({"session_id": "s1", "pane_id": "w1:p1", "source": "startup"})
@@ -2497,7 +2497,8 @@ class RollupCommandTests(BoardTestCase):
         other = self.other_rollup("--slug", "t-a")
         self.assertEqual((other[0], seen.exists(), self.main_reads("t-a")), (note, False, []))
         main = self.main_rollup("--slug", "t-a").stdout.splitlines()
-        self.assertEqual(len(self.herdr_calls()), calls)
+        # 主会话转达核对需要从登记 pane 读取当前 agent_session，旧版只按 pane 认主会话。
+        self.assertEqual(len(self.herdr_calls()), calls + 1)
         self.assertEqual((main[0], other[1:]), ("# 第一次读", main))
         self.assertEqual(len(self.main_reads("t-a")), 1)
         self.assertFalse(self.tasks_json()["t-a"]["unread"])

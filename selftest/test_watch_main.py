@@ -108,8 +108,8 @@ class WatchMainTests(DroverTestCase):
         self.set_agents(**{"orch-a": {"status": "done", "screen": NORMAL},
                            "orch-b": {"status": "blocked", "screen": BASH_DIALOG}})
         rc, evs, _ = self.watch("--main", "--interval", "30", "--timeout", "700")
-        self.assertEqual((rc, evs), (0, ["EVENT orch-a rollup:等你决定", "EVENT orch-b blocked",
-                                         "EVENT orch-a rollup:等你决定", "EVENT orch-b blocked", "EVENT timeout"]))
+        self.assertEqual((rc, evs), (0, ["EVENT orch-b blocked", "EVENT orch-a rollup:等你决定",
+                                         "EVENT orch-b blocked", "EVENT orch-a rollup:等你决定", "EVENT timeout"]))
         keys = {"task-a": "rollup_emitted", "task-b": "blocked_fp"}
         for slug, key in keys.items():
             (self.state / slug / "main-watch.json").write_text(json.dumps({key: self.main_state(slug)[key]}))
@@ -119,7 +119,7 @@ class WatchMainTests(DroverTestCase):
             for k in [k for k in state if k.endswith("_at")]:
                 state[k] -= 601
             (self.state / slug / "main-watch.json").write_text(json.dumps(state))
-        self.assertEqual(self.main_watch(), ["EVENT orch-a rollup:等你决定", "EVENT orch-b blocked"])
+        self.assertEqual(self.main_watch(), ["EVENT orch-b blocked", "EVENT orch-a rollup:等你决定"])
         self.main_rollup("--slug", "task-a")
         self.set_agents(**{"orch-a": {"status": "done", "screen": NORMAL}, "orch-b": {"status": "working", "screen": NORMAL}})
         rc, evs, _ = self.watch("--main", "--interval", "30", "--timeout", "700")

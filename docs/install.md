@@ -252,7 +252,7 @@ python3 install.py --workspace ~/work --repo-dir ~/work/company --repo-dir ~/wor
 
 - 飞书 oncall（drover 内置的 herdr-oncall 插件，见[飞书 oncall](oncall.md)；选装：传了 `--oncall`、或者以前已经接上的（安装记录里有、或者 herdr 里装着插件）才做这几项，其余跳过）：
   - 查 Node：一个 node 都没有时用 nvm 装 Node 22（和上面的外部依赖一起问你；没让装、没装上时这一项失败）；有但低于 18 只提示升级（这一项失败）；18～21 提示收不到飞书回复；
-  - herdr 插件 `com.codreamer.herdr.oncall` 最低版本为 **0.8.3**，这版修复了对 Codex 输入框草稿的误判。
+  - herdr 插件 `com.codreamer.herdr.oncall` 最低版本为 **0.8.4**，这版让 Codex 待决卡片跨过 drover 唤醒继续保留，并忽略自动看板消息。
     - 没装时执行 `herdr plugin install fulanto/herdr-oncall --ref stable --yes`。已启用的 GitHub 旧版如果跟着 `stable`，就执行 `herdr plugin update com.codreamer.herdr.oncall --yes`。跟着其他分支或没指定分支的旧版会从原仓库改装 `stable`，保留配对。版本已够的不会换分支。
     - 装完再查插件列表。升级还会核对插件目录里的版本和接收程序状态。命令成功但版本仍低、无法核实或接收程序没有换新，都算安装失败。处理后重跑 `~/.drover/bin/drover update`，见[接收程序与会话归属](oncall.md#接收程序与会话归属)。
     - 本地链接的插件不更新，版本低时提示去那个目录 `git pull`。在 herdr 里禁用或用 `drover oncall off` 关掉的插件只提示，不替你开启或升级。
@@ -302,7 +302,7 @@ python3 ~/.drover/pkg/install.py --check    # 装好以后在哪都能这样跑
 - 逐项列出装没装对（`✓` 对、`!` 提示、`✗` 没装对），以及依赖齐不齐。缺必需依赖时，那一行下面给出官方装法（`装法：…`）；herdr 装了但不在 PATH 里也算缺，会告诉你把哪个目录加进 PATH。
 - 不给 `--host` 时，按安装记录里的宿主查。
 - 必需依赖缺失，或者有项没装对，退出码 1。飞书 oncall 这几项：没有 Node、插件没装、`drover.env` 不在算没装对（没接飞书的不查，不算失败）。
-- 下面几种只算提示，不影响退出码：路由区块过期（和当前的 `flow/routing.md` 渲染结果不同）、copy 副本过期、codex 的 `sandbox_mode` 不是 `danger-full-access`、主工作台 `AGENTS.md` 比 Codex 的读取上限（`project_doc_max_bytes`）大、选了 codex 宿主却没加 `codex` 函数那一段（或者是旧版；提示里写后果和修法 `python3 ~/.drover/pkg/install.py --host codex`，见[上面](#install-会改哪些地方)）、Node 低于 22、插件版本低于 0.8.3、插件在 herdr 里被禁用或自己的开关关着、`drover.env` 内容过期、验收工具没装 / 版本不对 / `.venv` 坏了 / 没有 Python 3.11+。`drover update` 结束时也跑一次检查，有提示项时那一行列出名字，后面跟"详情跑 python3 ~/.drover/pkg/install.py --check"。
+- 下面几种只算提示，不影响退出码：路由区块过期（和当前的 `flow/routing.md` 渲染结果不同）、copy 副本过期、codex 的 `sandbox_mode` 不是 `danger-full-access`、主工作台 `AGENTS.md` 比 Codex 的读取上限（`project_doc_max_bytes`）大、选了 codex 宿主却没加 `codex` 函数那一段（或者是旧版；提示里写后果和修法 `python3 ~/.drover/pkg/install.py --host codex`，见[上面](#install-会改哪些地方)）、Node 低于 22、插件版本低于 0.8.4、插件在 herdr 里被禁用或自己的开关关着、`drover.env` 内容过期、验收工具没装 / 版本不对 / `.venv` 坏了 / 没有 Python 3.11+。`drover update` 结束时也跑一次检查，有提示项时那一行列出名字，后面跟"详情跑 python3 ~/.drover/pkg/install.py --check"。
 
 **更新**
 
