@@ -4829,21 +4829,43 @@ def rollup_deliverables(roll: Optional[dict]) -> list:
     return out
 
 
-def rollup_wrapup(roll: Optional[dict]) -> tuple[bool, Optional[str], bool]:
+def task_wrapup_host(task: Optional[dict]) -> dict:
+    """看板收尾兼容所需的生产宿主证据：编排者 kind、default_kind 和任务目录里所有 worker 记录的 kind。
+    没有 worker 记录、记录缺 kind 或任一实际 worker 不是 Codex 都不把任务当成三层 Codex 链。"""
+    if not task:
+        return {"orch_kind": None, "default_kind": None, "worker_kinds": [], "codex_chain": False}
+    worker_kinds = [read_json_dict(path).get("kind")
+                    for path in sorted(Path(task["dir"]).glob("*.agent.json"))]
+    orch_kind, default_kind = task.get("kind"), task.get("default_kind")
+    return {"orch_kind": orch_kind, "default_kind": default_kind, "worker_kinds": worker_kinds,
+            "codex_chain": (orch_kind == "codex" and default_kind == "codex" and bool(worker_kinds)
+                            and all(kind == "codex" for kind in worker_kinds))}
+
+
+def rollup_wrapup(roll: Optional[dict], host_evidence: Optional[dict] = None) -> tuple[bool, Optional[str], bool]:
     """(能不能收尾, 不能的原因, 编排者写没写)。按 rollup 的"收尾："：以"可以"开头能；别的（"先别，<原因>"）不能，原因取"先别"
     后面那段。没写这一行时，状态是完成就算能，别的状态不能（原因"还没完成"）。编排者最清楚能不能收（比如有没推的改动），
-    一键收尾靠它挡住不该收的；收尾本身没推送过的分支也不删、先问（flow/wrapup.md）。"""
+    一键收尾靠它挡住不该收的；收尾本身没推送过的分支也不删、先问（flow/wrapup.md）。只有 Codex 编排链上的历史完成
+    rollup 把用户尚未触发清理写成两个已知原因时，才在完整三层 Codex 宿主证据下兼容为可接受收尾请求；其他宿主和先别原因继续 hold。"""
     value = (roll["fields"].get("收尾") or "").strip() if roll else ""
     if value:
-        return (True, None, True) if value.startswith("可以") else (False, re.sub(r"^先别[，,：:\s]*", "", value) or value, True)
+        reason = re.sub(r"^先别[，,：:\s]*", "", value) or value
+        if reason in WRAPUP_NO_CLEANUP_REASONS:
+            if roll and not roll["status"].startswith("完成"):
+                return False, "还没完成", True
+            if roll and roll["status"].startswith("完成") and (host_evidence or {}).get("codex_chain"):
+                return True, None, True
+        return (True, None, True) if value.startswith("可以") else (False, reason, True)
     return (True, None, False) if roll and roll["status"].startswith("完成") else (False, "还没完成", False)
 
 
-def task_wrapup(roll: Optional[dict], unread: bool, unrelayed: bool = False) -> tuple[bool, Optional[str]]:
+def task_wrapup(roll: Optional[dict], unread: bool, unrelayed: bool = False,
+                host_evidence: Optional[dict] = None) -> tuple[bool, Optional[str]]:
     """看板的收尾格、一键收尾名单（wrapup_ready）用的 (能不能收尾, 不能的原因)：编排者在 rollup 里说可以（rollup_wrapup），而且
     主会话读过这一版。还没审、没转达的结论不能被一句"全部收尾"收掉（会删掉用户还没看到结论的任务的 worktree），原因写
-    WRAPUP_UNREAD_REASON；编排者自己写了先别的照它的原因。"""
-    can, hold, _ = rollup_wrapup(roll)
+    WRAPUP_UNREAD_REASON；编排者自己写了先别的照它的原因。host_evidence 由 task_wrapup_host 从生产状态文件核对，兼容边界只在
+    完整 Codex 编排链生效。"""
+    can, hold, _ = rollup_wrapup(roll, host_evidence)
     return (False, WRAPUP_UNREAD_REASON) if can and (unread or unrelayed) else (can, hold)
 
 
@@ -7274,7 +7296,7 @@ def cmd_watch(a: argparse.Namespace) -> int:
 
 def top_orch_tasks(names=()) -> list:
     """主会话盯的任务：顶层编排者（orch.json 里没有 parent；子编排者由上层追踪），每个编排者名取最新的一份 orch.json
-    （latest_orch_metas）；names 给了只留这些名字。按 slug 排序：[{slug, name, kind, dir, tab_id}]（tab_id 是编排者所在的 tab，
+    （latest_orch_metas）；names 给了只留这些名字。按 slug 排序：[{slug, name, kind, default_kind, dir, tab_id}]（tab_id 是编排者所在的 tab，
     旧的 orch.json 没有是 None）。"""
     wanted = set(names)
     tasks = []
@@ -7283,7 +7305,7 @@ def top_orch_tasks(names=()) -> list:
         if meta.get("parent") or (wanted and name not in wanted):
             continue
         tasks.append({"slug": meta.get("slug") or found["dir"].name, "name": name, "kind": meta.get("kind"),
-                      "dir": found["dir"], "tab_id": meta.get("tab_id")})
+                      "default_kind": meta.get("default_kind"), "dir": found["dir"], "tab_id": meta.get("tab_id")})
     return sorted(tasks, key=lambda t: t["slug"])
 
 
@@ -7661,6 +7683,8 @@ BOARD_WRAPUP_TEXT = {"ready": (BOARD_WRAPUP_BUTTON, "可以", "可以收尾"), "
 WRAPUP_CLICK_SECONDS = 30 * 60
 WRAPUP_DONE_REASON = "已经收尾"
 WRAPUP_UNREAD_REASON = "结论还没转达"  # 完成、收尾可以、主会话还没读这一版：先别（task_wrapup）
+# 已有完成 rollup 中的两个旧写法。它们描述用户尚未触发清理，不是任务阻塞。
+WRAPUP_NO_CLEANUP_REASONS = frozenset(("用户未要求清理", "工作目录和分支保留，等待明确清理指令"))
 WRAPUP_LEFT_RE = re.compile(r"[，,]\s*留\s*(\S.*)$")
 BOARD_PENDING_MAX = 3
 BOARD_TAB_FILE = STATE_HOME / "board-tab.json"  # --tab 开的看板 tab（见 board_tab 上面的说明）
@@ -7728,7 +7752,8 @@ BOARD_DESCRIPTION = f"""\
   --json    tasks 每项加 title、ask、display_state、state_since（epoch）、state_seconds、total_seconds（派发到现在，完成的算到
             这一段完成开始）、wrapup_clicked、note（提醒原文，没有是 null）、tab_id（编排者所在的 tab，orch.json 里记的，主会话收尾、
             换编排者时 herdr tab close 它；旧的 orch.json 没有是 null）；deliverables 只解析旧 rollup 的"## 交付"（没有是 []）
-能一键收尾（--json 的 wrapup_ready）：完成、主会话读过这一版、rollup 的"收尾："是可以（没写这一行时完成就算可以）、编排者还开着；
+能一键收尾（--json 的 wrapup_ready）：完成、主会话读过这一版、rollup 的"收尾："是可以（没写这一行时完成就算可以；完整三层
+Codex 宿主证据下的两个历史尚未触发清理写法也按可以）、编排者还开着；
 点过的也算（主会话收到看板送的口令时拿它核对），K 是其中还没点过的。
 第一行末尾是 drover 自己的版本号（· drover v0.3.0，--plain 不写）：发布包是发布的版本号（取包里的清单）；git clone 正好在
 版本 tag 上是 tag，tag 之后 N 个提交是 v0.3.0+N（跟 main 通道时常见），历史上没有版本 tag、算不出来时是 7 位 sha，copy 模式
@@ -7918,7 +7943,7 @@ def board_row(task: dict, agent: Optional[dict], roll: Optional[dict], screen_st
         if answered:
             reasons.append(board_reason("answered", BOARD_ANSWERED, answered_at, "answered"))
     reason = "、".join(r["text"] for r in reasons) or None
-    can_wrapup, hold = task_wrapup(roll, unread, unrelayed)
+    can_wrapup, hold = task_wrapup(roll, unread, unrelayed, task_wrapup_host(task))
     state, state_since = info["state"], info["since"]
     end = state_since if state == "完成" else now  # 总耗时：完成的算到这一段完成开始
     clicked_at = as_float(read_json_dict(d / WRAPUP_CLICKED_FILE).get("at"))
@@ -7979,8 +8004,8 @@ def board_rows(agents: list, read_screens: bool, now: float) -> list:
 
 
 def wrapup_ready(rows: list) -> list:
-    """能一键收尾的任务（--json 的 wrapup_ready、看板的 [收尾]）：完成、收尾可以（task_wrapup：编排者说可以、主会话读过这一版）、
-    编排者还开着。"""
+    """能一键收尾的任务（--json 的 wrapup_ready、看板的 [收尾]）：完成、收尾可以（task_wrapup：编排者说可以或完整三层 Codex 历史兼容、
+    主会话读过这一版）、编排者还开着。"""
     return [r["slug"] for r in rows if r["_done"] and r["wrapup"] == "ready" and r["agent_status"] != "gone"]
 
 
