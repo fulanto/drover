@@ -4867,9 +4867,9 @@ def user_requested_preserve(task: Optional[dict]) -> bool:
         text = request.read_text(errors="replace")
         user_part = re.split(r"(?m)^(?:目标|标题|@仓库|主会话已知上下文)[：:]", text, maxsplit=1)[0]
         sources.append(user_part)
-    dispatch = directory / "dispatch.md"
+    source_file = directory / "dispatch.md"
     with contextlib.suppress(OSError):
-        sources += [line for line in dispatch.read_text(errors="replace").splitlines()
+        sources += [line for line in source_file.read_text(errors="replace").splitlines()
                     if "用户原话" in line or "用户定的（原文）" in line]
     return any(USER_PRESERVE_POSITIVE_RE.search(text)
                and not USER_PRESERVE_NEGATIVE_RE.search(text)
