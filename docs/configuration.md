@@ -21,7 +21,7 @@
 | `oncall` | 接不接飞书 oncall（[飞书 oncall](oncall.md)，选装）。`true` 时 install 装插件、写 `drover.env`；`false` 时不装（已经装上的插件不卸）。`install.py --oncall` 写 `true`，`--no-oncall` 写 `false` | 没有这个键 = 没选过：以前已经接上的（安装记录里有、或者 herdr 里装着插件）照旧接，其余不接 |
 | `claude_model` | Claude Code 编排者和 worker 的模型（`claude --model` 的值）。账号没有 1M 上下文档位、`opus[1m]` 起不来时改成 `opus` 等。只给一个任务换模型不用改它：派发时写 `--model <完整模型 ID>`（如 `/drover --model claude-fable-5-2 @仓库 …`），这个任务的编排者用它起、记进 `orch.json`，同宿主的 worker 和子编排者继承，别的任务不受影响（codex 编排者时传 `-m`，codex worker 和复审继承）。写完整 ID，不写别名：`fable`、`opus` 这类别名会被本机设置改指（`~/.claude/settings.json` 的 `env` 里 `ANTHROPIC_DEFAULT_FABLE_MODEL` 这类变量，写别名不保证是哪个模型） | `opus[1m]` |
 | `claude_effort` | Claude Code 编排者和 worker 的 effort（`claude --effort`：low / medium / high / xhigh / max）。派发时写了 `--effort` 以那个为准 | `xhigh` |
-| `codex_effort` | Codex 编排者、worker 和复审的 effort（`-c model_reasoning_effort=…`，比 claude 多一个 ultra）。派发时写了 `--effort` 以那个为准；codex 的模型没指定就不传（`--model` 见上一行），用 `~/.codex/config.toml` 的默认 | `xhigh` |
+| `codex_effort` | Codex 编排者、worker 和复审的明确 effort 覆盖（`-c model_reasoning_effort=…`，比 claude 多一个 ultra）。优先级是命令行、任务 `orch.json`、这个字段、当前 Codex 主会话线程的有效值，最后才是兼容默认；主会话线程值在顶层 `orch-start` 时快照进 `orch.json`，同宿主 worker、resume、子编排者和 review 继承它；没有任务快照的直接 `agent-start` / `review` 在调用时读取当前 caller 线程。`~/.codex/config.toml` 只描述新会话默认，不能代表已经运行的主会话 | `xhigh`（线程元数据不可读时的兼容回退） |
 | `auto_update` | [自动更新](auto-update.md)。`false` 时这台机器不自动更新（手动 `drover update` 照常）；环境变量 `DROVER_AUTO_UPDATE=0` 也能关。install 没有对应参数，手动编辑 | 没有这个键 = 开 |
 | `quality_tools` | [验收工具](quality-tools.md) crapper、dryer。`false` 时 install 不装、`--check` 不查，验收时两步都不跑（已经装的不卸）；环境变量 `DROVER_QUALITY_TOOLS=0` 也能关。install 没有对应参数，手动编辑 | 没有这个键 = 开 |
 | `auto_update_minutes` | 自动更新多久查一次（分钟），离上次尝试满这么久才查 | 30 |
@@ -39,7 +39,7 @@
 
 **改了配置要不要重装？**
 
-- 只改 `repo_dirs`：不用重装。drover CLI 每次执行都会重新读配置，下一条命令就生效。可以直接编辑文件，也可以 `python3 ~/.drover/pkg/install.py --repo-dir <目录> [--repo-dir <目录>]...`（copy 方式装的再加 `--mode copy`）：只改这个键，改之前先备份。`auto_update`、`auto_update_minutes`、`update_channel`、`worker_idle_release_minutes`、`heavy_*` 同样下一条命令就生效（已经在跑的 `watch --main`、`board --live`、在排队的 `heavy` 用的是启动时读到的配置，重开后才认）。`claude_model`、`claude_effort`、`codex_effort` 从下一个起的编排者、worker、复审开始用，已经起来的不变（例外：编排者报给 herdr 的续命令按报的时候的 config 补默认值，起来以后改了，herdr 重启后它按新默认回来，见 [herdr 重启后按原参数拉回](reference.md#herdr-重启后按原参数拉回)）；所有任务都跟着换，只想换一个任务的用派发时的 `--model` / `--effort`（任务 `orch.json` 记的优先于 config）。
+- 只改 `repo_dirs`：不用重装。drover CLI 每次执行都会重新读配置，下一条命令就生效。可以直接编辑文件，也可以 `python3 ~/.drover/pkg/install.py --repo-dir <目录> [--repo-dir <目录>]...`（copy 方式装的再加 `--mode copy`）：只改这个键，改之前先备份。`auto_update`、`auto_update_minutes`、`update_channel`、`worker_idle_release_minutes`、`heavy_*` 同样下一条命令就生效（已经在跑的 `watch --main`、`board --live`、在排队的 `heavy` 用的是启动时读到的配置，重开后才认）。`claude_model`、`claude_effort`、`codex_effort` 从下一个起的编排者、worker、复审开始用，已经起来的不变；Codex 顶层 `orch-start` 还会把当前主会话线程的有效值快照进任务，后续 resume、子编排者和 Herdr 续命令不随静态 config 变化（见 [herdr 重启后按原参数拉回](reference.md#herdr-重启后按原参数拉回)）。所有任务都跟着换，只想换一个任务的用派发时的 `--model` / `--effort`（任务 `orch.json` 记的优先于 config）。
 - 改 `profile` / `playbook_dirs` / `default_coding_rules`：也不用重装，下一条命令就生效（已经发出去的任务书不变）。`python3 ~/.drover/pkg/install.py --profile <名字|目录>`（copy 方式装的再加 `--mode copy`）只改 `profile` 这个键（改之前先备份，解析不到目录时直接报错、不写），`--profile none` 去掉它。
 - 改 `workspace`：要重跑 `python3 ~/.drover/pkg/install.py --workspace <新目录>`（copy 方式装的再加 `--mode copy`）。路由区块、`CLAUDE.md` 和 `.claude/settings.local.json` 都写在主工作台里，新目录里要有这些；以后也在新目录里开主会话。
   - 只传 `--workspace` 时 `repo_dirs` 保持原样，仓库目录也要变就一起传 `--repo-dir`。

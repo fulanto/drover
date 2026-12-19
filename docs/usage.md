@@ -56,8 +56,8 @@ drover start --kind codex      # 两个宿主都装了、不想被问起哪个�
 | `--agent claude\|codex` | worker 用哪个宿主 | 主会话的宿主（主会话跑在 Codex 里就是 codex，跑在 Claude Code 里就是 claude） |
 | `--orch claude\|codex` | 编排者用哪个宿主 | 主会话的宿主 |
 | `--review` | 验收通过后让 codex 做一次 code review（流程里叫"复审"），High / Medium 问题交回 worker 修一轮 | 不复审 |
-| `--effort <level>` | worker 的推理强度。claude：low / medium / high / xhigh / max；codex 多一个 ultra | xhigh（`config.json` 的 `claude_effort` / `codex_effort` 可改，[配置](configuration.md)） |
-| `--model <完整模型 ID>` | 这个任务的模型（如 `claude-fable-5-2`）：编排者用它起，同宿主的 worker 和子编排者继承，别的任务不受影响；`--agent` 和编排者宿主不同时只给 worker。写完整 ID，别名（`fable`、`opus`）会被本机设置改指 | `config.json` 的 `claude_model`（`opus[1m]`）；codex 不传，用 `~/.codex/config.toml` 的 |
+| `--effort <level>` | worker 的推理强度。claude：low / medium / high / xhigh / max；codex 多一个 ultra | 任务没有明确值时，Codex 顶层 `orch-start` 继承当前主会话线程的有效值并快照；读取不到时兼容回退 xhigh。`config.json` 的 `codex_effort` 可改，[配置](configuration.md) |
+| `--model <完整模型 ID>` | 这个任务的模型（如 `claude-fable-5-2`）：编排者用它起，同宿主的 worker 和子编排者继承，别的任务不受影响；`--agent` 和编排者宿主不同时只给 worker。写完整 ID，别名（`fable`、`opus`）会被本机设置改指 | `config.json` 的 `claude_model`（`opus[1m]`）；Codex 顶层 `orch-start` 没有覆盖时继承当前主会话线程的有效模型，读取不到时沿用旧的“不传模型”兼容行为 |
 | `--name <分支>` | 指定 worktree 分支名 | `task/<slug>` |
 
 例子：
@@ -195,7 +195,7 @@ rollup 的状态：
   - `/stop`、退出 Codex 会带走后台终端，追踪就断了。这之后有事要主会话处理时，看板（看板 tab 要开着）在心跳停满 5 分钟后送一句 `[看板] 接上`，主会话查一遍看板、重新挂上；你也可以直接对它说"接上"。新开的会话、`/new` 之后的第一条消息会照常重新挂。
   - 看板 tab 两种宿主都能用：Codex 主会话登记完也跑 `drover board --tab`。
   - 编排者自己追踪 worker 时还是 `watch --until-event` 阻塞等待（1500 秒一轮），重挂时已经有 worker 卡在确认框、接口错误或退出了的立刻返回。
-- **effort 默认也是 xhigh**。脚本给 codex 的 worker、编排者、复审都传 `-c model_reasoning_effort=xhigh`；不传的话会继承 `~/.codex/config.toml` 里的设置，配的是 ultra 就会很慢（实测 worker 改两个文件花了 19 分钟）。要换就在需求里写 `--effort`，或者在 `config.json` 里配 `codex_effort`（[配置](configuration.md)，每次都用它）。
+- **Codex 默认跟随主会话线程**。顶层 `orch-start` 通过当前主会话 pane 的 Herdr `agent_session.value` 查询 `~/.codex/state_*.sqlite` 的 `threads.model` 和 `threads.reasoning_effort`，然后把值快照进 `orch.json`。没有任务快照的直接 `agent-start` 或 `review` 也在调用时读取当前 caller 线程。优先级是命令行、任务 `orch.json`、`config.json` 的 `codex_effort`、当前线程值，最后是兼容的“不传模型 / xhigh”；读不到线程元数据时不会把 `~/.codex/config.toml` 的静态默认冒充成当前会话值。Claude Code 不读取这条 Codex 链路。
 - **Codex 不会自动加载 `~/.claude/CLAUDE.md`**。用 codex 起编排者时，本机有这个文件的话，开场 prompt 会让它先读一遍。Codex 主会话没有这一步：你的全局规则写在 `~/.claude/CLAUDE.md` 的话，可以在 `AGENTS.md` 的 drover 区块外加一句"开始前先读 `~/.claude/CLAUDE.md`"。主工作台的路由规则写在 `AGENTS.md`，Codex 会自动加载，不受影响。
 - 主会话派发时**不用**加载 `$drover`：按路由规则写 `request.md`、跑 `orch-start` 就够了。`$drover` 是给编排者用的：完整读流程主干，拆出去的几份走到那一步再读，主会话读了白占上下文。
 - 脚本启动 codex 主会话、编排者、worker、复审时都会带 `--no-daemon`（codex 的界面默认连一个共享后台服务，命令在后台服务里跑、用的是后台服务启动时的环境，不是 agent 所在窗格的：官方 [app-server-daemon/README.md](https://github.com/openai/codex/blob/main/codex-rs/app-server-daemon/README.md) 原文 "Shared clients use the environment inherited when the daemon started"；带上它，命令在 agent 自己的窗格里跑）、`--no-alt-screen`（输出留在滚动缓冲区，`herdr agent read` 才读得到）和 `-c check_for_update_on_startup=false`（有新版本时不弹升级框、不卡在启动上；升级你自己来），不用你管。

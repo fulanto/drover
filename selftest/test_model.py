@@ -1,10 +1,10 @@
 """按任务指定模型：agent-start、orch-start、review 的 --model（和 --effort 一样的优先级）。
 
 优先级：命令行 > 任务默认（orch.json 记的 model / effort：orch-start 时给的，或子编排者从上层、换上的编排者从前任继承来的）
-> config.json（claude_model / claude_effort / codex_effort）> 内置默认（claude：opus[1m] + xhigh；codex：xhigh、不传模型）。
+> config.json（claude_model / claude_effort / codex_effort）> 当前 Codex 主会话线程的有效值 > 兼容内置默认（Claude：opus[1m] + xhigh；Codex：xhigh、不传模型）。
 任务默认只对编排者那个宿主有效：模型 ID 只对一种宿主有效，宿主不同的 agent（跑 codex 的复审、主会话是 codex 时的
 claude worker）不继承。codex 的模型参数是 `-m`（`codex --help` 和 `codex resume --help` 都写着 `-m, --model <MODEL>`）。
-没人给 --model 时启动参数和以前一字不差。
+没有主会话线程元数据时兼容启动参数和以前一字不差；线程可读时 Codex 继承其快照。
 
 dry-run 看计划里 herdr agent start 的 -- 后面那段；要真起的（orch-start 写 orch.json、review 只有真起才拼参数）在进程里跑
 （drover_in_process），herdr 是假的（selftest_fakes：agent start 把 -- 后面的参数记进 state 的 agents[名].args）。
@@ -97,6 +97,68 @@ class ModelFlagTests(DroverTestCase):
         self.assertTrue(out["ok"], out)
         return self.started_args(name)
 
+    def test_codex_main_thread_defaults_reach_orch_worker_review_and_resume(self) -> None:
+        """没有 drover 覆盖时，顶层 Codex 主会话线程的有效值快照并贯穿各启动链路，静态 config 不抢优先级。"""
+        self.set_main_codex_session(model=GPT)
+        self.orch_start("threaded", "orch-threaded", "codex")
+        self.assertEqual(self.started_args("orch-threaded")[-4:],
+                         ["-m", GPT, "-c", "model_reasoning_effort=ultra"])
+        meta = self.orch_meta("threaded")
+        self.assertEqual((meta["model"], meta["effort"]), (GPT, "ultra"))
+        self.assertNotIn("这个任务指定了", self.kickoff("orch-threaded"))
+        self.assertEqual(self.agent_args("codex", slug="threaded")[-4:],
+                         ["-m", GPT, "-c", "model_reasoning_effort=ultra"])
+        self.assertEqual(self.agent_args("codex", "--resume", slug="threaded")[-4:],
+                         ["-m", GPT, "-c", "model_reasoning_effort=ultra"])
+        self.assertEqual(self.review_args("threaded")[-4:],
+                         ["-m", GPT, "-c", "model_reasoning_effort=ultra"])
+        # Codex 首轮没有 session 时由 upkeep 补报，Herdr 拉回命令也复用 orch.json 快照。
+        state = self.herdr_state()
+        state["agents"]["orch-threaded"]["session"] = "threaded-session"
+        self.set_herdr_state(state)
+        self.drover_json("upkeep")
+        report = self.herdr_state()["resume_reports"][-1]
+        self.assertEqual(report["argv"][:3], ["codex", "resume", "threaded-session"])
+        self.assertEqual(report["argv"][-4:], ["-m", GPT, "-c", "model_reasoning_effort=ultra"])
+
+    def test_codex_thread_snapshot_reaches_sub_orch_and_replacement(self) -> None:
+        """Codex 主会话快照进入子编排者和同任务 resume 换上的编排者。"""
+        self.set_main_codex_session(model=GPT)
+        self.orch_start("threaded", "orch-threaded", "codex")
+        (self.state / "threaded" / "dispatch.md").write_text("# dispatch: threaded\n")
+        self.orch_start("threaded-shop", "orch-threaded-shop", "codex", "--parent", "threaded")
+        self.assertEqual(self.started_args("orch-threaded-shop")[-4:],
+                         ["-m", GPT, "-c", "model_reasoning_effort=ultra"])
+        self.assertEqual((self.orch_meta("threaded-shop")["model"],
+                          self.orch_meta("threaded-shop")["effort"]), (GPT, "ultra"))
+        self.orch_start("threaded", "orch-threaded-new", "codex", "--args", "resume threaded")
+        self.assertEqual(self.started_args("orch-threaded-new")[-4:],
+                         ["-m", GPT, "-c", "model_reasoning_effort=ultra"])
+
+    def test_codex_main_thread_is_below_explicit_drover_overrides(self) -> None:
+        """config.json、任务 orch.json 和 CLI 覆盖主会话快照，Claude 不读取它。"""
+        self.set_main_codex_session(model=GPT)
+        self.configure(codex_effort="medium")
+        self.assertEqual(self.agent_args("codex")[-4:],
+                         ["-m", GPT, "-c", "model_reasoning_effort=medium"])
+        self.write_orch("s1", kind="codex", default_kind="codex", model="task-gpt", effort="high")
+        self.assertEqual(self.agent_args("codex")[-4:],
+                         ["-m", "task-gpt", "-c", "model_reasoning_effort=high"])
+        self.assertEqual(self.agent_args("codex", "--model", "cli-gpt", "--effort", "low")[-4:],
+                         ["-m", "cli-gpt", "-c", "model_reasoning_effort=low"])
+        claude = self.agent_args("claude")
+        self.assertEqual(claude[:4], ["--model", "opus[1m]", "--effort", "xhigh"])
+
+    def test_codex_thread_lookup_failure_keeps_compatibility_default(self) -> None:
+        """没有可读的线程元数据时不伪造主会话值，保留旧的 xhigh / 不传模型回退。"""
+        self.env["HERDR_PANE_ID"] = "w0:p1"
+        state = self.herdr_state()
+        state["panes"] = {"w0:p1": {"agent": "codex", "session": "missing-thread", "present": True}}
+        self.set_herdr_state(state)
+        args = self.agent_args("codex")
+        self.assertNotIn("-m", args)
+        self.assertEqual(args[-2:], ["-c", "model_reasoning_effort=xhigh"])
+
     # ---- 用例
 
     def test_model_flag_reaches_launch_args(self) -> None:
@@ -113,7 +175,7 @@ class ModelFlagTests(DroverTestCase):
         self.assertEqual(self.review_args("s1", "--model", GPT)[-4:], ["-m", GPT, "-c", "model_reasoning_effort=xhigh"])
 
     def test_precedence(self) -> None:
-        """命令行 > 任务 orch.json > config > 内置默认，模型和 effort 各自按这个顺序；claude、codex 各走一遍"""
+        """命令行 > 任务 orch.json > 明确 config > 当前 Codex 线程 > 兼容内置默认，模型和 effort 各自按这个顺序；claude、codex 各走一遍"""
         cases = {
             "claude": (dict(claude_model="sonnet", claude_effort="medium"), FABLE, "high", ("opus", "max"),
                        lambda a: a[:4], lambda m, e: ["--model", m, "--effort", e],

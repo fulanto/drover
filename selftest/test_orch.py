@@ -743,7 +743,7 @@ class WorkerAgentStartTests(DroverTestCase):
 
 class ModelEffortConfigTests(DroverTestCase):
     """编排者、worker、复审的模型和 effort 可以在 config.json 配（claude_model / claude_effort / codex_effort）；
-    没配时和以前完全一样（claude：opus[1m] + xhigh；codex：xhigh、不传模型），命令行的 --effort 优先于 config。"""
+    Codex 主会话线程没有显式覆盖时优先于兼容内置默认；Claude 仍是 opus[1m] + xhigh，命令行的 --effort 优先于 config。"""
 
     def setUp(self) -> None:
         super().setUp()
@@ -775,6 +775,23 @@ class ModelEffortConfigTests(DroverTestCase):
         d.split_pane = lambda pane, wt: "w1:p9"
         d.start_agent = lambda name, kind, pane, args, dry_run: {"ok": True, "args": args}
         return d.spawn_reviewer("w1:p1", str(self.work), "rev1")["args"]
+
+    def test_codex_main_thread_defaults_are_used_by_all_launch_plans(self) -> None:
+        """Codex 主会话线程的有效值覆盖兼容内置默认，并传到编排者、worker 和复审。"""
+        self.set_main_codex_session()
+        for args in (self.agent_args("codex"), self.orch_args("codex")):
+            self.assertIn("-m gpt-6.3-astra", args)
+            self.assertTrue(args.endswith("-c model_reasoning_effort=ultra"), args)
+        self.assertEqual(self.review_args()[-4:],
+                         ["-m", "gpt-6.3-astra", "-c", "model_reasoning_effort=ultra"])
+
+    def test_codex_main_thread_does_not_change_claude_defaults(self) -> None:
+        """Codex 主会话元数据不泄漏到 Claude worker 或编排者。"""
+        self.set_main_codex_session()
+        self.assertTrue(self.agent_args("claude").startswith(
+            "--model 'opus[1m]' --effort xhigh --permission-mode acceptEdits "))
+        self.assertTrue(self.orch_args("claude").startswith(
+            "--model 'opus[1m]' --effort xhigh --permission-mode acceptEdits "))
 
     def test_defaults_unchanged(self) -> None:
         """config 没配：claude 是 --model 'opus[1m]' --effort xhigh，codex 是 -c model_reasoning_effort=xhigh、不带 --model"""

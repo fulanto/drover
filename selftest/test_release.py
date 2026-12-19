@@ -1058,7 +1058,7 @@ class ResumeReportTests(ReleaseCase):
 
     def test_orchestrators_reported_by_sync(self) -> None:
         """编排者（orch.json；这版之前起的也算，没有报过的会话 ID）：herdr 里名字、pane、宿主对得上、有会话 ID 就报，参数按
-        orch.json 和当前 config 重建（同 orch-start）；报上了记进 orch.json，别的字段不动"""
+        orch.json 中的启动快照重建（同 orch-start）；报上了记进 orch.json，别的字段不动"""
         self.write_orch("t1", name="orch-t1", kind="claude", pane_id="w9:p2")
         t2 = self.write_orch("t2", name="orch-t2", kind="codex", pane_id="w9:p3", model="gpt-x", effort="low")
         self.set_agents(**{"orch-t1": {"status": "idle", "agent": "claude", "pane_id": "w9:p2", "session": "o-1"},

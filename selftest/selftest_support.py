@@ -22,6 +22,7 @@ import json
 import math
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -193,6 +194,23 @@ class DroverTestCase(unittest.TestCase):
         env["DROVER_HEAVY_CPU_FILE"] = str(self.cpu_file)
         self.env = env
         self._env_entered = False
+
+    def set_main_codex_session(self, *, model: str = "gpt-6.3-astra", effort: str = "ultra",
+                               thread: str = "main-thread") -> None:
+        """在临时 HOME 里放一条 Codex threads 元数据，并让假 Herdr 按 pane 报它的 session ID。"""
+        self.env["HERDR_PANE_ID"] = "w0:p1"
+        state = self.herdr_state()
+        state["panes"] = {"w0:p1": {"agent": "codex", "session": thread,
+                                     "cwd": str(self.work), "present": True}}
+        self.set_herdr_state(state)
+        codex_home = self.home / ".codex"
+        codex_home.mkdir(parents=True, exist_ok=True)
+        (codex_home / "config.toml").write_text(
+            'model = "config-default-model"\nmodel_reasoning_effort = "xhigh"\n')
+        with sqlite3.connect(codex_home / "state_5.sqlite") as db:
+            db.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, model TEXT, reasoning_effort TEXT, cwd TEXT, source TEXT, updated_at INTEGER)")
+            db.execute("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?)",
+                       (thread, model, effort, str(self.work), "cli", 1))
 
     def set_cpu_busy(self, cores: Optional[float]) -> None:
         """假的整机实测 CPU：忙 cores 核；None 是读不到（删掉文件，heavy 退回按各条的实测 / 预留）。"""

@@ -127,7 +127,7 @@ herdr integration status                          # claude、codex 要是 curren
 ```
 
 - worker 记录（`~/.drover/<slug>/<agent>.agent.json`）或 `orch.json` 的 `resume_reported_session` 和 `herdr agent get <名>` 的 `agent_session` 一样，才算报过当前会话。
-- 编排者起来以后改了 config 的 `claude_model` / `claude_effort` / `codex_effort`：它报的续命令按新默认补，重启后按新的回来（按设计）。
+- 编排者起来以后改了 config：Claude 的续命令仍按原有规则使用新的默认，Codex 已由顶层 `orch-start` 快照的 model / effort 不随静态 config 变化，重启、resume 和子编排者继续使用任务记录中的值。
 - 你在 pane 里自己退出又手动续了同一个会话：herdr 清掉了报过的续命令，drover 看不出来（会话 ID 没变）。用 `drover agent-start --resume` 续，或者等它下一次换会话。
 - claude 起好或 `/clear` 之后还没对过话就重启：`--resume` 一个空会话会报 "No conversation found" 退出（herdr 自己的裸续也一样），`watch` 报 `gone`，按 `gone` 重起。
 - codex 起好以后、发出第一句话之前就重启：herdr 那时还没有它的会话 ID，pane 只回到 shell；用 `drover agent-start --resume`（加上原来的参数）续。
