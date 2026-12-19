@@ -4163,6 +4163,7 @@ AGENT_STATE_FILE = "agent-state.json"
 # 锁它），两个观察者同时跑也只记一次。没人观察的时段记在全局的 OBSERVE_GAPS_FILE，统计时知道那段数据不全。
 TIMELINE_FILE = "timeline.jsonl"
 WRAPUP_CLICKED_FILE = "wrapup-clicked.json"  # 看板上点过收尾：at、送的那句话；"收尾中"按它算
+WRAPUP_TAB_CLOSE_FILE = "wrapup-tab-close.json"  # 主会话真实转达收尾完成结论后关 orch tab 的幂等记录
 OBSERVE_FILE = STATE_HOME / "observe.json"  # 观察者最后一次看的时间（last）
 OBSERVE_GAPS_FILE = STATE_HOME / "observe-gaps.jsonl"  # 没人观察的时段，一行 {from, to}
 OBSERVE_LOCK = STATE_HOME / "locks" / "observe.lock"
@@ -4290,7 +4291,7 @@ def relay_write_state(path: Path, state: dict) -> None:
         latest_versions = latest.get("versions") if isinstance(latest.get("versions"), dict) else {}
         current_versions = state.get("versions") if isinstance(state.get("versions"), dict) else {}
         merged = dict(latest_versions)
-        terminal = {"relayed", "answered", "rejected", "skipped"}
+        terminal = {"relayed", "answered", "rejected", "skipped", "terminal"}
         for digest, current in current_versions.items():
             previous = merged.get(digest)
             if not isinstance(previous, dict):
@@ -4299,7 +4300,7 @@ def relay_write_state(path: Path, state: dict) -> None:
             if previous.get("status") in terminal and current.get("status") not in terminal:
                 continue
             rank = {"read": 1, "supplemented": 1, "queued": 2, "relayed": 3,
-                    "answered": 5, "rejected": 5, "skipped": 5}
+                    "terminal": 4, "answered": 5, "rejected": 5, "skipped": 5}
             current_rank = rank.get(current.get("status"), 0)
             previous_rank = rank.get(previous.get("status"), 0)
             if current_rank >= previous_rank:
@@ -4333,7 +4334,7 @@ def relay_write_state(path: Path, state: dict) -> None:
         write_json_atomic(path / MAIN_RELAY_FILE, state)
 
 
-RELAY_TERMINAL = {"relayed", "answered", "rejected", "skipped"}
+RELAY_TERMINAL = {"relayed", "answered", "rejected", "skipped", "terminal"}
 RELAY_ACTIONS = {"answer": "answered", "reject": "rejected", "skip": "skipped", "supplement": "supplemented",
                  "queue": "queued"}
 
@@ -4484,13 +4485,12 @@ def relay_call_arguments(record: dict) -> Any:
     return None
 
 
-def relay_terms(task: Optional[dict], roll: Optional[dict]) -> list[str]:
-    """Return exact, task-specific labels used by the relay convention."""
+def relay_fixed_titles(task: Optional[dict], roll: Optional[dict]) -> list[str]:
+    """Return the rollup and request titles used as exact relay identifiers."""
     values = []
     if roll:
         values.append(roll.get("fields", {}).get("标题"))
     if task:
-        values.append(task.get("slug"))
         directory = task.get("dir")
         if directory:
             with contextlib.suppress(OSError):
@@ -4505,6 +4505,56 @@ def relay_terms(task: Optional[dict], roll: Optional[dict]) -> list[str]:
             if value and value not in out:
                 out.append(value)
     return out
+
+
+def relay_terms(task: Optional[dict], roll: Optional[dict]) -> list[str]:
+    """Return exact, task-specific labels used by the relay convention."""
+    values = relay_fixed_titles(task, roll)
+    if task:
+        values.append(task.get("slug"))
+    out = []
+    for value in values:
+        if isinstance(value, str):
+            value = re.sub(r"\s+", " ", value).strip(" -：:")
+        if isinstance(value, str) and value and value not in out:
+            out.append(value)
+    return out
+
+
+def relay_repo_terms(task: dict) -> list[str]:
+    """Return declared repository names that may be inserted in a display title."""
+    directory = task.get("dir")
+    if not directory:
+        return []
+    with contextlib.suppress(OSError):
+        match = REQUEST_REPO_RE.search((Path(directory) / "request.md").read_text(errors="replace"))
+        if match:
+            out = []
+            for value in re.split(r"[,，\s]+", match.group(1)):
+                value = value.strip("`'\"/")
+                if value:
+                    value = Path(value).name
+                if value and value not in out:
+                    out.append(value)
+            return out
+    return []
+
+
+def relay_title_matches(value: str, task: dict, roll: dict) -> Optional[str]:
+    """Match only an exact fixed title, with an explicitly declared repo name optionally inserted."""
+    value = re.sub(r"\s+", " ", value).strip(" -：:")
+    titles = relay_fixed_titles(task, roll)
+    if value in titles:
+        return value if relay_label_is_unambiguous(task, roll, value) else None
+    for repo in relay_repo_terms(task):
+        pattern = rf"(?<![A-Za-z0-9]){re.escape(repo)}(?![A-Za-z0-9])"
+        without_repo = re.sub(pattern, "", value, flags=re.IGNORECASE)
+        if without_repo == value:
+            continue
+        for title in titles:
+            if "".join(without_repo.split()) == "".join(title.split()):
+                return value if relay_label_is_unambiguous(task, roll, title) else None
+    return None
 
 
 def relay_identity(task: dict, roll: dict) -> dict:
@@ -4588,6 +4638,10 @@ def relay_body_evidence(text: str, task: Optional[dict], roll: Optional[dict]) -
         if label not in identity["labels"] or not relay_label_is_unambiguous(task, roll, label):
             return None
         return first if not identity["intents"] or any(intent in header[len(label):] for intent in identity["intents"]) else None
+    if header.startswith(("目标：", "目标:")):
+        title = header.split("：", 1)[1] if "：" in header else header.split(":", 1)[1]
+        if relay_title_matches(title.strip(), task, roll):
+            return first
     for line in body.splitlines():
         candidate = line.strip()
         if candidate.startswith("【转达】"):
@@ -4596,6 +4650,156 @@ def relay_body_evidence(text: str, task: Optional[dict], roll: Optional[dict]) -
             if relay_target_is_unambiguous(task, roll, candidate):
                 return candidate
     return None
+
+
+def wrapup_summary_cleanup_at(task: Optional[dict], roll: Optional[dict]) -> Optional[float]:
+    """Return the timestamp of a complete cleanup summary for a terminal rollup.
+
+    A terminal rollup by itself is not a user wrapup request.  This compatibility
+    path is only for old tasks whose prompt timeline predates ``wrapup-sent`` and
+    whose saved wrapup contains the concrete cleanup result.
+    """
+    if not task or not roll or not roll["status"].startswith("完成"):
+        return None
+    if wrapup_result(roll).get("kind") not in ("done", "left"):
+        return None
+    path = Path(task["dir"]) / "wrapup.md"
+    try:
+        text = path.read_text(errors="replace")
+        mtime = path.stat().st_mtime
+    except OSError:
+        return None
+    if mtime > roll["mtime"] + 1:
+        return None
+    if not re.search(r"(?mi)^##\s*清理\s*$", text):
+        return None
+    if not re.search(r"(?i)worktree", text):
+        return None
+    if not re.search(r"(?i)已(?:删|删除|清理)", text):
+        return None
+    return mtime
+
+
+def wrapup_completion_at(task: Optional[dict], roll: Optional[dict]) -> Optional[float]:
+    """Return an explicit or complete-summary wrapup timestamp for a final rollup."""
+    requested = wrapup_request_at(task, roll)
+    if requested is not None:
+        return requested
+    return wrapup_summary_cleanup_at(task, roll)
+
+
+def wrapup_request_at(task: Optional[dict], roll: Optional[dict]) -> Optional[float]:
+    """Return the latest explicit wrapup request bound to a completed summary.
+
+    Completion alone is deliberately insufficient.  The request must be a
+    prompt/board timeline event.  ``answered`` events from older versions are
+    accepted only when their recorded user-original head parses as an explicit
+    wrapup command.  Full cleanup summaries are handled separately by
+    ``wrapup_summary_cleanup_at`` for old tasks with no such event.
+    """
+    if not task or not roll or not roll["status"].startswith("完成"):
+        return None
+    if wrapup_result(roll).get("kind") not in ("done", "left"):
+        return None
+    directory = Path(task["dir"])
+    candidates = []
+    for event in timeline_read(directory):
+        kind = event.get("event")
+        if kind not in ("wrapup-sent", "wrapup-clicked", "answered"):
+            continue
+        if kind == "wrapup-sent" and event.get("source") != "prompt":
+            continue
+        if kind == "wrapup-clicked" and event.get("source") != "board":
+            continue
+        if kind == "answered":
+            prompt = event.get("prompt") or event.get("head", "")
+            if event.get("source") != "prompt" or not explicit_wrapup_prompt(prompt, task, roll):
+                continue
+        at = as_float(event.get("at"))
+        if at is not None and at <= roll["mtime"] + 1:
+            candidates.append(at)
+    return max(candidates) if candidates else None
+
+
+def close_orch_tab_after_relay(task: Optional[dict], roll: Optional[dict]) -> bool:
+    """Close only the current task's orch tab after a completed wrapup.
+
+    The marker makes successful and already-gone closes idempotent.  A missing
+    tab is treated as success, while a transient Herdr failure is retried by a
+    later relay observation.  This repair is Codex-specific, so Claude's
+    existing hook and Monitor lifecycle remain untouched.  No tab is selected
+    from the main session or the board record.
+    """
+    if not task or current_main_relay_context().get("agent") != "codex":
+        return False
+    if wrapup_completion_at(task, roll) is None:
+        return False
+    directory = Path(task["dir"])
+    tab_id = read_json_dict(directory / "orch.json").get("tab_id")
+    if not isinstance(tab_id, str) or not tab_id:
+        return False
+    lock_path = directory / ".wrapup-tab-close.lock"
+    with flock_file(lock_path, 5) as got:
+        if got is False:
+            return False
+        marker_path = directory / WRAPUP_TAB_CLOSE_FILE
+        marker = read_json_dict(marker_path)
+        if marker.get("tab_id") == tab_id and marker.get("status") in ("closed", "already_gone"):
+            return True
+        ok, result = herdr(["tab", "get", tab_id], timeout=30)
+        if not ok:
+            if result.get("code") != "tab_not_found":
+                return False
+            status = "already_gone"
+        else:
+            ok, result = herdr(["tab", "close", tab_id], timeout=30)
+            if not ok and result.get("code") != "tab_not_found":
+                return False
+            status = "closed" if ok else "already_gone"
+        with contextlib.suppress(OSError):
+            write_json_atomic(marker_path, {"tab_id": tab_id, "status": status, "at": time.time()})
+        timeline_note(directory, "orch-tab-closed", "lifecycle", tab_id=tab_id, status=status)
+        return True
+
+
+def relay_terminalize_after_wrapup(task: Optional[dict], roll: Optional[dict]) -> bool:
+    """Mark a read final version terminal once explicit cleanup is complete.
+
+    The terminal version and main-watch digest are durable suppression markers.
+    A new explicit wrapup still needs real relay evidence.  Old tasks may use
+    the complete cleanup-summary compatibility path after a read-only rollup.
+    """
+    if not task or not roll:
+        return False
+    directory = Path(task["dir"])
+    state, version = relay_version(task, roll)
+    if state is None or version is None:
+        return False
+    if version.get("status") == "terminal":
+        return True
+    explicit = wrapup_request_at(task, roll) is not None
+    summary = wrapup_summary_cleanup_at(task, roll) is not None
+    if not explicit and not summary:
+        return False
+    status = version.get("status")
+    if status == "read" and not summary:
+        return False
+    if status not in ("read", "relayed"):
+        return False
+    if status == "relayed" and not (explicit or summary):
+        return False
+    if status != "terminal":
+        tab_id = read_json_dict(directory / "orch.json").get("tab_id")
+        if tab_id and not close_orch_tab_after_relay(task, roll):
+            return False
+        version.update({"status": "terminal", "terminal_at": time.time(), "terminal_reason": "wrapup"})
+        relay_write_state(directory, state)
+    marker_path = directory / WRAPUP_TAB_CLOSE_FILE
+    marker = read_json_dict(marker_path)
+    marker.update({"terminal_digest": roll["digest"], "terminal_at": marker.get("terminal_at") or time.time()})
+    with contextlib.suppress(OSError):
+        write_json_atomic(marker_path, marker)
+    return True
 
 
 def relay_observe(task: Optional[dict], roll: Optional[dict]) -> dict:
@@ -4613,7 +4817,11 @@ def relay_observe(task: Optional[dict], roll: Optional[dict]) -> dict:
     version = state["versions"].get(roll["digest"])
     if not isinstance(version, dict):
         return {}
+    if version.get("status") == "terminal":
+        return version
     if version.get("status") == "relayed":
+        close_orch_tab_after_relay(task, roll)
+        relay_terminalize_after_wrapup(task, roll)
         return version
     context = current_main_relay_context()
     path = relay_session_file(context)
@@ -4681,6 +4889,9 @@ def relay_observe(task: Optional[dict], roll: Optional[dict]) -> dict:
     version["cursor"] = cursor + consumed
     if consumed or changed:
         relay_write_state(directory, state)
+    if version.get("status") == "relayed":
+        close_orch_tab_after_relay(task, roll)
+        relay_terminalize_after_wrapup(task, roll)
     return version
 
 
@@ -4714,6 +4925,7 @@ def relay_mark_read(task: Optional[dict], roll: dict) -> None:
                 "identity": identity, "calls": old.get("calls") or {}})
     state["versions"][roll["digest"]] = old
     relay_write_state(directory, state)
+    relay_terminalize_after_wrapup(task, roll)
 
 
 def relay_task_for_dir(directory: Path) -> dict:
@@ -4726,6 +4938,7 @@ def relay_pending(task: Optional[dict], roll: Optional[dict], idle_only: bool = 
     """Whether a read attention version still lacks transcript evidence."""
     if not task or not roll or not roll["status"].startswith(ROLLUP_ATTENTION):
         return False
+    relay_terminalize_after_wrapup(task, roll)
     _, version = relay_version(task, roll)
     context = current_main_relay_context()
     if not context.get("session_id"):
@@ -5014,6 +5227,8 @@ def closed_after_done(d: Path, roll: Optional[dict], agent_status: str) -> bool:
     看板不显示，orch-status 的 needs_attention 不算。没读过的不算：编排者写完结论 tab 就被关了、herdr 或电脑重启了，结论还没转。
     没有时间线（TIMELINE_FILE，orch-start 派发时就写）的是装上已读记录之前的老任务，算读过：本机 51 个已退出、没读过的完成任务
     都没有时间线，有时间线的完成任务都读过，不这样升级后它们会一起翻出来。"""
+    if roll is not None and relay_terminalize_after_wrapup(relay_task_for_dir(d), roll):
+        return True
     if agent_status != "gone" or roll is None or not roll["status"].startswith("完成"):
         return False
     unread = rollup_flags(d, roll)[0]
@@ -6358,6 +6573,43 @@ def unread_warning(name: str) -> Optional[str]:
 
 PROMPT_HEAD_CHARS = 20  # 时间线里 answered 带 prompt 开头这么多字：统计时分得出是转答复还是"接着做"（answered.json 不分内容）
 
+WRAPUP_PROMPT_PREFIX_RE = re.compile(r"^\s*用户原话\s*[：:]\s*")
+WRAPUP_NEGATIVE_RE = re.compile(
+    r"(?:不要|未(?:明确)?要求|没有(?:明确)?要求|没(?:有)?要求|先别|暂不|无需)\s*(?:全部\s*)?(?:收尾|清理)"
+    r"|(?:收尾|清理).{0,8}(?:先别|不要|未要求|无需)"
+)
+WRAPUP_COMMAND_RE = re.compile(
+    r"^(?:那\s*)?(?:请\s*)?(?:全部\s*)?(?:收尾(?:掉)?(?:吧|一下)?|清理)"
+    r"(?=$|[\s，,。！？!?：:])"
+)
+
+
+def explicit_wrapup_prompt(text: Any, task: Optional[dict] = None, roll: Optional[dict] = None) -> bool:
+    """Recognize an explicit user wrapup command in a prompt, conservatively.
+
+    The main session often records the user's words as ``用户原话：<title>:收尾``
+    or ``用户原话：那收尾掉吧``.  Strip that known prefix and current fixed
+    title first, then accept only an anchored command phrase.  Negative wording
+    such as ``先别收尾`` and ``未要求清理`` is always rejected.
+    """
+    if not isinstance(text, str):
+        return False
+    value = text.strip()
+    prefixed = bool(WRAPUP_PROMPT_PREFIX_RE.match(value))
+    if prefixed:
+        value = WRAPUP_PROMPT_PREFIX_RE.sub("", value, count=1).lstrip()
+        for title in relay_fixed_titles(task, roll):
+            if value.startswith(title):
+                rest = value[len(title):]
+                if rest and rest[0] in " ：:":
+                    value = rest.lstrip(" ：:")
+                break
+    if WRAPUP_NEGATIVE_RE.search(value):
+        return False
+    if WRAPUP_COMMAND_RE.match(value):
+        return True
+    return not prefixed and bool(re.match(r"^(?:全部\s*)?(?:收尾(?:掉)?(?:吧|一下)?|清理)(?=$|[\s，,。！？!?：:])", value))
+
 
 def record_answered(name: str, text: str) -> None:
     """发给的是编排者（name 对得上某个 orch.json，多条取最新的，同 orch_rollups）时，在它的任务目录写 answered.json：
@@ -6372,8 +6624,9 @@ def record_answered(name: str, text: str) -> None:
     at = time.time()
     write_json_atomic(task["dir"] / ANSWERED_FILE, {"at": at, "rollup_digest": roll["digest"] if roll else None})
     with timeline_session(task["dir"]) as (_, new):
-        new.append(timeline_event("answered", at, "prompt", name=name, head=text.strip()[:PROMPT_HEAD_CHARS]))
-        if text.lstrip().startswith("收尾"):
+        new.append(timeline_event("answered", at, "prompt", name=name, head=text.strip()[:PROMPT_HEAD_CHARS],
+                                  prompt=text.strip()))
+        if explicit_wrapup_prompt(text, relay_task_for_dir(task["dir"]), roll):
             new.append(timeline_event("wrapup-sent", at, "prompt", name=name))
 
 
@@ -7535,11 +7788,25 @@ def main_watch_task(task: dict, agent: Optional[dict], cache: dict, idle_seconds
     时间线（统计用）也在这里补：note_agent_state 记编排者换的每一段，timeline_observe 记显示状态的变化和停了没更新。"""
     d = task["dir"]
     roll = read_rollup(d / "rollup.md")
-    if closed_after_done(d, roll, agent.get("agent_status", "unknown") if agent else "gone"):
-        return []
     path = d / MAIN_WATCH_FILE
     state = read_json_dict(path)
     before = dict(state)
+    marker = read_json_dict(d / WRAPUP_TAB_CLOSE_FILE)
+    terminal = bool(roll and (state.get("terminal_digest") == roll["digest"]
+                              or marker.get("terminal_digest") == roll["digest"]
+                              or relay_terminalize_after_wrapup(task, roll)))
+    if terminal:
+        state["terminal_digest"] = roll["digest"]
+        for digest_key, at_key in (("rollup_emitted", "rollup_emitted_at"),
+                                   ("relay_emitted", "relay_emitted_at")):
+            if state.get(digest_key) == roll["digest"]:
+                state.pop(digest_key, None)
+                state.pop(at_key, None)
+        if state != before:
+            write_json_atomic(path, state)
+        return []
+    if closed_after_done(d, roll, agent.get("agent_status", "unknown") if agent else "gone"):
+        return []
     shown, screen, events = main_agent_events(task, agent, roll["status"] if roll else "", state, cache, now)
     note_agent_state(task, shown, agent.get("state_change_seq") if agent else None, screen, now, "watch-main")
     roll, info = timeline_observe(task, now, "watch-main")
@@ -8002,6 +8269,7 @@ def board_reason(kind: str, text: str, since: Optional[float], source: str) -> d
 
 
 REQUEST_TITLE_RE = re.compile(r"^标题[：:]\s*(.+?)\s*$", re.M)
+REQUEST_REPO_RE = re.compile(r"^@仓库[：:]\s*(.+?)\s*$", re.M)
 
 
 def task_title(task: dict, roll: Optional[dict]) -> str:
