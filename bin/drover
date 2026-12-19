@@ -4833,40 +4833,112 @@ def task_wrapup_host(task: Optional[dict]) -> dict:
     """看板收尾兼容所需的生产宿主证据：编排者 kind、default_kind 和任务目录里所有 worker 记录的 kind。
     没有 worker 记录、记录缺 kind 或任一实际 worker 不是 Codex 都不把任务当成三层 Codex 链。"""
     if not task:
-        return {"orch_kind": None, "default_kind": None, "worker_kinds": [], "codex_chain": False}
+        return {"orch_kind": None, "default_kind": None, "worker_kinds": [], "codex_chain": False,
+                "user_preserve": False}
     worker_kinds = [read_json_dict(path).get("kind")
                     for path in sorted(Path(task["dir"]).glob("*.agent.json"))]
     orch_kind, default_kind = task.get("kind"), task.get("default_kind")
     return {"orch_kind": orch_kind, "default_kind": default_kind, "worker_kinds": worker_kinds,
             "codex_chain": (orch_kind == "codex" and default_kind == "codex" and bool(worker_kinds)
-                            and all(kind == "codex" for kind in worker_kinds))}
+                            and all(kind == "codex" for kind in worker_kinds)),
+            "user_preserve": user_requested_preserve(task)}
+
+
+USER_PRESERVE_TARGET_RE = r"(?:worktree|workspace|工作目录|工作区|分支)"
+USER_PRESERVE_NEGATIVE_RE = re.compile(
+    rf"(?:没有|未|没|从未|不曾)\s*(?:要求|明确要求|说|要)[^。\n]{{0,20}}(?:保留|清理)[^。\n]{{0,20}}{USER_PRESERVE_TARGET_RE}"
+)
+USER_PRESERVE_OTHER_RE = re.compile(rf"(?:其他|别的|另一个|上一(?:个)?任务|源仓库)[^。\n]{{0,20}}{USER_PRESERVE_TARGET_RE}")
+USER_PRESERVE_POSITIVE_RE = re.compile(
+    rf"(?:(?:我(?:明确)?(?:要求|要|说)|用户(?:明确)?(?:要求|要|说)|请|需要)\s*(?:保留|不要清理)[^。\n]{{0,20}}{USER_PRESERVE_TARGET_RE}"
+    rf"|(?:^|[\n，,。；;：:“「])\s*不要清理\s*(?:这[个些]\s*)?{USER_PRESERVE_TARGET_RE}(?=$|[\s，,。；;！!”」])"
+    rf"|{USER_PRESERVE_TARGET_RE}[^。\n]{{0,20}}(?:保留|不要清理))"
+)
+
+
+def user_requested_preserve(task: Optional[dict]) -> bool:
+    """只从现有用户来源区取明确的保留要求，不把 rollup 或编排者说明当成用户原话。"""
+    if not task:
+        return False
+    directory = Path(task["dir"])
+    sources = []
+    request = directory / "request.md"
+    with contextlib.suppress(OSError):
+        text = request.read_text(errors="replace")
+        user_part = re.split(r"(?m)^(?:目标|标题|@仓库|主会话已知上下文)[：:]", text, maxsplit=1)[0]
+        sources.append(user_part)
+    dispatch = directory / "dispatch.md"
+    with contextlib.suppress(OSError):
+        sources += [line for line in dispatch.read_text(errors="replace").splitlines()
+                    if "用户原话" in line or "用户定的（原文）" in line]
+    return any(USER_PRESERVE_POSITIVE_RE.search(text)
+               and not USER_PRESERVE_NEGATIVE_RE.search(text)
+               and not USER_PRESERVE_OTHER_RE.search(text)
+               for text in sources)
+
+
+def wrapup_result(roll: Optional[dict], host_evidence: Optional[dict] = None) -> dict:
+    """归一化收尾可操作性和产品展示语义；调用方不再从自由文本自行推断来源。"""
+    value = (roll["fields"].get("收尾") or "").strip() if roll else ""
+    if not value:
+        done = bool(roll and roll["status"].startswith("完成"))
+        reason = None if done else "还没完成"
+        return {"can": done, "hold": reason, "display": reason, "kind": "ready" if done else "hold", "written": False}
+    reason = re.sub(r"^先别[，,：:\s]*", "", value) or value
+    evidence = host_evidence or {}
+    if reason in WRAPUP_NO_CLEANUP_REASONS:
+        if roll and not roll["status"].startswith("完成"):
+            return {"can": False, "hold": "还没完成", "display": WRAPUP_NOT_REQUESTED_REASON,
+                    "kind": "not_requested", "written": True}
+        can = bool(roll and roll["status"].startswith("完成") and evidence.get("codex_chain"))
+        return {"can": can, "hold": None if can else reason, "display": WRAPUP_NOT_REQUESTED_REASON,
+                "kind": "not_requested", "written": True}
+    if reason == WRAPUP_USER_KEEP_REASON:
+        if evidence.get("user_preserve"):
+            return {"can": False, "hold": reason, "display": WRAPUP_USER_KEEP_REASON,
+                    "kind": "user_keep", "written": True}
+        return {"can": False, "hold": reason, "display": WRAPUP_ORCH_DEFER_REASON,
+                "kind": "deferred", "written": True}
+    if reason in WRAPUP_NOT_REQUESTED_REASONS:
+        return {"can": False, "hold": reason, "display": WRAPUP_NOT_REQUESTED_REASON,
+                "kind": "not_requested", "written": True}
+    if reason in WRAPUP_ORCH_DEFER_REASONS:
+        return {"can": False, "hold": reason, "display": WRAPUP_ORCH_DEFER_REASON,
+                "kind": "deferred", "written": True}
+    if reason.startswith(WRAPUP_DONE_REASON):
+        kind = "left" if WRAPUP_LEFT_RE.search(reason) else "done"
+        return {"can": False, "hold": reason, "display": reason, "kind": kind, "written": True}
+    if value.startswith("可以"):
+        return {"can": True, "hold": None, "display": None, "kind": "ready", "written": True}
+    return {"can": False, "hold": reason, "display": reason, "kind": "hold", "written": True}
 
 
 def rollup_wrapup(roll: Optional[dict], host_evidence: Optional[dict] = None) -> tuple[bool, Optional[str], bool]:
     """(能不能收尾, 不能的原因, 编排者写没写)。按 rollup 的"收尾："：以"可以"开头能；别的（"先别，<原因>"）不能，原因取"先别"
     后面那段。没写这一行时，状态是完成就算能，别的状态不能（原因"还没完成"）。编排者最清楚能不能收（比如有没推的改动），
     一键收尾靠它挡住不该收的；收尾本身没推送过的分支也不删、先问（flow/wrapup.md）。只有 Codex 编排链上的历史完成
-    rollup 把用户尚未触发清理写成两个已知原因时，才在完整三层 Codex 宿主证据下兼容为可接受收尾请求；其他宿主和先别原因继续 hold。"""
-    value = (roll["fields"].get("收尾") or "").strip() if roll else ""
-    if value:
-        reason = re.sub(r"^先别[，,：:\s]*", "", value) or value
-        if reason in WRAPUP_NO_CLEANUP_REASONS:
-            if roll and not roll["status"].startswith("完成"):
-                return False, "还没完成", True
-            if roll and roll["status"].startswith("完成") and (host_evidence or {}).get("codex_chain"):
-                return True, None, True
-        return (True, None, True) if value.startswith("可以") else (False, reason, True)
-    return (True, None, False) if roll and roll["status"].startswith("完成") else (False, "还没完成", False)
+    rollup 把用户尚未触发清理写成两个已知原因时，才在完整三层 Codex 宿主证据下兼容为可接受收尾请求；其他宿主和先别原因继续 hold。
+    看板展示使用同一归一化结果的 display 字段，不把自由文本当成用户来源。"""
+    result = wrapup_result(roll, host_evidence)
+    return result["can"], result["hold"], result["written"]
 
 
 def task_wrapup(roll: Optional[dict], unread: bool, unrelayed: bool = False,
                 host_evidence: Optional[dict] = None) -> tuple[bool, Optional[str]]:
     """看板的收尾格、一键收尾名单（wrapup_ready）用的 (能不能收尾, 不能的原因)：编排者在 rollup 里说可以（rollup_wrapup），而且
     主会话读过这一版。还没审、没转达的结论不能被一句"全部收尾"收掉（会删掉用户还没看到结论的任务的 worktree），原因写
-    WRAPUP_UNREAD_REASON；编排者自己写了先别的照它的原因。host_evidence 由 task_wrapup_host 从生产状态文件核对，兼容边界只在
+    WRAPUP_UNREAD_REASON；看板展示的原因由统一归一化结果提供。host_evidence 由 task_wrapup_host 从生产状态文件核对，兼容边界只在
     完整 Codex 编排链生效。"""
-    can, hold, _ = rollup_wrapup(roll, host_evidence)
-    return (False, WRAPUP_UNREAD_REASON) if can and (unread or unrelayed) else (can, hold)
+    result = task_wrapup_result(roll, unread, unrelayed, host_evidence)
+    return result["can"], result["hold"]
+
+
+def task_wrapup_result(roll: Optional[dict], unread: bool, unrelayed: bool = False,
+                       host_evidence: Optional[dict] = None) -> dict:
+    result = wrapup_result(roll, host_evidence)
+    if result["can"] and (unread or unrelayed):
+        return {**result, "can": False, "hold": WRAPUP_UNREAD_REASON, "display": WRAPUP_UNREAD_REASON, "kind": "hold"}
+    return result
 
 
 def rollup_flags(slug_dir: Path, roll: Optional[dict]) -> tuple[bool, Optional[float]]:
@@ -7672,7 +7744,7 @@ BOARD_STATE_PREFIX = {"受阻": "受阻：", "需要换编排者": "换编排者
 BOARD_WRAPUP_BUTTON = "[收尾]"
 # 横向滚动提示行两头能点的按钮（ASCII：以前的 ◀ ▶ 宽度不定，画成两格时点不准）
 BOARD_SCROLL_LEFT, BOARD_SCROLL_RIGHT = "[<]", "[>]"
-# 收尾格的五种写法：(--live, Markdown, --plain 行末)。clicked：看板上点过、rollup 还没在点了之后重写、不到
+# 收尾格的写法：(--live, Markdown, --plain 行末)。clicked：看板上点过、rollup 还没在点了之后重写、不到
 # WRAPUP_CLICK_SECONDS（主会话没收这个任务时 30 分钟后变回能点）；done：编排者写了"收尾：先别，已经收尾过了"（flow/wrapup.md
 # 第 8 步的固定写法，原因以 WRAPUP_DONE_REASON 开头）；left：收尾做完但留了东西，"收尾：先别，已经收尾过了，留 <留了
 # 什么>"（WRAPUP_LEFT_RE 取出留了什么，同 hold 的原因截到 BOARD_HOLD_WIDTH；以前只能写
@@ -7685,6 +7757,15 @@ WRAPUP_DONE_REASON = "已经收尾"
 WRAPUP_UNREAD_REASON = "结论还没转达"  # 完成、收尾可以、主会话还没读这一版：先别（task_wrapup）
 # 已有完成 rollup 中的两个旧写法。它们描述用户尚未触发清理，不是任务阻塞。
 WRAPUP_NO_CLEANUP_REASONS = frozenset(("用户未要求清理", "工作目录和分支保留，等待明确清理指令"))
+WRAPUP_USER_KEEP_REASON = "用户要求保留"
+WRAPUP_NOT_REQUESTED_REASON = "尚未收到收尾指令"
+WRAPUP_ORCH_DEFER_REASON = "编排者建议暂缓清理"
+WRAPUP_NOT_REQUESTED_REASONS = frozenset((
+    "用户未要求提交或推送，worktree 保留供主会话检查",
+))
+WRAPUP_ORCH_DEFER_REASONS = frozenset((
+    "按要求不收尾，工作目录与分支保留",
+))
 WRAPUP_LEFT_RE = re.compile(r"[，,]\s*留\s*(\S.*)$")
 BOARD_PENDING_MAX = 3
 BOARD_TAB_FILE = STATE_HOME / "board-tab.json"  # --tab 开的看板 tab（见 board_tab 上面的说明）
@@ -7732,7 +7813,8 @@ BOARD_DESCRIPTION = f"""\
   代号       slug；{BOARD_LIMITS[4]} 格
   收尾       {BOARD_WRAPUP_BUTTON}（能收尾）/ 收尾中（看板上点过、rollup 还没在点了之后重写、不到 {WRAPUP_CLICK_SECONDS // 60} 分钟）/
              已收尾（"收尾：先别，已经收尾过了"）/ 已收尾，留 <留了什么，≤10 字>（"…，留 <留了什么>"：收尾做完但留了东西，
-             不能点）/ 先别：<原因，≤10 字>（主会话还没读这一版的写"先别：{WRAPUP_UNREAD_REASON}"）；不截
+             不能点）/ 先别：<原因，≤10 字>（主会话还没读这一版的写"先别：{WRAPUP_UNREAD_REASON}"；无用户来源的保留写法显示为
+             "编排者建议暂缓清理"，未收到收尾指令或历史清理写法显示为"尚未收到收尾指令"）；不截
 提醒（rollup 的"提醒："）跟着它的任务写（几个任务写了同一句各自都写）：--live 写在那个任务最后一行下面，任务列空着、后面
 画出来的几列合成一格"提醒：<原文>"（按这一格的宽度折行，最多 {BOARD_WRAP_LINES} 行，超了末尾"..."；滚动以后跟着画出来的列
 重新折），和任务行之间有一条线，合并的几列在线上收成 ┴；--plain 和退回的列表是这个任务的第三行；Markdown 表格不能合并格子，
@@ -7943,7 +8025,8 @@ def board_row(task: dict, agent: Optional[dict], roll: Optional[dict], screen_st
         if answered:
             reasons.append(board_reason("answered", BOARD_ANSWERED, answered_at, "answered"))
     reason = "、".join(r["text"] for r in reasons) or None
-    can_wrapup, hold = task_wrapup(roll, unread, unrelayed, task_wrapup_host(task))
+    wrapup = task_wrapup_result(roll, unread, unrelayed, task_wrapup_host(task))
+    can_wrapup, hold = wrapup["can"], wrapup["display"]
     state, state_since = info["state"], info["since"]
     end = state_since if state == "完成" else now  # 总耗时：完成的算到这一段完成开始
     clicked_at = as_float(read_json_dict(d / WRAPUP_CLICKED_FILE).get("at"))
@@ -7963,7 +8046,7 @@ def board_row(task: dict, agent: Optional[dict], roll: Optional[dict], screen_st
             "wrapup_clicked": clicked, "note": (roll["fields"].get("提醒") or None) if roll else None,
             "tab_id": task.get("tab_id"),
             "_mtime": roll["mtime"] if roll else float("inf"), "_done": status.startswith("完成"),
-            "_state_text": board_state_text(state, roll)}
+            "_state_text": board_state_text(state, roll), "_wrapup_kind": wrapup["kind"]}
 
 
 def board_agents() -> list:
@@ -8067,22 +8150,29 @@ def board_box_cells(cells: list) -> list:
 
 
 def board_wrapup(r: dict, view: dict) -> tuple[str, str]:
-    """完成表"收尾"那一格：(种类, 原因)，种类见 BOARD_WRAPUP_TEXT；原因 hold 是"先别"的原因、left 是留了什么（原文，
-    board_wrapup_text 再截），别的种类是空的。"""
+    """完成表"收尾"那一格：(种类, 原因)，种类由 board_row 的统一收尾归一化结果提供。"""
     if r["slug"] in view["ready"]:
-        return ("clicked" if r["wrapup_clicked"] else "ready"), ""
-    reason = r["wrapup_reason"] or ""
-    if reason.startswith(WRAPUP_DONE_REASON):
-        left = WRAPUP_LEFT_RE.search(reason)
-        return ("left", left.group(1)) if left else ("done", "")
-    return "hold", reason
+        if r["wrapup_clicked"]:
+            return "clicked", ""
+        return (r["_wrapup_kind"], r["wrapup_reason"]) if r["_wrapup_kind"] != "ready" else ("ready", "")
+    if r["_wrapup_kind"] in ("done", "left"):
+        reason = r["wrapup_reason"] or ""
+        if r["_wrapup_kind"] == "left":
+            left = WRAPUP_LEFT_RE.search(reason)
+            return "left", left.group(1) if left else ""
+        return "done", ""
+    return r["_wrapup_kind"], r["wrapup_reason"] or ""
 
 
 def board_wrapup_text(r: dict, view: dict, style: int) -> str:
     """收尾格的文字，style 是 BOARD_WRAPUP_TEXT 里的第几种写法（0 --live、1 Markdown、2 --plain）。"先别"的原因、留了什么
     截到 BOARD_HOLD_WIDTH；表格的两种（0、1）先换掉宽度不定的字（board_ascii）再截。"""
     kind, reason = board_wrapup(r, view)
-    return BOARD_WRAPUP_TEXT[kind][style].format(fit_width(board_ascii(reason) if style < 2 else reason, BOARD_HOLD_WIDTH))
+    if style == 0 and kind == "not_requested" and r["slug"] in view["ready"] and not r["wrapup_clicked"]:
+        return BOARD_WRAPUP_BUTTON
+    text_kind = kind if kind in BOARD_WRAPUP_TEXT else "hold"
+    return BOARD_WRAPUP_TEXT[text_kind][style].format(
+        fit_width(board_ascii(reason) if style < 2 else reason, BOARD_HOLD_WIDTH))
 
 
 def board_main_line(view: dict) -> str:
@@ -8107,7 +8197,7 @@ def board_list(group: dict, view: dict, buttons: bool) -> list:
         button = None
         if group["key"] == "done":
             tail += "｜" + board_wrapup_text(r, view, 2)
-            button = r["slug"] if buttons and board_wrapup(r, view)[0] == "ready" else None
+            button = r["slug"] if buttons and board_wrapup(r, view)[0] in ("ready", "not_requested") else None
         out += [(f"· {board_task_name(r)}", button), (tail, None)] + ([(f"  提醒：{r['note']}", None)] if r["note"] else [])
     return out
 
@@ -8294,7 +8384,8 @@ def board_frame(view: dict, now: float, width: int, extra: tuple, mouse: bool, o
             start = starts[cols.index(wrapup_col)]
             regions += [{"line": len(lines) + firsts[i], "start": start, "end": start + text_width(BOARD_WRAPUP_BUTTON),
                          "action": board_send_action([r["slug"]], False)}
-                        for i, r in enumerate(group["rows"]) if board_wrapup(r, view)[0] == "ready"]
+                        for i, r in enumerate(group["rows"])
+                        if board_wrapup(r, view)[0] in ("ready", "not_requested")]
         lines += box
     if layout and (layout[2] or layout[3]):
         lines.append("")
@@ -16406,7 +16497,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--json", action="store_true",
                       help="输出 JSON：generated、counts（main / user / orch / wrapup / total）、tasks（slug、name、group、status、"
                            "agent_status、screen_status、reason、reasons（每个原因的 kind、text、since、since_source）、summary、"
-                           "age_minutes、rollup_mtime、unread、answered_after_rollup、wrapup（ready / hold）、wrapup_reason、"
+                           "age_minutes、rollup_mtime、unread、answered_after_rollup、wrapup（ready / hold）、wrapup_reason（统一展示原因）、"
                            "deliverables（旧 rollup 的\"## 交付\"：kind：look / doing / user / note、item、status；没有是 []）、"
                            "title、ask、display_state、state_since、state_seconds、total_seconds、wrapup_clicked、note、tab_id）、"
                            "wrapup_ready（能一键收尾的 slug，点过的也算；主会话还没读这一版的不算）、"

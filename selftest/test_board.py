@@ -99,7 +99,8 @@ class BoardTestCase(DroverTestCase):
     def task(self, slug: str, name: str, status: str = None, *, parent: str = None, summary: str = None,
              sections: dict = None, age: float = 0, read: bool = False, answered_ago: float = None,
              deliver: list = None, wrapup: str = None, title: str = None, ask: str = None, note: str = None,
-             kind: str = "claude", default_kind: str = None, worker_kind: str = None, relayed: bool = False) -> None:
+             kind: str = "claude", default_kind: str = None, worker_kind: str = None, relayed: bool = False,
+             user_source: str = None) -> None:
         """建一个任务：orch.json；status 不是 None 时写 rollup.md（开头按 dispatch.md 的顺序：状态、标题、摘要、要你做、收尾、
         提醒，再是旧的"## 交付"、各节），修改时间拨到 age 秒前；read 时主会话用 drover rollup 读一遍（已读，main_rollup）；answered_ago 不是 None
         时写 answered.json（那么多秒前转过答复，digest 是现在这份 rollup 的：转答复之后 rollup 没变）。"""
@@ -112,6 +113,8 @@ class BoardTestCase(DroverTestCase):
             (d / f"worker-{slug}.agent.json").write_text(json.dumps(
                 {"name": f"worker-{slug}", "slug": slug, "kind": worker_kind, "state": "running"},
                 ensure_ascii=False))
+        if user_source:
+            (d / "request.md").write_text(f"用户原话\n{user_source}\n目标：测试收尾归因\n")
         if status is not None:
             head = (("标题", title), ("摘要", summary), ("要你做", ask), ("收尾", wrapup), ("提醒", note))
             lines = [f"# {slug}", f"状态：{status}", *[f"{k}：{v}" for k, v in head if v], ""]
@@ -526,25 +529,87 @@ class BoardOutputTests(BoardTestCase):
         tasks = {task["slug"]: task for task in out["tasks"]}
         self.assertEqual(set(out["wrapup_ready"]), {"t-legacy-user", "t-legacy-wait"})
         for slug in ("t-legacy-user", "t-legacy-wait"):
-            self.assertEqual((tasks[slug]["wrapup"], tasks[slug]["wrapup_reason"]), ("ready", None))
+            self.assertEqual((tasks[slug]["wrapup"], tasks[slug]["wrapup_reason"]), ("ready", "尚未收到收尾指令"))
         self.assertEqual((tasks["t-real-hold"]["wrapup"], tasks["t-real-hold"]["wrapup_reason"]),
                          ("hold", "未推送远端"))
         self.assertEqual((tasks["t-claude-legacy"]["wrapup"], tasks["t-claude-legacy"]["wrapup_reason"]),
-                         ("hold", "用户未要求清理"))
+                         ("hold", "尚未收到收尾指令"))
         md = self.board()
-        self.assertIn("| t-legacy-user | 已推送上线，工作区保留 | 无 | 1 小时 | t-legacy-user | 可以 |", md)
-        self.assertIn("| t-legacy-wait | 已正式集成并部署 | 无 | 1 小时 | t-legacy-wait | 可以 |", md)
+        self.assertIn("| t-legacy-user | 已推送上线，工作区保留 | 无 | 1 小时 | t-legacy-user | 先别：尚未收到收尾指令 |", md)
+        self.assertIn("| t-legacy-wait | 已正式集成并部署 | 无 | 1 小时 | t-legacy-wait | 先别：尚未收到收尾指令 |", md)
         self.assertIn("| t-real-hold | 还缺远端核对 | 无 | 1 小时 | t-real-hold | 先别：未推送远端 |", md)
-        self.assertIn("| t-claude-legacy | Claude 已上线，工作区保留 | 无 | 1 小时 | t-claude-legacy | 先别：用户未要求清理 |", md)
+        self.assertIn("| t-claude-legacy | Claude 已上线，工作区保留 | 无 | 1 小时 | t-claude-legacy | 先别：尚未收到收尾指令 |", md)
         plain = self.board("--plain")
         self.assertIn("t-legacy-user", plain)
-        self.assertIn("｜可以收尾", plain)
+        self.assertIn("｜先别收尾：尚未收到收尾指令", plain)
         self.assertIn("｜先别收尾：未推送远端", plain)
-        self.assertIn("｜先别收尾：用户未要求清理", plain)
+        self.assertNotIn("｜先别收尾：用户未要求清理", plain)
         live = self.live_lines(200)
-        self.assertIn("│ 可以", "\n".join(live))
+        self.assertIn("│ 先别：尚未收到收尾指令", "\n".join(live))
         self.assertIn("│ 先别：未推送远端", "\n".join(live))
-        self.assertIn("│ 先别：用户未要求清理", "\n".join(live))
+        self.assertNotIn("│ 先别：用户未要求清理", "\n".join(live))
+
+    def test_wrapup_reason_provenance_matrix(self) -> None:
+        """收尾原因按来源归一化：用户来源才显示用户要求，编排者文字和历史写法不冒充用户。"""
+        keep_cases = {
+            "t-user-keep": ("请保留这个 worktree，方便后续检查。", "用户要求保留"),
+            "t-keep-worktree": ("不要清理这个 worktree", "用户要求保留"),
+            "t-keep-dir": ("不要清理工作目录", "用户要求保留"),
+            "t-negated-keep": ("用户没有要求保留这些工作区", "编排者建议暂缓清理"),
+            "t-unverified-keep": (None, "编排者建议暂缓清理"),
+        }
+        for slug, (source, _) in keep_cases.items():
+            self.task(slug, f"orch-{slug}", "完成", summary="核对保留来源", wrapup="先别，用户要求保留",
+                      age=HOUR, read=True, relayed=True, user_source=source)
+        self.task("t-orch-defer", "orch-orch-defer", "完成", summary="编排者建议暂缓",
+                  wrapup="先别，按要求不收尾，工作目录与分支保留", age=HOUR, read=True, relayed=True)
+        self.task("t-not-requested", "orch-not-requested", "完成", summary="供主会话检查",
+                  wrapup="先别，用户未要求提交或推送，worktree 保留供主会话检查", age=HOUR, read=True, relayed=True)
+        for slug, reason in (("t-legacy-user", "用户未要求清理"),
+                             ("t-legacy-wait", "工作目录和分支保留，等待明确清理指令")):
+            self.task(slug, f"orch-{slug}", "完成", summary="历史完成写法", wrapup=f"先别，{reason}", age=HOUR,
+                      read=True, relayed=True, kind="codex", default_kind="codex", worker_kind="codex")
+        self.task("t-legacy-claude", "orch-legacy-claude", "完成", summary="Claude 历史写法",
+                  wrapup="先别，用户未要求清理", age=HOUR, read=True, relayed=True,
+                  kind="claude", default_kind="claude", worker_kind="claude")
+        self.task("t-legacy-incomplete", "orch-legacy-incomplete", "进行中", summary="历史写法但尚未完成",
+                  wrapup="先别，用户未要求清理", age=HOUR, read=True, relayed=True,
+                  kind="codex", default_kind="codex", worker_kind="codex")
+        self.task("t-unpushed", "orch-unpushed", "完成", summary="远端还没核对", wrapup="先别，未推送远端",
+                  age=HOUR, read=True, relayed=True)
+        self.task("t-left", "orch-left", "完成", summary="收尾后仍留一项",
+                  wrapup="先别，已经收尾过了，留 1 个 worktree", age=HOUR, read=True, relayed=True)
+        self.set_agents(**{name: {"status": "idle", "screen": NORMAL} for name in (
+            *(f"orch-{slug}" for slug in keep_cases), "orch-orch-defer", "orch-not-requested",
+            "orch-t-legacy-user", "orch-t-legacy-wait", "orch-legacy-claude", "orch-legacy-incomplete",
+            "orch-unpushed", "orch-left")})
+
+        out = json.loads(self.board("--json"))
+        tasks = {task["slug"]: task for task in out["tasks"]}
+        for slug, (source, reason) in keep_cases.items():
+            with self.subTest(user_source=source):
+                self.assertEqual((tasks[slug]["wrapup"], tasks[slug]["wrapup_reason"]), ("hold", reason))
+        self.assertEqual((tasks["t-orch-defer"]["wrapup"], tasks["t-orch-defer"]["wrapup_reason"]),
+                         ("hold", "编排者建议暂缓清理"))
+        for slug in ("t-not-requested", "t-legacy-user", "t-legacy-wait", "t-legacy-claude"):
+            expected = "ready" if slug in ("t-legacy-user", "t-legacy-wait") else "hold"
+            self.assertEqual((tasks[slug]["wrapup"], tasks[slug]["wrapup_reason"]),
+                             (expected, "尚未收到收尾指令"))
+        self.assertEqual((tasks["t-legacy-incomplete"]["wrapup"], tasks["t-legacy-incomplete"]["wrapup_reason"]),
+                         ("hold", "尚未收到收尾指令"))
+        self.assertEqual((tasks["t-unpushed"]["wrapup"], tasks["t-unpushed"]["wrapup_reason"]),
+                         ("hold", "未推送远端"))
+        self.assertEqual((tasks["t-left"]["wrapup"], tasks["t-left"]["wrapup_reason"]),
+                         ("hold", "已经收尾过了，留 1 个 worktree"))
+        self.assertEqual(set(out["wrapup_ready"]), {"t-legacy-user", "t-legacy-wait"})
+
+        md = self.board()
+        plain = self.board("--plain")
+        for slug, (_, reason) in keep_cases.items():
+            self.assertIn(f"| {slug} | 先别：{reason} |", md)
+        for text in ("用户要求保留", "编排者建议暂缓清理", "尚未收到收尾指令", "未推送远端", "已收尾，留 1 个 worktree"):
+            self.assertIn(text, md)
+            self.assertIn(text, plain)
 
     def test_legacy_no_cleanup_reasons_hold_for_claude_main_chain(self) -> None:
         """Claude 主会话→编排者→worker 链不继承 Codex 历史兼容，两个旧写法都保持真实 hold。"""
@@ -562,9 +627,9 @@ class BoardOutputTests(BoardTestCase):
         tasks = {task["slug"]: task for task in out["tasks"]}
         self.assertEqual(out["wrapup_ready"], [])
         self.assertEqual((tasks["t-claude-user"]["wrapup"], tasks["t-claude-user"]["wrapup_reason"]),
-                         ("hold", "用户未要求清理"))
+                         ("hold", "尚未收到收尾指令"))
         self.assertEqual((tasks["t-claude-wait"]["wrapup"], tasks["t-claude-wait"]["wrapup_reason"]),
-                         ("hold", "工作目录和分支保留，等待明确清理指令"))
+                         ("hold", "尚未收到收尾指令"))
 
     def test_legacy_no_cleanup_reasons_hold_for_mixed_codex_orch_claude_main(self) -> None:
         """Codex 编排者但 default_kind 记录 Claude 主会话时，缺完整三层 Codex 证据，旧原因保持 hold。"""
@@ -576,7 +641,7 @@ class BoardOutputTests(BoardTestCase):
         out = json.loads(self.board("--json"))
         task = next(item for item in out["tasks"] if item["slug"] == "t-codex-orch-claude-main")
         self.assertEqual((task["wrapup"], task["wrapup_reason"], out["wrapup_ready"]),
-                         ("hold", "用户未要求清理", []))
+                         ("hold", "尚未收到收尾指令", []))
 
     def test_legacy_no_cleanup_reasons_hold_for_codex_main_claude_worker(self) -> None:
         """Codex 主会话和编排者但实际 worker 是 Claude 时，旧原因保持 hold。"""
@@ -588,7 +653,7 @@ class BoardOutputTests(BoardTestCase):
         out = json.loads(self.board("--json"))
         task = next(item for item in out["tasks"] if item["slug"] == "t-codex-main-claude-worker")
         self.assertEqual((task["wrapup"], task["wrapup_reason"], out["wrapup_ready"]),
-                         ("hold", "工作目录和分支保留，等待明确清理指令", []))
+                         ("hold", "尚未收到收尾指令", []))
 
     def test_legacy_no_cleanup_reasons_hold_without_worker_evidence(self) -> None:
         """Codex 主会话与编排者都有记录但没有 worker 记录时，不把缺证据当成三层 Codex。"""
@@ -600,7 +665,7 @@ class BoardOutputTests(BoardTestCase):
         out = json.loads(self.board("--json"))
         task = next(item for item in out["tasks"] if item["slug"] == "t-codex-no-worker-record")
         self.assertEqual((task["wrapup"], task["wrapup_reason"], out["wrapup_ready"]),
-                         ("hold", "用户未要求清理", []))
+                         ("hold", "尚未收到收尾指令", []))
 
     def test_answered_by_content(self) -> None:
         """"转过答复、rollup 还没更新"按内容比（answered.json 记的 digest），不按修改时间：编排者把 rollup 原样重写（修改时间
