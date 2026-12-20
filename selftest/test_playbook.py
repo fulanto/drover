@@ -628,6 +628,35 @@ class BriefTemplateTests(PlaybookTestBase):
                           "外部平台（厂商 API、云模型平台）读不到代码的，查它的官方文档（写链接和段落）），"
                           "根因落在任务书\"不做\"的范围里也照写，不标\"不在范围\"", head)
 
+    def test_progress_file_and_reread_after_compaction(self) -> None:
+        # 上下文快满时原地压缩接着做（用户定的）：claude、codex、--survey 的任务书都让 worker 边做边记进度文件、
+        # 被自动压缩后先重读任务书、编排者发来的文件和进度文件；约束和完成协议里各一句，两种宿主这几句逐字相同
+        slug_dir = self.state / "selftest-playbook"
+        progress = f"`{slug_dir / 'st-agent.progress.md'}`"
+        survey_task = TASK + "\n### 摸底时要写清\n只点影响决策的问题。\n"
+        lines_by_kind = {}
+        for kind in ("claude", "codex"):
+            plain = self.brief(kind, self.repo)["prompt"]
+            survey = self.brief(kind, self.repo, "--survey", task=survey_task)["prompt"]
+            for mode, prompt in (("plain", plain), ("survey", survey)):
+                rules = prompt[prompt.index("## 约束"):prompt.index("\n## ", prompt.index("## 约束"))]
+                protocol = prompt[prompt.index("## 完成协议"):]
+                for section in (rules, protocol):
+                    self.assertIn(progress, section, (kind, mode))
+                    self.assertIn(f"先重读任务书 `{slug_dir / 'st-agent.prompt.md'}`", section, (kind, mode))
+                self.assertIn("上下文快满了不用停下、不用报告", rules)
+                self.assertIn("被自动压缩后（对话开头变成一段摘要）", rules)
+                self.assertIn(f"编排者之后发给你的文件（`{slug_dir}/` 下以 `st-agent.` 开头的补充、纠正、答复）", rules)
+                self.assertIn("做完了什么（文件、函数、用例、heavy 流水号）、剩下什么、任务书和编排者发来的文件里定的事、"
+                              "试过走不通的路", rules)
+                self.assertIn("用写文件的工具写，不用 shell 追加", rules)
+                self.assertIn("只在对话里说过的细节可能丢", rules)
+                lines_by_kind[kind, mode] = [line for line in prompt.splitlines() if progress in line]
+                self.assertEqual(len(lines_by_kind[kind, mode]), 2, (kind, mode))
+        for mode in ("plain", "survey"):
+            self.assertEqual(lines_by_kind["claude", mode], lines_by_kind["codex", mode], mode)
+        self.assertEqual(lines_by_kind["claude", "plain"], lines_by_kind["claude", "survey"])
+
     def test_send_waits_until_working(self) -> None:
         # --send 的 prompt 等到 agent 开工（working）或停下就返回，和 prompt 子命令、orch-start 用同一组参数
         planned = self.brief("claude", self.repo, "--send")["planned"]

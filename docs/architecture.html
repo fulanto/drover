@@ -1810,7 +1810,7 @@ footer.end { margin-top: 64px; font-size: 13px; color: var(--muted); display: fl
       <h3>为什么非得是一页</h3>
       <p>主会话的上下文才是最稀缺的资源。它同时盯着好几个任务，每个任务只占一页，才不会被某个任务的日志和 diff 挤爆。主会话读 rollup 用 <code>drover rollup</code>，读了 drover 就记为已读，<code>watch --main</code> 不会再为这一版叫醒它。要细节的时候，可以让编排者答，或者直接 <code>herdr agent focus &lt;编排者名&gt;</code> 去它的窗口聊。</p>
       <p>开头那几行写短：看板每格有长度上限，超出的折行或截掉。“收尾：先别，&lt;原因&gt;”是一键收尾前挡住不该收的那一道，比如还有没推的改动。</p>
-      <p>编排者自己的上下文快满时，把进度写全到状态文件，rollup 标“需要换编排者”，主会话用 <code>orch-start --args "resume &lt;slug&gt;"</code> 换一只新的狗接着赶。</p>
+      <p>编排者自己的上下文快满时不停下：平时就把进度记进状态文件，被自动压缩后先重读流程文档、request.md、状态文件和 rollup 再接着做。只有压缩后出错（忘了定过的事、反复做同一步）或者请求太大被接口断开，才把进度写全、rollup 标“需要换编排者”，主会话用 <code>orch-start --args "resume &lt;slug&gt;"</code> 换一只新的狗接着赶。Claude 和 Codex 同一条。</p>
     </div>
   </div>
 </section>
@@ -2185,7 +2185,7 @@ footer.end { margin-top: 64px; font-size: 13px; color: var(--muted); display: fl
       </ul>
     </div>
   </div>
-  <div class="prose"><p class="small">失败也分原因处理：上下文用满就缩小范围换新 agent，进程退出就 resume，原地打转就换 kind（claude 换 codex 或反过来），理解偏了先分清是 worker 偏了还是任务书偏了。同一个任务两次重试仍失败，就停下重新规划。</p></div>
+  <div class="prose"><p class="small">失败也分原因处理：被自动压缩后出错、请求太大被断开就先拆小剩下的、换新 agent（只是快满、压缩过的照常等它做完），进程退出就 resume，原地打转就换 kind（claude 换 codex 或反过来），理解偏了先分清是 worker 偏了还是任务书偏了。同一个任务两次重试仍失败，就停下重新规划。</p></div>
 </section>
 
 <div class="fence" aria-hidden="true"></div>

@@ -3826,7 +3826,8 @@ ORCH_KICKOFF = """你是任务 {slug} 的「编排者」（orchestrator），由
 2. {load_skill}
    参数里有 resume 时，是接手之前的编排者：先读 ~/.drover/{slug}/dispatch.md 和 rollup.md 恢复进度，按 dispatch.md「子模式」的 resume 接着做，不要从头分析。
 3. request.md 里的「目标」是主会话在第一条回复里给用户的复述（用户纠正过就是纠正后的），直接用它当这个任务的目标，不用再复述；每份 worker 任务书（brief --goal）和最终汇报都以它开头。读完代码发现用户要的改动行不通、或者目标本身理解错了，把证据写进 {rollup}，状态标「等你决定」后停下，不要自己改方向。request.md 里没有「目标」时，按 dispatch.md 第 1.1 节自己写一段，放进 rollup 的「当前进度」，照常往下走。
-4. 之后按 dispatch.md 的「编排者模式」一节运行：所有要用户确认或决定的事，以及阶段结论和最终汇报，都写进 {rollup}，写完就停下（结束这一轮），等主会话转达用户的答复。不要用向用户提问的工具（{ask_tool}），用户不看这个窗口。用户直接在这个窗口跟你说话时，可以直接回答。{model_note}
+4. 之后按 dispatch.md 的「编排者模式」一节运行：所有要用户确认或决定的事，以及阶段结论和最终汇报，都写进 {rollup}，写完就停下（结束这一轮），等主会话转达用户的答复。不要用向用户提问的工具（{ask_tool}），用户不看这个窗口。用户直接在这个窗口跟你说话时，可以直接回答。
+{reread}{model_note}
 {host_notes}
 {routing}（CLAUDE.md 引用的就是它）的路由规则是给主会话用的，你忽略它。"""
 
@@ -3837,9 +3838,19 @@ ORCH_SUB_KICKOFF = """你是任务 {slug} 的「子编排者」，由上层编�
 2. {load_skill}
    参数里有 resume 时，是接手之前的子编排者：先读 ~/.drover/{slug}/dispatch.md 和 rollup.md 恢复进度，按 dispatch.md「子模式」的 resume 接着做，不要从头分析。
 3. request.md 里的「目标」是上层给你的目标（开头是用户的目标），直接用它，不用再复述；每份 worker 任务书（brief --goal）和最终汇报都以它开头。发现行不通或者和其他仓库的约定对不上，把证据写进 {rollup}，状态标「等你决定」后停下。
-4. 之后先读 ~/.drover/pkg/flow/sub-orch.md（子编排者的规则，从 dispatch.md 拆出来的），照它运行：要决定的事、阶段结论都写进 {rollup}，写完就停下，等上层编排者转达答复（上层读你的 rollup，用户和主会话不直接看）。条目验收通过后在 rollup 写「等上层转达提交推送」并停下；收到上层转达的「提交推送」（写明用户已要求推送、带用户原话和这个仓库的目标分支）再提交、集成、检查、迁移、推送，没带这些的不做、写进 rollup 问上层。不要用向用户提问的工具（{ask_tool}）。{model_note}
+4. 之后先读 ~/.drover/pkg/flow/sub-orch.md（子编排者的规则，从 dispatch.md 拆出来的），照它运行：要决定的事、阶段结论都写进 {rollup}，写完就停下，等上层编排者转达答复（上层读你的 rollup，用户和主会话不直接看）。条目验收通过后在 rollup 写「等上层转达提交推送」并停下；收到上层转达的「提交推送」（写明用户已要求推送、带用户原话和这个仓库的目标分支）再提交、集成、检查、迁移、推送，没带这些的不做、写进 rollup 问上层。不要用向用户提问的工具（{ask_tool}）。
+{reread}{model_note}
 {host_notes}
 {routing}（CLAUDE.md 引用的就是它）的路由规则是给主会话用的，你忽略它。"""
+
+# 编排者被自动压缩后先重读哪几份（编排者、子编排者，两种宿主同一句；规则在 dispatch.md 编排者模式"你自己的上下文"）。
+# 开场 prompt 里也写，是因为 Claude Code 压缩后重挂技能正文只留前 5,000 token（code.claude.com/docs/en/skills
+# #skill-content-lifecycle），dispatch.md 里那条规则在这之后、带不回来；Codex 编排者的流程文档是 shell 读进对话的，
+# 压缩时跟着对话一起换成摘要（Codex 文档没写压缩后重新带回读过的文件）。开场 prompt 是第一条用户消息，比读进来的文件更可能留在摘要里
+# （how-claude-code-works#when-context-fills-up："The summary keeps your requests"；这一点 Codex 文档没写，未核实）。
+ORCH_REREAD = ("   上下文快满了不用停下：被自动压缩后（对话开头变成一段摘要），先重读{docs}、{request}、"
+               "状态文件 ~/.drover/{slug}/dispatch.md 和 {rollup}，再接着做；只有压缩后出错、或请求太大被接口断开才标"
+               "「需要换编排者」（dispatch.md「编排者模式」的「你自己的上下文」）。")
 
 
 def orch_model_note(slug: str, kind: str, model: Optional[str], effort: Optional[str]) -> str:
@@ -4101,12 +4112,15 @@ def cmd_orch_start(a: argparse.Namespace) -> dict:
     if parent:
         skill_args = f"--orch {a.slug} --parent {parent} {a.args or ''}".strip()
         template = ORCH_SUB_KICKOFF
+        docs = f"流程文档 {DISPATCH_DOC} 和 {DISPATCH_DOC.parent / 'sub-orch.md'}"
     else:
         skill_args = f"--orch {a.slug} {a.args or ''}".strip()
         template = ORCH_KICKOFF
+        docs = f"流程文档 {DISPATCH_DOC}"
     kickoff = template.format(slug=a.slug, parent=parent, request=request, rollup=rollup, workspace=ORCH_CWD,
                               routing=ROUTING_FILE,
                               load_skill=host["load_skill"].format(skill_args=skill_args),
+                              reread=ORCH_REREAD.format(docs=docs, request=request, slug=a.slug, rollup=rollup),
                               ask_tool=host["ask_tool"], host_notes=host["host_notes"](),
                               model_note=orch_model_note(a.slug, kind, *task_values))
     agent_args = orch_agent_args(kind, a.slug, model, effort)
@@ -5856,6 +5870,25 @@ def brief_deps_section(worktrees: list, deps_files: list, warnings: list) -> str
     return "\n".join(lines)
 
 
+# 上下文快满时原地压缩接着做（用户定的，flow/dispatch.md 编排者模式"你自己的上下文"，编排者和 worker 同一条）：Claude Code、
+# Codex 快满时都会自动压缩，把前面的对话换成一段摘要，只在对话里说过的细节可能丢（code.claude.com/docs/en/glossary#compaction
+# "instructions given only in conversation may not"），留得住的是文件。所以 worker 边做边记进度文件，压缩后先重读任务书、
+# 编排者发来的文件（prompt --file 发的是内容、不带路径，靠 dispatch.md 第 5 节定的 <agent名>. 前缀找回来）和进度文件。
+# 两种宿主一字不差（不看 kind）。放两处：约束里写全；完成协议里再写一句，因为它是 worker 最后还要做的事，压缩的摘要最可能
+# 带着它（报告路径和格式），进度文件的路径和"先重读"跟它放在一起更可能一起留下；写报告前对照进度文件，也能在交差前
+# 找回压缩时丢掉的约束。
+def brief_context_lines(slug_dir: Path, name: str) -> tuple[str, str]:
+    """返回 (约束里的一条, 完成协议里的一句)。"""
+    progress, prompt = f"`{slug_dir / (name + '.progress.md')}`", f"`{slug_dir / (name + '.prompt.md')}`"
+    reread = f"先重读任务书 {prompt}、编排者之后发给你的文件（`{slug_dir}/` 下以 `{name}.` 开头的补充、纠正、答复）和进度文件"
+    rule = (f"- 上下文快满了不用停下、不用报告：宿主会自动压缩（把前面的对话换成一段摘要）接着做。边做边把进度记进 {progress}："
+            "做完了什么（文件、函数、用例、heavy 流水号）、剩下什么、任务书和编排者发来的文件里定的事、试过走不通的路；"
+            f"每做完一步就更新，用写文件的工具写，不用 shell 追加。被自动压缩后（对话开头变成一段摘要），{reread}，再接着做。"
+            "原因：压缩后留得住的是文件里的东西，只在对话里说过的细节可能丢。")
+    protocol = (f"写报告前对照进度文件 {progress} 和任务书，确认定过的事都做到了；被自动压缩过的，{reread}（见约束里上下文那条）。")
+    return rule, protocol
+
+
 def build_brief(a: argparse.Namespace, worktrees: list, task: str, evidence: list, warnings: list) -> str:
     codex = a.kind == "codex"
     slug_dir = STATE_HOME / a.slug
@@ -5935,6 +5968,8 @@ def build_brief(a: argparse.Namespace, worktrees: list, task: str, evidence: lis
                  "不拿推断交差。识别类结果（OCR、识图、转写）你自己的核对只算初步，写明未经用户确认。")
     rules.append("- 做完必须自证：逐条完成上面\"完成证据\"里的检查，把命令和实际结果写进报告的 verification。"
                  "某一条做不到就写明原因，status 不能标 DONE。")
+    context_rule, context_protocol = brief_context_lines(slug_dir, a.name)
+    rules.append(context_rule)
     # 证据产物的位置（dispatch.md 第 2 节"完成证据"的真实入口一档）：界面类改动以前没有放截图、录屏的地方，
     # 一条命令证明不了的检查也只能留在自述里。脚本留着，验收用 accept --verify 原样重跑。
     rules.append(f"- 证据产物放 `{slug_dir / 'evidence' / a.name}/`：改了界面或交互的，在跑起来的应用里走一遍改动的流程，"
@@ -5978,6 +6013,7 @@ def build_brief(a: argparse.Namespace, worktrees: list, task: str, evidence: lis
         "open_questions: <需要用户回答的问题，没有写 none>",
         "=== END ===",
         "篇幅：整份报告尽量 60 行以内；verification 不贴命令输出、不点名测试类、不重述摸底。",
+        context_protocol,
         f"写完在对话里只回复一行：报告路径和 status（如 `{report} status: DONE`），不要把报告块再写一遍。",
     ]))
     return "\n\n".join(parts) + "\n"

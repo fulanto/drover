@@ -151,7 +151,7 @@ drover 是这套派发体系的名字，也是它的命令（Claude Code 的 `/d
 
 - **rollup 只写结论，不写过程**：不贴 diff、日志、报告原文，要引用就写文件路径（"需要你决定"的来由是结论，不算过程）。主会话不读摸底、设计稿、报告和 diff，用户要细节时会让你答，或者直接来你的窗口问。依据要写到主会话能直接打开核对的位置（仓库@分支 文件:行）。
 - **提交、推送、收尾** 也由你做，前提是主会话转达了用户的明确要求（转达里会带用户原话）：提交推送先读 `~/.drover/pkg/flow/integrate.md`（第 9.1 节），在你自己的集成 worktree 里做；收尾、清理、出汇总先读 `~/.drover/pkg/flow/wrapup.md`（第 9 节"任务收尾"）。
-- **你自己的上下文**：到 80% 左右时，把进度和待办写全到 `dispatch.md`，rollup 状态标为"需要换编排者"，停掉你所有的 Monitor 和后台命令（同"完成"），然后停下。主会话会起一个新编排者，用 `resume <slug>` 接着做。
+- **你自己的上下文**：快满了不停下，原地压缩接着做。平时就把进度、待办、用户定的事、发给 worker 的文件随时记进状态文件 `dispatch.md`（做完一步记一步，不等快满才写）；被自动压缩后（对话开头变成一段摘要），先重读本文件、`request.md`、状态文件 `dispatch.md` 和 `rollup.md`，再接着做。只有压缩后出错（忘了用户或你定过的事、反复做同一步），或者请求太大被接口断开（报请求过长、经网关迟迟不出被断开）时才换人：把进度和待办写全到 `dispatch.md`，rollup 状态标为"需要换编排者"，停掉你所有的 Monitor 和后台命令（同"完成"），然后停下。主会话会起一个新编排者，用 `resume <slug>` 接着做。Claude Code 和 Codex 同一条。原因：两边快满时都会自动压缩（把前面的对话换成一段摘要接着做），Codex 没有关掉它的开关（learn.chatgpt.com/docs/config-file/config-reference 只有调压缩线的 `model_auto_compact_token_limit`）；Claude Code 2.1.336 起状态栏的百分比按自动压缩线算（code.claude.com/docs/en/statusline#context-window-fields），1M 模型默认约 92% 就压缩（自动压缩线 400K、约 367K 时压缩，model-config#compaction-near-400k-on-a-1m-model），原来"到 80% 左右换人"那条线常常来不及；压缩后留得住的是文件里的东西，只在对话里说过的细节可能丢（glossary#compaction："instructions given only in conversation may not"）。技能正文压缩后只带回前 5,000 token（skills#skill-content-lifecycle），这一条在那之后，所以开场 prompt 里也写了压缩后先重读。
 - 你开的 worker pane 照第 9 节"pane 清理"处理；你自己所在的 tab 由 drover 在主会话读到你收尾的"完成"时自动关闭（收尾行是"已经收尾过了"、没有留的）；只要汇总、没清理、留了东西的不关。
 
 ### 子编排者
@@ -348,7 +348,7 @@ agent 名：`[a-z][a-z0-9_-]{0,31}`，在 `herdr agent list` 中唯一。用 `<�
 - `agent_prompt_stalled` → 没真正开始。`herdr agent read <agent名> --source visible --lines 40` 看屏幕（常见是弹窗或输入框残留），处理后用 `prompt --file <slug>/<agent名>.prompt.md` 重发一次；仍 stalled 才报告用户。
 - `agent_blocked` → agent 停在弹窗上，prompt 没发出去。按第 7 节处理弹窗后重发。
 
-之后的补充、纠正、续做指令写成文件，用 `~/.drover/bin/drover prompt --name <agent名> --file <文件>` 发送；一两句的短消息（如"开始"）可以用 `--text "<消息>"`。
+之后给 worker 的补充、纠正、用户的答复一律写成 `~/.drover/<slug>/` 下的文件，文件名以 `<agent名>.` 开头（如 `<agent名>.note1.md`），再用 `~/.drover/bin/drover prompt --name <agent名> --file <文件>` 发送；只有"开始""接着做"这类一句话的固定指令可以用 `--text "<消息>"`。原因：worker 也会被自动压缩，只在对话里说过的话可能丢（编排者模式"你自己的上下文"）；`prompt --file` 发出去的是文件内容、不带路径，任务书让 worker 压缩后重读这个目录下以它名字开头的文件，靠的就是这个文件名。
 
 ### 5.1 摸底（agent 先读代码，不动手）
 
@@ -499,7 +499,7 @@ PARTIAL / FAILED 时先读报告和屏幕（`herdr agent read <name> --source re
 
 | 原因 | 判断依据 | 处理 |
 |---|---|---|
-| 上下文用满 | agent 说上下文不够、开始遗忘前面的约定，或屏幕显示上下文接近上限 | 缩小范围，在同一个 worktree 开新 agent（`agent-start --split-from <旧 pane> --wt <WT_PATH>`，名字加 `-2` 这类后缀）；`brief` 的任务段写清已完成的部分（文件、函数、测试，可以引用旧报告路径）和剩下要做的 |
+| 压缩后出错、请求太大 | 被自动压缩之后出错：忘了任务书或你发的文件里定的事、反复做同一步；或者请求太大被接口断开（报请求过长、经网关迟迟不出被断开）。屏幕显示快满、被自动压缩过，本身都不算：worker 按任务书边做边记进度文件、压缩后先重读，照常等它做完（编排者模式"你自己的上下文"，同一条） | 先把剩下的拆小，在同一个 worktree 开新 agent（`agent-start --split-from <旧 pane> --wt <WT_PATH>`，名字加 `-2` 这类后缀）；`brief` 的任务段写清已完成的部分（文件、函数、测试，可以引用旧 agent 的进度文件 `<旧名>.progress.md` 和报告路径）和剩下要做的 |
 | 进程退出、连接断开 | watch 出 `gone`，或 pane 里回到了 shell（`watch --once` 显示 `released` 的不算：那是释放的，照常 prompt 就会续上） | 走事件表的 `gone` 流程（`agent-start --resume`），续上之后 prompt 它接着做 |
 | 工具报错或原地打转 | 同一个错误连续两轮出现，或连续两轮没有新进展 | 换 kind：claude 换 codex、codex 换 claude，在同一个 worktree 开新 agent（`--split-from`），brief 里写清前一个 agent 卡在哪 |
 | 需求理解偏了 | 改动方向和目标（第 1.1 节）或任务书不符 | 先分清是谁偏了：agent 偏离了任务书 → 发纠正，写明哪里偏了、正确的是什么；任务书本身偏离了用户意图 → 按第 1.1 节把证据和新的理解给用户看，用户定了再发纠正 |
@@ -633,4 +633,4 @@ worktree、workspace 留着（什么时候删见第 7 节和下面"任务收尾"
 - **向用户提问**：编排者不用 request_user_input，一律写 rollup。主会话直接编排时：选项明确的用 request_user_input_async（不会结束这一轮，用户的回复作为新消息到达），其他用文字。
 - **子代理**：有 spawn_agent（多 agent 功能）就派一个做只读搜索，没有就自己用 `rg` / `git grep` 搜。
 - **写文件**：apply_patch 或 shell 都行；Codex 没有 Claude Code 的白名单弹窗，附录 A"权限"那几条写法不是硬性要求，但一条命令只做一件事仍然便于读和复查。
-- **上下文**：Codex 会自动压缩，但状态文件仍是唯一可靠的记录；状态栏剩余上下文到 20% 左右，按编排者模式标"需要换编排者"。
+- **上下文**：同正文编排者模式"你自己的上下文"，两边一样（快满了原地压缩接着做，压缩后先重读；压缩后出错或请求太大被断开才换人），不另设阈值。

@@ -104,6 +104,28 @@ class OrchStartTests(DroverTestCase):
         self.assertIn("-s danger-full-access", out["planned"][2])
         self.assert_no_old_names(out)
 
+    def test_kickoff_rereads_files_after_compaction(self) -> None:
+        """上下文快满时原地压缩接着做（用户定的）：编排者、子编排者，claude、codex 的开场 prompt 都写被自动压缩后先重读
+        流程文档、request.md、状态文件和 rollup.md（技能正文压缩后只带回前 5,000 token，dispatch.md 里那条规则带不回来）；
+        两种宿主这一句逐字相同"""
+        self.install_entries()
+        (self.state / "t5").mkdir()
+        (self.state / "t5" / "dispatch.md").write_text("# dispatch: t5\n")
+        flow = DROVER.parent.parent / "flow"
+        sentences = {}
+        for kind in ("claude", "codex"):
+            for slug, extra, docs in (("t4", (), f"流程文档 {flow / 'dispatch.md'}"),
+                                      ("t5-shop", ("--parent", "t5"), f"流程文档 {flow / 'dispatch.md'} 和 {flow / 'sub-orch.md'}")):
+                with self.subTest(kind=kind, slug=slug):
+                    kickoff = self.orch_start(slug, "--kind", kind, *extra)["kickoff"]
+                    want = (f"上下文快满了不用停下：被自动压缩后（对话开头变成一段摘要），先重读{docs}、{self.request}、"
+                            f"状态文件 ~/.drover/{slug}/dispatch.md 和 {self.state / slug / 'rollup.md'}，再接着做")
+                    self.assertIn(want, kickoff)
+                    self.assertNotIn("80%", kickoff)
+                    sentences[kind, slug] = next(line for line in kickoff.splitlines() if "被自动压缩后" in line)
+        for slug in ("t4", "t5-shop"):
+            self.assertEqual(sentences["claude", slug], sentences["codex", slug], slug)
+
     def test_sub_orch_kickoff_new_names(self) -> None:
         """子编排者（claude、codex 都试）：子编排者 / 上层编排者、--orch <slug> --parent <上层>、拆出去的 flow/sub-orch.md"""
         self.install_entries()
