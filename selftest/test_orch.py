@@ -296,6 +296,104 @@ class OrchStartTests(DroverTestCase):
         self.assertEqual(started, ["codex", "claude"])
 
 
+class OrchResumeTests(DroverTestCase):
+    """续做旧任务（--args "resume <slug>"，这个 slug 已有 orch.json）：--request-file 可省，用任务目录里原来的 request.md；
+    --kind 不给时沿用原任务的宿主（kind_source resume），default_kind 也沿用原任务的，主会话换了宿主也一样；给了 --kind 照用户的。
+    新任务（不是 resume，或者 resume 的 slug 没有 orch.json）照旧必填 --request-file，报错和以前一样。
+    以前（12-19、12-20 Codex 主会话实测）照规则只写 --args "resume <slug>" 就报 required: --request-file，只好另起 slug。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        for path in (self.home / ".claude" / "commands" / "drover.md",
+                     self.home / ".codex" / "skills" / "drover" / "SKILL.md"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("---\nname: drover\n---\n")
+
+    def old_task(self, slug: str, request: Optional[str] = "# 请求\n\n## 目标\n原来的目标\n", **meta) -> Path:
+        """原来的任务：~/.drover/<slug>/orch.json（内容 meta）和 request.md（request 是 None 时没有这个文件）。"""
+        d = self.state / slug
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "orch.json").write_text(json.dumps({"slug": slug, "name": f"orch-{slug}", "parent": None, **meta}))
+        if request is not None:
+            (d / "request.md").write_text(request)
+        return d
+
+    def resume(self, slug: str, *extra: str, rc: int = 0) -> dict:
+        """主会话照规则续做：orch-start --args "resume <slug>"，不带 --request-file、--kind（--dry-run）。"""
+        return self.drover_json("orch-start", "--slug", slug, "--name", f"orch-{slug}-2", "--args", f"resume {slug}",
+                                "--dry-run", *extra, rc=rc)
+
+    @staticmethod
+    def launch_plan(out: dict) -> str:
+        return next(p for p in out["planned"] if p.startswith("herdr agent start"))
+
+    def test_resume_keeps_request_and_host(self) -> None:
+        """Claude 任务、Codex 任务各一个，主会话换成另一种宿主以后续做：不带 --request-file / --kind 照样起，开场 prompt 读
+        原来的 request.md；编排者和 default_kind 都沿用原任务的（kind_source resume），不跟主会话走"""
+        for kind, caller in (("claude", "codex"), ("codex", "claude")):
+            with self.subTest(kind):
+                slug = f"t-{kind}"
+                d = self.old_task(slug, kind=kind, default_kind=kind)
+                set_caller(self, caller)
+                out = self.resume(slug)
+                self.assertEqual(kinds(out), (kind, "resume", kind))
+                self.assertIn(f"1. 先读 {d / 'request.md'}：", out["kickoff"])
+                self.assertIn(f"--orch {slug} resume {slug}", out["kickoff"])
+                self.assertIn(f"herdr agent start orch-{slug}-2 --kind {kind} --pane", self.launch_plan(out))
+
+    def test_resume_explicit_kind_wins(self) -> None:
+        """续做时给了 --kind（用户点名换宿主）：编排者照用户的（explicit）；default_kind 仍是原任务的（--kind 只管编排者）"""
+        self.old_task("t1", kind="claude", default_kind="claude")
+        set_caller(self, "codex")
+        out = self.resume("t1", "--kind", "codex")
+        self.assertEqual(kinds(out), ("codex", "explicit", "claude"))
+        self.assertIn("-s danger-full-access", self.launch_plan(out))
+
+    def test_resume_old_record_without_default_kind(self) -> None:
+        """原 orch.json 是这个字段之前写的（没有 default_kind）：编排者照样沿用原来的 kind，default_kind 退回现在的做法（调用方）"""
+        self.old_task("t1", kind="claude")
+        set_caller(self, "codex")
+        self.assertEqual(kinds(self.resume("t1")), ("claude", "resume", "codex"))
+
+    def test_resume_given_request_file_used(self) -> None:
+        """续做时给了 --request-file 就用给的那份"""
+        d = self.old_task("t1", kind="claude", default_kind="claude")
+        other = self.tmp / "other-request.md"
+        other.write_text("# 请求\n\n补充的上下文\n")
+        out = self.resume("t1", "--request-file", str(other))
+        self.assertIn(f"1. 先读 {other}：", out["kickoff"])
+        self.assertNotIn(str(d / "request.md"), out["kickoff"])
+
+    def test_new_task_still_needs_request_file(self) -> None:
+        """新任务（不是 resume）：照旧必填 --request-file，报错文字和以前一样（argparse 的），不建目录、不调 herdr。
+        resume 但这个 slug 没有 orch.json（slug 写错了，或者其实是新任务；任务目录里有 request.md 也一样）：同样要 --request-file，
+        报错写明没有这个任务的记录"""
+        for args in (("--slug", "t1", "--name", "orch-t1"), ("--slug", "t1", "--name", "orch-t1", "--args", "@shop")):
+            with self.subTest(args):
+                p = self.drover("orch-start", *args, "--kind", "claude", "--dry-run", rc=2)
+                self.assertIn("error: the following arguments are required: --request-file", p.stderr)
+        (self.state / "t2").mkdir()
+        (self.state / "t2" / "request.md").write_text("# 请求\n")
+        out = self.resume("t2", "--kind", "claude", rc=1)
+        self.assertIn(f"没有记录（{self.state / 't2' / 'orch.json'}）", out["error"])
+        self.assertIn("传 --request-file", out["error"])
+        self.assertEqual(self.herdr_calls(), [])
+        self.assertFalse((self.state / "t1").exists())
+        self.assertEqual(sorted(p.name for p in (self.state / "t2").iterdir()), ["request.md"])
+
+    def test_resume_without_request_md_errors(self) -> None:
+        """续做的任务目录里没有 request.md、或是空的：报错写明原来那份的路径、要传 --request-file，不调 herdr"""
+        d = self.old_task("t1", request=None, kind="claude", default_kind="claude")
+        for content in (None, " \n"):
+            with self.subTest(content):
+                if content is not None:
+                    (d / "request.md").write_text(content)
+                out = self.resume("t1", rc=1)
+                self.assertIn(str(d / "request.md"), out["error"])
+                self.assertIn("传 --request-file", out["error"])
+        self.assertEqual(self.herdr_calls(), [])
+
+
 class ReservedSlugTests(DroverTestCase):
     def test_reserved_slugs_rejected(self) -> None:
         """slug 不能是 ~/.drover 下的固定目录名（pkg、src、bin、backups、baselines、locks、oncall-images）：orch-start、agent-start、brief、

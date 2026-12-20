@@ -14,11 +14,14 @@ JSON 对象，字段 ok 表示是否成功；失败时 error 字段说明原因�
                 --split-from 在旁边新开 pane 再启动；起好记一份 worker 记录（<slug>/<名>.agent.json），释放和续上按它；
                 起好就把续命令报给 herdr（herdr 重启后按原参数拉回）
   release       释放空闲的 worker：退出它的 agent 进程（连同 MCP 子进程）腾出内存，pane、worktree、分支都留着；之后
-                prompt / brief --send 发给它会先在原 pane 按会话 ID 续上。--idle 是闲置扫描（后台维护 upkeep 跑它）
+                prompt / brief --send 发给它会先在原 pane 按会话 ID 续上。--idle 是闲置扫描（后台维护 upkeep 跑它；只放
+                claude worker，codex 的放了常常续不上，不自动放）
   upkeep        后台维护 drover 起的 agent 和登记的主会话（watch、看板、main-register 每分钟在后台起它）：会话变了就给 herdr
                 重报续命令、闲置释放开着时跑一遍闲置扫描
   orch-start    为一个任务起编排者（orchestrator）：在 orch workspace 里新开 tab，启动 claude 或 codex（--kind，不给时跟调用方的宿主），
                 发出编排者开场 prompt；orch.json 记下主会话的宿主（default_kind），任务里的 worker 默认用它；
+                续做（--args "resume <slug>"，任务已有 orch.json）可以不带 --request-file / --kind：用原任务的 request.md，宿主和
+                default_kind 沿用原来的；
                 --model / --effort 也记进 orch.json 当任务默认，同宿主的 worker、复审、子编排者不传时继承；orch.json 在起 agent 之前
                 写、起不来恢复原样（名字被后来的任务复用时，活着的同名 agent 算最新那份的）；起好就把续命令报给 herdr
   orch-status   列出编排者的 herdr 状态和 rollup 状态行（主会话一条命令看全部；Codex 主会话每轮开头查一次）；
@@ -3045,8 +3048,9 @@ def cmd_agent_start(a: argparse.Namespace) -> dict:
 # worker 做完以后进程一直不退（以前的规矩是留到清理 / 收尾，"方便复用它的上下文"）：11-22 一个任务积了 64 个 herdr agent、
 # 53 个 done，24G 内存用满、持续换页。上下文在磁盘上的会话里，进程退了按会话 ID 照样续得上（claude --resume <id>、
 # codex resume <id> 带原来的选项都实测过：答得出退出前告诉它的口令），所以进程的寿命跟着"有没有活"走：
-# - 释放（drover release，或闲置满 worker_idle_release_minutes 分钟后台自动放）：给 pane 的前台进程组发 SIGTERM，pane 留着回到
-#   shell，workspace、worktree、分支都不动；会话 ID 记进 worker 记录。MCP 子进程跟着退（实测）：claude 的都在这个组里；
+# - 释放（drover release，或 claude worker 闲置满 worker_idle_release_minutes 分钟后台自动放，codex 的见 IDLE_RELEASE_KINDS）：
+#   给 pane 的前台进程组发 SIGTERM，pane 留着回到 shell，workspace、worktree、分支都不动；会话 ID 记进 worker 记录。
+#   MCP 子进程跟着退（实测）：claude 的都在这个组里；
 #   codex 的各在自己的进程组里（前台进程组里只有 codex 一个进程），codex 一退它们 3 秒内也都退了。
 # - 续上：drover prompt / brief --send 发给已经释放的 worker 时，先在原 pane 按记录里的参数和会话 ID 起回来再发（deliver）。
 #   正在跑的旧编排者不知道有释放这回事，照旧 prompt / brief --send 就会续上；watch 报 released，不报 gone。
@@ -3492,8 +3496,9 @@ def cmd_release(a: argparse.Namespace) -> dict:
 
 # 后台维护（drover upkeep）：drover 起的 agent（和登记的主会话的续命令）每分钟核对两件事——
 # - 续命令同步（sync_resume_reports，见 report_resume 上面的说明）：herdr 现在的会话和上次报的不一样（或还没报过）就报；
-# - 闲置自动释放（release_idle）：agent-start 起的 worker 连续空闲（herdr 报 done / idle、按屏幕修正后还是）满 N 分钟、pane 不是
-#   focused（用户可能正在看它；被 focus 了计时清零，离开后从头算）→ 释放；扫描一次只跑一个（IDLE_RELEASE_LOCK）。
+# - 闲置自动释放（release_idle）：agent-start 起的 claude worker（codex 的不放，见 IDLE_RELEASE_KINDS）连续空闲（herdr 报
+#   done / idle、按屏幕修正后还是）满 N 分钟、pane 不是 focused（用户可能正在看它；被 focus 了计时清零，离开后从头算）
+#   → 释放；扫描一次只跑一个（IDLE_RELEASE_LOCK）。
 # tick 挂在一直在跑的循环里（watch 普通的和 --main 每一轮、board 文本 / --json / --live、main-register）：主会话那边的循环不一定在跑
 # （Codex 主会话两条消息之间什么都不跑、看板 tab 可能关了、主会话直接编排时没有 watch --main），普通 watch 正好在有 worker 的时候
 # 在跑。tick 自己只读一个小文件，到点了在后台起 drover upkeep 就返回（同 auto_update_tick）。
@@ -3502,6 +3507,12 @@ def cmd_release(a: argparse.Namespace) -> dict:
 # 闲置释放默认 10 分钟的依据：Anthropic 的 prompt 缓存默认 5 分钟有效（https://platform.claude.com/docs/en/build-with-claude/prompt-caching
 # "By default, the cache has a 5-minute lifetime"），过了以后留着进程不省 token，只省几秒启动。
 IDLE_RELEASE_MINUTES = 10   # 默认 N；config 的 worker_idle_release_minutes 可改，0 关；环境变量 DROVER_IDLE_RELEASE=0 也关（自测用）
+# 闲置释放只放这些宿主的 worker（idle_release_records）。codex worker 不放：释放后发话续上（codex resume <id> … --add-dir …）
+# 实际用下来常常续不上，codex 报 "Cannot confirm --add-dir in the current workspace before resuming."（codex 闭源，触发条件
+# 未查明；drover-pending-relay、oncall-codex-draft 的状态文件里记了 3 次），续不上只能在同一个 worktree 另起 worker、重发任务书，
+# 前面的上下文丢了；上面 10 分钟的依据（Anthropic 的提示缓存）对 Codex 也不成立。等 Codex 续上实测稳定再加回来。
+# 手动 drover release --name 照旧能放 codex（编排者明知要续不上时可以不放）。
+IDLE_RELEASE_KINDS = ("claude",)
 IDLE_RELEASE_FILE = STATE_HOME / "idle-release.json"  # 扫描记的候选：agents {名: {pane, seq, since}}、last_scan（拿着扫描锁写）
 IDLE_RELEASE_LOCK = STATE_HOME / "locks" / "idle-release.lock"
 UPKEEP_TICK_SECONDS = 60    # tick 离上次起后台维护满这么久才再起
@@ -3725,11 +3736,17 @@ def approve_trust_dialogs(launches: list) -> dict:
     return {"approved": approved, "busy": busy}
 
 
+def idle_release_records() -> dict:
+    """闲置释放管的 worker 记录（idle_candidates 用）：宿主在 IDLE_RELEASE_KINDS 里的，codex worker 不在（见那里的说明）。"""
+    return {name: rec for name, rec in worker_records().items() if rec.get("kind") in IDLE_RELEASE_KINDS}
+
+
 def idle_candidates(agents: list, records: dict, old: dict, now: float) -> dict:
-    """这一轮空闲着的候选 → {pane, seq, since}：有 worker 记录、herdr 里还在记录的 pane、宿主相同，herdr 报 done / idle，pane
-    不是 focused。pane 和 herdr 的状态序号都和上一轮记的一样就接着算（since 不动），否则从现在起算；不在结果里的（干活了、
-    被 focus 了、退出了）下次从头算。记录里的 state 不看：写着 released、herdr 里同一个 pane 却有这个 agent（有人手动续了）
-    照样算。会话 ID、按屏幕修正（后台命令、确认框）、进程组留到满 N 分钟、真要放时再看（release_checks）。"""
+    """这一轮空闲着的候选 → {pane, seq, since}：有闲置释放管的 worker 记录（records，idle_release_records）、herdr 里还在记录的
+    pane、宿主相同，herdr 报 done / idle，pane 不是 focused。pane 和 herdr 的状态序号都和上一轮记的一样就接着算（since 不动），
+    否则从现在起算；不在结果里的（干活了、被 focus 了、退出了）下次从头算。记录里的 state 不看：写着 released、herdr 里同一个
+    pane 却有这个 agent（有人手动续了）照样算。会话 ID、按屏幕修正（后台命令、确认框）、进程组留到满 N 分钟、真要放时再看
+    （release_checks）。"""
     out = {}
     for ag in agents:
         name = ag.get("name")
@@ -3755,7 +3772,8 @@ def release_due(names: list, dry_run: bool) -> tuple:
 
 
 def release_idle(dry_run: bool, agents: Optional[list]) -> dict:
-    """release --idle、后台维护（cmd_upkeep）：按 agents（调用方取的 herdr agent list，取不到是 None）扫一遍，空闲满 N 分钟的放掉。
+    """release --idle、后台维护（cmd_upkeep）：按 agents（调用方取的 herdr agent list，取不到是 None）扫一遍，空闲满 N 分钟的放掉
+    （只看 claude worker，codex 的不是候选，见 IDLE_RELEASE_KINDS）。
     返回 released、refused（满了 N 分钟却没放的和原因：没有会话 ID、挂着后台命令、进程组认不出……）、idle_minutes（这一轮每个
     候选已经空闲多久）。--dry-run 只报会放谁、为什么不放，不发信号、不记候选（也不拿扫描锁）。"""
     minutes = idle_release_minutes()
@@ -3769,7 +3787,7 @@ def release_idle(dry_run: bool, agents: Optional[list]) -> dict:
             return {**base, "ok": False, "error": "herdr agent list 读不到"}
         now = time.time()
         old = read_json_dict(IDLE_RELEASE_FILE).get("agents")
-        idle = idle_candidates(agents, worker_records(), old if isinstance(old, dict) else {}, now)
+        idle = idle_candidates(agents, idle_release_records(), old if isinstance(old, dict) else {}, now)
         released, refused = release_due(sorted(n for n, seen in idle.items() if now - seen["since"] >= minutes * 60),
                                         dry_run)
         if not dry_run:
@@ -3914,16 +3932,55 @@ def orch_workspace(dry_run: bool) -> tuple[Optional[str], Optional[str], list]:
     return ws_id, root_pane, [tab_id] if tab_id else []
 
 
-def orch_kinds(explicit: Optional[str], parent: Optional[str]) -> tuple[str, str, str]:
-    """orch-start 的宿主，返回 (编排者的 kind, kind_source, default_kind)。编排者：--kind，没给就跟调用方（主会话；
-    起子编排者时是上层编排者）。default_kind 是这个任务里没指定宿主时 worker 用的，即主会话的宿主：顶层 = 调用方
-    （不受 --kind 影响），子编排者 = 上层 orch.json 的 default_kind（上层没有这个字段时用调用方）；调用方认不出时取 --kind。"""
-    inherited = read_json_dict(STATE_HOME / parent / "orch.json").get("default_kind") if parent else None
-    caller = None if explicit and inherited else caller_kind()
-    kind = explicit or caller
+def is_resume(args: Optional[str]) -> bool:
+    """orch-start 的 --args 第一个词是 resume：接手这个任务之前的编排者（换编排者、编排者意外退出后接着做）。"""
+    return (args or "").split()[:1] == ["resume"]
+
+
+def resume_record(slug: str, args: Optional[str]) -> dict:
+    """orch-start 续做的原任务记录：--args 第一个词是 resume、这个任务已有 orch.json 时是那份 orch.json，否则是 {}（新任务）。
+    续做时 --request-file 可省（orch_request_file）、--kind 不给沿用原来的宿主（orch_kinds）：主会话的规则只写
+    orch-start --args "resume <slug>"，以前程序却要 --request-file、宿主跟主会话走，Codex 主会话照规则续做报 required:
+    --request-file，只好另起一个 slug（12-19、12-20 两次），一个任务拆成两份记录。"""
+    return read_json_dict(STATE_HOME / slug / "orch.json") if is_resume(args) else {}
+
+
+def orch_request_file(slug: str, given: Optional[str], previous: dict) -> Path:
+    """orch-start 的请求文件：--request-file 给的那份；续做（previous 是原任务的 orch.json，resume_record）没给时用原任务的
+    ~/.drover/<slug>/request.md（主会话派发时写在那里）。不存在或为空、续做的 slug 没有记录都报错，写明要传 --request-file。
+    不是续做又没给的，argparse 那一层就拦了（usage_problem）。"""
+    if given:
+        request, hint = Path(given).expanduser(), "先用 Write 写好用户原话和主会话附的上下文。"
+    elif previous:
+        request, hint = STATE_HOME / slug / "request.md", "续做时没传 --request-file 就用原任务的这一份：先写好请求文件、传 --request-file。"
+    else:
+        raise DroverError(f"续做 {slug} 没传 --request-file，可这个任务没有记录（{STATE_HOME / slug / 'orch.json'}）："
+                          "slug 写错了就换成 orch-status --all 里的；是新任务就写好请求文件、传 --request-file")
+    if not request.is_file() or not request.read_text().strip():
+        raise DroverError(f"请求文件不存在或为空：{request}。{hint}")
+    return request
+
+
+def recorded_default_kind(previous: dict, parent: Optional[str]) -> Optional[str]:
+    """任务记着的主会话宿主（orch.json 的 default_kind）：续做取原任务的（previous，resume_record），子编排者取上层的；
+    都没有（新的顶层任务、这个字段之前写的旧记录）是 None。"""
+    if previous.get("default_kind"):
+        return previous["default_kind"]
+    return read_json_dict(STATE_HOME / parent / "orch.json").get("default_kind") if parent else None
+
+
+def orch_kinds(explicit: Optional[str], parent: Optional[str], previous: dict) -> tuple[str, str, str]:
+    """orch-start 的宿主，返回 (编排者的 kind, kind_source, default_kind)。编排者：--kind（explicit，用户点名换宿主也照用）；没给时
+    续做沿用原任务的（resume：previous 是原任务的 orch.json，主会话换了宿主也不跟着换），新任务跟调用方（caller：主会话；起子编排者
+    时是上层编排者）。default_kind 是这个任务里没指定宿主时 worker 用的，即主会话的宿主，不受 --kind 影响：任务记着的
+    （recorded_default_kind：续做是原任务的，子编排者是上层的），没记的用调用方；调用方认不出时取编排者的 kind。"""
+    inherited = recorded_default_kind(previous, parent)
+    chosen, source = (explicit, "explicit") if explicit else (previous.get("kind"), "resume")
+    caller = None if chosen and inherited else caller_kind()
+    kind = chosen or caller
     if kind is None:
         raise no_caller_kind(f"{NO_CALLER_KIND}：加 --kind claude|codex 指定编排者跑在哪个宿主里")
-    return kind, "explicit" if explicit else "caller", inherited or caller or kind
+    return kind, source if chosen else "caller", inherited or caller or kind
 
 
 def orch_agent_args(kind: str, slug: str, model: Optional[str], effort: Optional[str]) -> list:
@@ -4018,9 +4075,8 @@ def cmd_orch_start(a: argparse.Namespace) -> dict:
     check_slug(a.slug)
     check_agent_name(a.name)
     slug_dir = STATE_HOME / a.slug
-    request = Path(a.request_file).expanduser()
-    if not request.is_file() or not request.read_text().strip():
-        raise DroverError(f"请求文件不存在或为空：{request}。先用 Write 写好用户原话和主会话附的上下文。")
+    previous = resume_record(a.slug, a.args)
+    request = orch_request_file(a.slug, a.request_file, previous)
     rollup = slug_dir / "rollup.md"
     parent = getattr(a, "parent", None)
     if parent:
@@ -4029,7 +4085,9 @@ def cmd_orch_start(a: argparse.Namespace) -> dict:
             raise DroverError(f"上层任务 {parent} 没有状态文件 {STATE_HOME / parent / 'dispatch.md'}：--parent 写上层编排者的 slug")
         if not a.slug.startswith(parent + "-"):
             raise DroverError(f"子编排者的 slug 约定为 <上层 slug>-<仓库>，现在是 {a.slug}（上层 {parent}）")
-    kind, kind_source, default_kind = orch_kinds(a.kind, parent)
+    kind, kind_source, default_kind = orch_kinds(a.kind, parent, previous)
+    # 续做时 kind 沿用原任务的，task_model 就从原来的 orch.json 继承 model / effort（宿主相同才继承）；Codex 原来的快照两个都有，
+    # model_defaults 只补缺的，不会被这次调用方（主会话）的线程盖掉。
     task_values = task_model(kind, a.model, a.effort, a.slug, parent)
     model, effort = task_values
     if kind == "codex":
@@ -4107,7 +4165,7 @@ def cmd_orch_start(a: argparse.Namespace) -> dict:
                           + f"- {stamp} 子编排者 {a.name}（任务 {a.slug}，tab {tab_id}，pane {pane_id}），"
                             f"rollup：{rollup}\n")
         result["parent"] = parent
-    timeline_orch_start(slug_dir, a.name, kind, parent, (a.args or "").split()[:1] == ["resume"])
+    timeline_orch_start(slug_dir, a.name, kind, parent, is_resume(a.args))
     if SLUG_RISKY_WORDS.search(a.slug):
         result["warning"] = ("slug 里有 import / include：编排者用 jq 读 <slug>/ 下的结果文件会被判成加载模块、弹强制审批。"
                              "下次换个词；这次编排者读验收结果用 drover accept-summary")
@@ -15680,12 +15738,16 @@ def build_parser() -> argparse.ArgumentParser:
                                    "（没对过话的会话续不上）；"
                                    "不放时 ok 是 false、error 写原因。之后 drover prompt / brief --send 发给它，会先在原 pane 按"
                                    "记下的参数和会话 ID 续上再发；watch 显示 released。"
-                                   f"闲置满 worker_idle_release_minutes 分钟（默认 {IDLE_RELEASE_MINUTES}，0 关）的 worker 会被"
-                                   "自动释放：watch、看板、main-register 到时间了在后台起 drover upkeep，它跑这个扫描。")
+                                   f"闲置满 worker_idle_release_minutes 分钟（默认 {IDLE_RELEASE_MINUTES}，0 关）的 claude worker 会被"
+                                   "自动释放：watch、看板、main-register 到时间了在后台起 drover upkeep，它跑这个扫描。"
+                                   "codex worker 不自动释放：放了以后发话续上常常失败（codex 报 \"Cannot confirm --add-dir in "
+                                   "the current workspace before resuming.\"，只能另起、重发任务书），闲置时长依据的 Anthropic "
+                                   "提示缓存对 codex 也不成立；--name 手动放照旧。")
     target = p.add_mutually_exclusive_group(required=True)
     target.add_argument("--name", help="要释放的 worker 的 agent 名")
     target.add_argument("--idle", action="store_true",
-                        help="闲置扫描：所有任务里空闲满 N 分钟、pane 不是 focused 的 worker 都放掉；每次扫描记下各自从什么时候"
+                        help="闲置扫描：所有任务里空闲满 N 分钟、pane 不是 focused 的 claude worker 都放掉（codex worker 不放，"
+                             "原因见上）；每次扫描记下各自从什么时候"
                              f"开始空闲（~/.drover/{IDLE_RELEASE_FILE.name}）。和 --dry-run 一起只报每个候选空闲了多久、"
                              "满了的会不会放、不放的原因")
     p.add_argument("--slug", help="只看这个任务的 worker 记录；不给取这个名字最新的一份")
@@ -15699,7 +15761,8 @@ def build_parser() -> argparse.ArgumentParser:
                                "就把\"起它用的参数 + 续这个会话\"报给 herdr（herdr pane report-agent-session），herdr 重启后按它"
                                "拉回；报上的会话 ID 记进 resume_reported_session（主会话的在 main-resume.json）。不看闲置释放开没开。"
                                "(2) 闲置释放开着时跑一遍"
-                               "release --idle 的扫描。输出一个 JSON：resume_sync（reported / failed / busy）、idle_release。"
+                               "release --idle 的扫描（只放 claude worker；codex worker 不自动释放，原因见 release --help）。"
+                               "输出一个 JSON：resume_sync（reported / failed / busy）、idle_release。"
                                f"后台起的输出追加进 ~/.drover/{UPKEEP_LOG.name}；环境变量 DROVER_UPKEEP=0 时 tick 不起它（自测用）。")
 
     p = sub.add_parser("brief", help="按模板生成任务 prompt（必填完成证据），可选先摸底、生成后立刻发出")
@@ -15986,11 +16049,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--slug", required=True, help="任务 slug，决定 ~/.drover/<slug>/")
     p.add_argument("--name", required=True, help="编排者 agent 名，约定 orch-<缩写>，[a-z][a-z0-9_-]{0,31}")
     p.add_argument("--kind", choices=HOST_KINDS,
-                   help="编排者跑在哪个宿主里；不给时跟调用方（主会话，或起子编排者的上层编排者）pane 里的 agent，认不出就报错。"
+                   help="编排者跑在哪个宿主里；不给时跟调用方（主会话，或起子编排者的上层编排者）pane 里的 agent，认不出就报错；"
+                        "续做（--args \"resume <slug>\"，这个任务已有 orch.json）不给时沿用原来的宿主（kind_source 是 resume，"
+                        "default_kind 也沿用原来的），主会话换了宿主也一样，给了照用。"
                         "claude 要先装好 /drover 命令；codex 要先装好 drover 技能，"
                         "用 danger-full-access 起（workspace-write 连不上 herdr socket）")
-    p.add_argument("--request-file", required=True, help="主会话写的请求文件：用户原话、@仓库、参数、已知上下文和已定的决定")
-    p.add_argument("--args", help="原样传给 /drover 的参数（@仓库、--agent、--review、--effort、--model 等），任务描述写在请求文件里")
+    p.add_argument("--request-file", help="主会话写的请求文件（~/.drover/<slug>/request.md）：用户原话、@仓库、参数、已知上下文和"
+                                          "已定的决定。新任务必填；续做（--args \"resume <slug>\"，这个任务已有 orch.json）可省，"
+                                          "省了用原任务的 ~/.drover/<slug>/request.md")
+    p.add_argument("--args", help="原样传给 /drover 的参数（@仓库、--agent、--review、--effort、--model 等），任务描述写在请求文件里；"
+                                  "第一个词是 resume（\"resume <slug>\"）时是续做：接手这个任务之前的编排者")
     p.add_argument("--effort", help="编排者的 effort，记进 orch.json 当任务默认：不传时沿用这个任务（resume）或上层（--parent）"
                                     "orch.json 记的（宿主相同才继承），再是 config.json 的 claude_effort / codex_effort；Codex 顶层"
                                     "还会快照当前主会话线程，读不到时兼容回退 xhigh")
@@ -16223,6 +16291,9 @@ def usage_problem(a: argparse.Namespace) -> Optional[str]:
         return "accept --name 要配 --slug：证据清单和默认存档都在 ~/.drover/<slug>/ 下"
     if a.command == "release" and a.idle and a.slug:
         return "release --idle 扫的是所有任务的 worker，不和 --slug 一起用"
+    if a.command == "orch-start" and not a.request_file and not is_resume(a.args):
+        # 新任务必填（报错和改成可省之前的 argparse 一样）；续做（--args "resume <slug>"）可省，见 orch_request_file。
+        return "the following arguments are required: --request-file"
     return None
 
 

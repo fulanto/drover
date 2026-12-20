@@ -715,7 +715,7 @@ class IdleScanTests(IdleCase):
         """满了 N 分钟却不能放的进 refused、写原因（没有会话 ID、没发过话、进程组认不出并列出看到的进程、挂着后台命令），
         下一轮接着是候选；--dry-run 报同样的结果，不发信号、不记候选"""
         ok = self.start_worker("ok")
-        self.start_worker("nosess", "w1:p2", kind="codex", session=None)
+        self.start_worker("nosess", "w1:p2", session="")  # 没装 herdr 状态 hook 的 claude：herdr 一直没有会话 ID
         vim = self.start_worker("vimmed", "w1:p3")
         self.set_agent("vimmed", procs=[{"pid": vim["pgid"], "argv0": "vim", "cmdline": "vim notes.txt"}])
         self.start_worker("bg", "w1:p4", screen=BACKGROUND_SCREEN)
@@ -741,6 +741,26 @@ class IdleScanTests(IdleCase):
         self.assertEqual(sorted(self.scan(after=1)["idle_minutes"]), ["bg", "fresh", "nosess", "vimmed"])
         for name in ("nosess", "vimmed", "bg", "fresh"):
             self.assertTrue(group_alive(self.herdr_state()["agents"][name]["pgid"]), name)
+
+    def test_codex_workers_not_idle_released(self) -> None:
+        """Codex worker 不做闲置释放（释放后续上几乎都失败，提示缓存 5 分钟的理由对 Codex 不成立）：和 claude worker 一样空闲满
+        N 分钟、有会话 ID、发过话，claude 照旧放掉，codex 不是候选（不进 idle_minutes、refused），进程和记录都不动；
+        --dry-run 和后台维护（upkeep）都一样；手动 release --name 照旧放得了 codex"""
+        claude = self.start_worker("w1")
+        codex = self.start_worker("w2", "w1:p2", kind="codex", session="sess-cx")
+        self.assertEqual(self.scan()["idle_minutes"], {"w1": 0.0})
+        dry = self.scan("--dry-run", after=11)
+        self.assertEqual((self.released_names(dry), dry["refused"], dry["idle_minutes"]), (["w1"], [], {"w1": 11.0}))
+        self.clock.sleep(MINUTE)
+        out = self.cli("upkeep")["idle_release"]
+        self.assertEqual((self.released_names(out), out["refused"], list(out["idle_minutes"])), (["w1"], [], ["w1"]))
+        self.assertTrue(wait_for(lambda: not group_alive(claude["pgid"]), timeout=5))
+        self.assertEqual(self.scan(after=60)["idle_minutes"], {})
+        self.assertTrue(group_alive(codex["pgid"]))
+        self.assertEqual(self.record("w2")["state"], "running")
+        self.assertEqual(self.release("w2")["session_id"], "sess-cx")
+        self.assertTrue(wait_for(lambda: not group_alive(codex["pgid"]), timeout=5))
+        self.assertEqual(self.record("w2")["release_reason"], "manual")
 
     def test_one_scan_at_a_time(self) -> None:
         """扫描一次只跑一个：扫描锁被占着时这次不扫"""

@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import json
 import shlex
+import sqlite3
 import unittest
+from typing import Optional
 
 from selftest_screens import IDLE_AFTER_START
 from selftest_support import DroverTestCase
@@ -244,6 +246,51 @@ class ModelFlagTests(DroverTestCase):
         self.orch_start("t1", "orch-t1b", "claude", "--args", "resume t1")
         self.assertEqual(self.started_args("orch-t1b")[:4], ["--model", FABLE, "--effort", "high"])
         self.assertEqual((self.orch_meta("t1")["name"], self.orch_meta("t1")["model"]), ("orch-t1b", FABLE))
+
+    def switch_main(self, kind: str, thread: Optional[str] = None) -> None:
+        """主会话（HERDR_PANE_ID w0:p1）换成 kind 宿主；codex 时 thread 是它的线程（state_5.sqlite 里要有这一行）。"""
+        self.env["HERDR_PANE_ID"] = "w0:p1"
+        state = self.herdr_state()
+        state["panes"]["w0:p1"] = {"agent": kind, **({"session": thread} if thread else {}), "cwd": str(self.work),
+                                   "present": True}
+        self.set_herdr_state(state)
+
+    def resume(self, slug: str, name: str, kind: str) -> None:
+        """主会话照规则续做（进程里真起、假 herdr）：orch-start --args "resume <slug>"，不带 --request-file、--kind、--model、
+        --effort。kind 是假 herdr 起出来的 agent 的宿主。"""
+        self.will_start(name, kind)
+        out = json.loads(self.drover_in_process("orch-start", "--slug", slug, "--name", name,
+                                                "--args", f"resume {slug}").stdout)
+        self.assertTrue(out["ok"], out)
+        self.assertIn(f"1. 先读 {self.state / slug / 'request.md'}：", self.kickoff(name))
+
+    def test_resume_keeps_host_and_model_after_main_session_switch(self) -> None:
+        """续做（--args "resume <slug>"，只带这个）沿用原任务的宿主、default_kind 和模型，主会话换了也一样：Claude 任务由 Codex
+        主会话续做，编排者仍是 claude、--model / --effort 照原来的；Codex 任务由 Claude 主会话、由另一个线程（模型、effort 都不同）
+        的 Codex 主会话续做，编排者仍是 codex、-m / effort 是 orch.json 里原来的快照，不被当前主会话的线程盖掉"""
+        self.set_main_codex_session(model=GPT)  # 线程 main-thread：GPT / ultra
+        with sqlite3.connect(self.home / ".codex" / "state_5.sqlite") as db:
+            db.execute("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?)",
+                       ("other-thread", "gpt-other", "low", str(self.work), "cli", 2))
+        self.switch_main("claude")
+        self.orch_start("c1", "orch-c1", "claude", "--model", FABLE, "--effort", "high")
+        self.switch_main("codex", "main-thread")
+        self.orch_start("x1", "orch-x1", "codex")
+        for slug in ("c1", "x1"):
+            (self.state / slug / "request.md").write_text(f"# 请求\n\n## 目标\n{slug} 原来的目标\n")
+        want = {"c1": ("claude", "claude", FABLE, "high"), "x1": ("codex", "codex", GPT, "ultra")}
+        self.assertEqual({s: tuple(self.orch_meta(s)[k] for k in ("kind", "default_kind", "model", "effort"))
+                          for s in want}, want)
+
+        self.resume("c1", "orch-c1b", "claude")  # 主会话现在是 codex（main-thread）
+        self.assertEqual(self.started_args("orch-c1b")[:4], ["--model", FABLE, "--effort", "high"])
+        for name, (kind, thread) in {"orch-x1b": ("claude", None), "orch-x1c": ("codex", "other-thread")}.items():
+            self.switch_main(kind, thread)
+            self.resume("x1", name, "codex")
+            self.assertEqual(self.started_args(name)[-4:], ["-m", GPT, "-c", "model_reasoning_effort=ultra"])
+        self.assertEqual({s: tuple(self.orch_meta(s)[k] for k in ("kind", "default_kind", "model", "effort"))
+                          for s in want}, want)
+        self.assertEqual((self.orch_meta("c1")["name"], self.orch_meta("x1")["name"]), ("orch-c1b", "orch-x1c"))
 
     def test_without_model_launch_args_unchanged(self) -> None:
         """没人给 --model（任务 orch.json 没有 model / effort，或是旧版写的没这两个键）：四种启动参数和改之前一字不差（codex 的
