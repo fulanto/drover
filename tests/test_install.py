@@ -3833,8 +3833,8 @@ class RoutingOncallTests(InstallTestBase):
         self.assertIn("第 6、7 条过了才转", decide.splitlines()[0])
 
     def test_rendered_block_has_final_report_rules(self) -> None:
-        """最终汇报固定带两行：转达前先审第 5 条看"完成"的结论里有没有"对外接口变更""数据库变更"（没有的写着"无"），
-        缺一行打回、不自己补，原来只看"验证"那几句还在；"完成"、任务收尾、几个任务一起收尾三处列的内容都补上了这两项"""
+        """最终汇报固定带公共结果汇总字段：转达前先审第 5 条看"完成"的结论里有没有"对外接口变更""数据库变更"（没有的写着"无"），
+        缺一行打回、不自己补，普通完成与真正收尾的边界保持清楚；任务收尾、几个任务一起收尾三处列的内容都补上了这两项"""
         self.install_json("--host", "claude", *self.ws_args())
         text = self.agents.read_text()
         block = text[text.index(BEGIN):text.index(END)]
@@ -3847,7 +3847,10 @@ class RoutingOncallTests(InstallTestBase):
             self.assertIn(phrase, fifth)
         rows = {key: next((line for line in relay.splitlines() if line.strip().startswith(key)), "")
                 for key in ("- **完成**", "- **任务收尾**", "- 用户一次让几个任务收尾")}
-        self.assertIn("精简版的收尾汇总（提交、对外接口变更、数据库变更、配置、上线、清理）", rows["- **完成**"])
+        self.assertIn("普通完成正文按同一结果汇总顺序逐行写字段", rows["- **完成**"])
+        self.assertIn("字段顺序固定", relay)
+        self.assertIn("普通完成不写 `收尾完成`", relay)
+        self.assertIn("同一结果汇总顺序适用于 Claude Code 和 Codex", relay)
         self.assertIn("变更、提交、对外接口变更、数据库变更、配置、上线）", rows["- **任务收尾**"])
         for phrase in ("提交、对外接口变更、数据库变更、配置、上线几行合成一份总表",
                        "对外接口变更（接口、变更、调用方要不要改、来源任务）；数据库变更；配置变更（"):

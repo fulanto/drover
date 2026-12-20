@@ -12,6 +12,8 @@ from selftest_support import DroverTestCase
 
 
 class MainRelayTests(DroverTestCase):
+    FINAL_FIELDS = ("目标", "结论", "改了什么", "提交", "验证", "对外接口变更", "数据库变更", "配置", "上线", "未决", "下一步")
+
     def setUp(self) -> None:
         super().setUp()
         self.session = "main-s1"
@@ -26,11 +28,11 @@ class MainRelayTests(DroverTestCase):
         self.transcript = self.transcript_dir / f"rollout-000-{self.session}.jsonl"
         self.transcript.write_text("")
 
-    def task(self, slug: str, title: str, status: str = "等你决定") -> Path:
+    def task(self, slug: str, title: str, status: str = "等你决定", kind: str = "codex") -> Path:
         directory = self.state / slug
         directory.mkdir()
         (directory / "orch.json").write_text(json.dumps(
-            {"slug": slug, "name": f"orch-{slug}", "kind": "codex", "parent": None,
+            {"slug": slug, "name": f"orch-{slug}", "kind": kind, "default_kind": kind, "parent": None,
              "workspace_id": "w1", "tab_id": "w1:t1", "pane_id": "w1:p2", "started": "12-18 09:00"}))
         (directory / "request.md").write_text(f"标题：{title}\n\n## 目标\n{title} 的目标\n")
         (directory / "rollup.md").write_text(
@@ -59,6 +61,50 @@ class MainRelayTests(DroverTestCase):
     def finish(self, directory: Path, title: str, wrapup: str = "先别，已经收尾过了") -> None:
         directory.joinpath("rollup.md").write_text(
             f"# {directory.name}\n状态：完成\n标题：{title}\n目标：{title} 目标\n收尾：{wrapup}\n\n## 交付\n- 已完成\n")
+
+    def set_main_host(self, kind: str, session: str) -> None:
+        state = self.herdr_state()
+        state["panes"][self.pane].update({"agent": kind, "session": session, "present": True})
+        self.set_herdr_state(state)
+        self.session = session
+        if kind == "codex":
+            directory = self.home / ".codex" / "sessions" / "2026" / "12" / "18"
+            name = f"rollout-{session}.jsonl"
+        else:
+            directory = self.home / ".claude" / "projects" / "main"
+            name = f"{session}.jsonl"
+        directory.mkdir(parents=True, exist_ok=True)
+        self.transcript = directory / name
+        self.transcript.write_text("")
+
+    @classmethod
+    def final_body(cls, target: str, conclusion: str = "完成") -> str:
+        values = {
+            "目标": target,
+            "结论": conclusion,
+            "改了什么": "统一完成正文结构",
+            "提交": "无（未要求提交）",
+            "验证": "selftest → 通过",
+            "对外接口变更": "无（只改转达模板）",
+            "数据库变更": "无（未改数据库）",
+            "配置": "无（不需要配置）",
+            "上线": "无，随常规发布",
+            "未决": "无",
+            "下一步": "无",
+        }
+        return "\n".join([f"【转达】目标：{values['目标']}"]
+                           + [f"{field}：{values[field]}" for field in cls.FINAL_FIELDS[1:]])
+
+    @classmethod
+    def body_fields(cls, body: str) -> list[str]:
+        return [line.split("：", 1)[0].removeprefix("【转达】") for line in body.splitlines()]
+
+    def append_final_body(self, kind: str, body: str) -> None:
+        if kind == "codex":
+            self.append({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": body}})
+        else:
+            self.append({"type": "assistant", "message": {"stop_reason": "end_turn",
+                       "content": [{"type": "text", "text": body}]}})
 
     def main(self, *args: str, rc: int = 0):
         return self.drover(*args, rc=rc, env={"HERDR_ENV": "1", "HERDR_PANE_ID": self.pane})
@@ -344,6 +390,45 @@ class MainRelayTests(DroverTestCase):
         self.watch_events()
         self.assertEqual(self.latest_version("first")["status"], "relayed")
         self.assertEqual(self.latest_version("second")["status"], "relayed")
+
+    def test_codex_and_claude_completion_bodies_share_field_order(self) -> None:
+        """Codex 和 Claude 的完成正文都按公共结果汇总字段顺序转达。"""
+        for kind in ("codex", "claude"):
+            self.set_main_host(kind, f"main-{kind}")
+            slug = f"body-{kind}"
+            target = f"{kind} 完成目标"
+            self.task(slug, target, "完成", kind=kind)
+            (self.state / slug / "rollup.md").write_text(
+                f"# {slug}\n状态：完成\n标题：{target}\n目标：{target}\n\n## 结论\n- 已完成\n")
+            self.main_rollup("--slug", slug)
+            body = self.final_body(target)
+            self.append_final_body(kind, body)
+            self.watch_events()
+            self.assertEqual(self.latest_version(slug)["status"], "relayed")
+            self.assertEqual(self.body_fields(body), list(self.FINAL_FIELDS))
+            self.assertTrue(all(line.split("：", 1)[1] for line in body.splitlines()))
+            self.assertNotIn("收尾完成", body)
+
+    def test_blocked_completion_body_keeps_target_association(self) -> None:
+        """受阻完成正文沿用字段顺序，并且只关联当前目标。"""
+        target = "受阻目标"
+        self.task("blocked-body", target, "受阻")
+        (self.state / "blocked-body" / "rollup.md").write_text(
+            "# blocked-body\n状态：受阻\n标题：受阻目标\n目标：受阻目标\n\n## 需要你决定\n- 等待环境处理\n")
+        self.main_rollup("--slug", "blocked-body")
+        body = self.final_body(target, "受阻：等待环境处理")
+        self.append_final_body("codex", body)
+        self.watch_events()
+        self.assertEqual(self.latest_version("blocked-body")["status"], "relayed")
+        self.assertEqual(self.body_fields(body), list(self.FINAL_FIELDS))
+
+    def test_unrelayed_completion_stays_out_of_wrapup_and_does_not_close_tab(self) -> None:
+        """未收到完成正文时不进入自动收尾，也不关闭任务 tab。"""
+        self.task("unrelayed", "未转达完成", "完成")
+        self.main_rollup("--slug", "unrelayed")
+        board = json.loads(self.main("board", "--json").stdout)
+        self.assertNotIn("unrelayed", board.get("wrapup_ready", []))
+        self.assertFalse(any(call[:2] == ["tab", "close"] for call in self.herdr_calls()))
 
     def test_stale_explicit_answer_is_rejected_before_delivery(self) -> None:
         """带 digest 的旧版答复在 deliver 前拒绝，不能把错误决定发给编排者。"""
