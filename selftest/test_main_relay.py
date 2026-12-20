@@ -1,678 +1,326 @@
-"""主会话转达回放：读过、实际转达、版本和会话边界分别验证。"""
+"""主会话读 rollup、转答复、收尾后关编排者 tab：Claude、Codex 主会话走同一套。
+
+drover 只按自己命令做过的事记账：主会话用 drover rollup 读过这一版就算处理过（main-seen.json），watch --main 不再报它；
+drover prompt 发给编排者成功就记已转答复（answered.json、时间线），不看主会话的聊天记录、不分宿主。主会话发给顶层编排者成功时，
+返回里带 pending：除了这个任务，主会话还要处理的任务（看板路由分组是 main / user 的，同 board --json 的 group）。
+编排者收尾完写"收尾：先别，已经收尾过了"（没有"，留 …"）、主会话用 drover rollup 读到这一版时，drover 关掉 orch.json 里记的
+这个任务的编排者 tab，输出第一行告诉主会话结果；别人读、watch --main、看板都不关。
+"""
 
 from __future__ import annotations
 
 import json
 import os
-import re
 import time
 from pathlib import Path
 
-from selftest_support import DroverTestCase
+from selftest_support import DroverTestCase, rollup_digest
+
+HOSTS = ("claude", "codex")
+DONE = "先别，已经收尾过了"
+PENDING_KEYS = {"slug", "name", "title", "status", "group", "reason", "ask"}
+# 旧版（转达核对层）留在任务目录里的两个文件：新代码不读不写，升级后留在磁盘上也不影响
+LEGACY_RELAY_FILE = "main-relay.json"
+LEGACY_RELAY_LOCK = ".main-relay.lock"
 
 
 class MainRelayTests(DroverTestCase):
-    FINAL_FIELDS = ("目标", "结论", "改了什么", "提交", "验证", "对外接口变更", "数据库变更", "配置", "上线", "未决", "下一步")
-
     def setUp(self) -> None:
         super().setUp()
-        self.session = "main-s1"
         self.pane = "w1:p1"
         (self.state / "main-session.json").write_text(json.dumps(
             {"session_id": None, "pane_id": self.pane, "source": "startup", "at": time.time()}))
         self.set_herdr_state({"agents": {}, "panes": {self.pane: {"name": "drover", "agent": "codex",
-                                                                      "session": self.session, "present": True}},
+                                                                      "session": "main-s1", "present": True}},
+                              "tabs": {"w1:main": {"workspace_id": "w1", "label": "main"},
+                                       "w1:board": {"workspace_id": "w1", "label": "看板"}},
                               "worktrees": [], "worktree_root": str(self.home / ".herdr" / "worktrees")})
-        self.transcript_dir = self.home / ".codex" / "sessions" / "2026" / "12" / "18"
-        self.transcript_dir.mkdir(parents=True)
-        self.transcript = self.transcript_dir / f"rollout-000-{self.session}.jsonl"
-        self.transcript.write_text("")
 
-    def task(self, slug: str, title: str, status: str = "等你决定", kind: str = "codex") -> Path:
-        directory = self.state / slug
-        directory.mkdir()
-        (directory / "orch.json").write_text(json.dumps(
-            {"slug": slug, "name": f"orch-{slug}", "kind": kind, "default_kind": kind, "parent": None,
-             "workspace_id": "w1", "tab_id": "w1:t1", "pane_id": "w1:p2", "started": "12-18 09:00"}))
-        (directory / "request.md").write_text(f"标题：{title}\n\n## 目标\n{title} 的目标\n")
-        (directory / "rollup.md").write_text(
-            f"# {slug}\n状态：{status}\n标题：{title}\n\n## 需要你决定\n- {title}\n")
+    def set_main_host(self, kind: str) -> None:
+        """主会话 pane 里跑的是 claude 还是 codex（herdr 的 agent 和 agent_session）。"""
         state = self.herdr_state()
-        state.setdefault("agents", {})[f"orch-{slug}"] = {"status": "done", "agent": "codex",
-                                                            "pane_id": f"w1:{slug}"}
-        self.set_herdr_state(state)
-        return directory
-
-    def orch_tab(self, slug: str, tab: str = "w1:t1") -> None:
-        state = self.herdr_state()
-        tabs = state.setdefault("tabs", {})
-        tabs[tab] = {"workspace_id": "w1", "label": slug}
-        tabs.setdefault("w1:main", {"workspace_id": "w1", "label": "main"})
-        tabs.setdefault("w1:board", {"workspace_id": "w1", "label": "board"})
+        state["panes"][self.pane].update({"agent": kind, "session": f"main-{kind}"})
         self.set_herdr_state(state)
 
-    def wrapup_request(self, slug: str, event: str = "wrapup-sent") -> None:
-        path = self.state / slug / "timeline.jsonl"
-        path.write_text(json.dumps({"at": time.time() - 1, "logged": time.time(), "event": "start",
-                                    "source": "orch-start"}) + "\n" +
-                        json.dumps({"at": time.time() - 0.5, "logged": time.time(), "event": event,
-                                    "source": "prompt" if event == "wrapup-sent" else "board"}) + "\n")
-
-    def finish(self, directory: Path, title: str, wrapup: str = "先别，已经收尾过了") -> None:
-        directory.joinpath("rollup.md").write_text(
-            f"# {directory.name}\n状态：完成\n标题：{title}\n目标：{title} 目标\n收尾：{wrapup}\n\n## 交付\n- 已完成\n")
-
-    def set_main_host(self, kind: str, session: str) -> None:
+    def task(self, slug: str, status: str = "等你决定", *, wrapup: str = None, parent: str = None,
+             agent_status: str = "done", kind: str = "codex", tab: bool = True, age: float = 0) -> Path:
+        """建一个任务：orch.json（tab_id 是 w2:t-<slug>，tab 记进假 herdr）、request.md、rollup.md（age 秒前写的），
+        编排者 orch-<slug> 在假 herdr 里是 agent_status。"""
+        d = self.state / slug
+        d.mkdir()
+        tab_id = f"w2:t-{slug}"
+        (d / "orch.json").write_text(json.dumps(
+            {"slug": slug, "name": f"orch-{slug}", "kind": kind, "default_kind": kind, "parent": parent,
+             "workspace_id": "w2", "tab_id": tab_id if tab else None, "pane_id": f"w2:p-{slug}",
+             "started": "12-20 09:00"}, ensure_ascii=False))
+        (d / "request.md").write_text(f"标题：{slug} 标题\n\n## 目标\n{slug} 的目标\n")
+        body = ("## 需要你决定\n- 选 A 还是 B\n" if status.startswith(("等你决定", "受阻")) else "## 结论\n- 做完了\n")
+        (d / "rollup.md").write_text(f"# {slug}\n状态：{status}\n标题：{slug} 标题\n"
+                                     + (f"收尾：{wrapup}\n" if wrapup else "") + "\n" + body)
+        if age:
+            t = time.time() - age
+            os.utime(d / "rollup.md", (t, t))
         state = self.herdr_state()
-        state["panes"][self.pane].update({"agent": kind, "session": session, "present": True})
+        state["agents"][f"orch-{slug}"] = {"status": agent_status, "agent": kind, "pane_id": f"w2:p-{slug}"}
+        if tab:
+            state["tabs"][tab_id] = {"workspace_id": "w2", "label": slug}
+            state["panes"][f"w2:p-{slug}"] = {"tab_id": tab_id, "workspace_id": "w2", "present": False}
         self.set_herdr_state(state)
-        self.session = session
-        if kind == "codex":
-            directory = self.home / ".codex" / "sessions" / "2026" / "12" / "18"
-            name = f"rollout-{session}.jsonl"
-        else:
-            directory = self.home / ".claude" / "projects" / "main"
-            name = f"{session}.jsonl"
-        directory.mkdir(parents=True, exist_ok=True)
-        self.transcript = directory / name
-        self.transcript.write_text("")
-
-    @classmethod
-    def final_body(cls, target: str, conclusion: str = "完成") -> str:
-        values = {
-            "目标": target,
-            "结论": conclusion,
-            "改了什么": "统一完成正文结构",
-            "提交": "无（未要求提交）",
-            "验证": "selftest → 通过",
-            "对外接口变更": "无（只改转达模板）",
-            "数据库变更": "无（未改数据库）",
-            "配置": "无（不需要配置）",
-            "上线": "无，随常规发布",
-            "未决": "无",
-            "下一步": "无",
-        }
-        return "\n".join([f"【转达】目标：{values['目标']}"]
-                           + [f"{field}：{values[field]}" for field in cls.FINAL_FIELDS[1:]])
-
-    @classmethod
-    def body_fields(cls, body: str) -> list[str]:
-        return [line.split("：", 1)[0].removeprefix("【转达】") for line in body.splitlines()]
-
-    def append_final_body(self, kind: str, body: str) -> None:
-        if kind == "codex":
-            self.append({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": body}})
-        else:
-            self.append({"type": "assistant", "message": {"stop_reason": "end_turn",
-                       "content": [{"type": "text", "text": body}]}})
+        return d
 
     def main(self, *args: str, rc: int = 0):
         return self.drover(*args, rc=rc, env={"HERDR_ENV": "1", "HERDR_PANE_ID": self.pane})
 
-    def append(self, *records: dict) -> None:
-        with self.transcript.open("a") as stream:
-            for record in records:
-                stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+    def other(self, *args: str, rc: int = 0):
+        """编排者的 pane 里跑（不是登记的主会话）。"""
+        return self.drover(*args, rc=rc, env={"HERDR_ENV": "1", "HERDR_PANE_ID": "w2:p-other"})
 
-    @staticmethod
-    def question(title: str, call_id: str) -> tuple[dict, dict]:
-        return ({"type": "response_item", "payload": {"type": "function_call",
-                "name": "request_user_input_async", "call_id": call_id,
-                "arguments": json.dumps({"questions": [{"title": title, "options": ["A", "B"]}]})}},
-                {"type": "response_item", "payload": {"type": "function_call_output",
-                "call_id": call_id, "output": json.dumps({"accepted": True})}})
+    def first_line(self, slug: str) -> str:
+        return self.main("rollup", "--slug", slug).stdout.splitlines()[0]
 
-    def relay_state(self, slug: str) -> dict:
-        return json.loads((self.state / slug / "main-relay.json").read_text())
+    def watch_main(self) -> list:
+        """watch --main 跑满 700 秒（假时间）：没读的 rollup 开头报一次、满 10 分钟再报一次。"""
+        rc, evs, _ = self.watch("--main", "--interval", "30", "--timeout", "700")
+        self.assertEqual(rc, 0, evs)
+        return evs
 
-    def latest_version(self, slug: str) -> dict:
-        versions = self.relay_state(slug)["versions"].values()
-        return max(versions, key=lambda version: version.get("read_at", 0))
+    def tab_calls(self) -> list:
+        return [call for call in self.herdr_calls() if call[:1] == ["tab"]]
 
-    def version_digest(self, slug: str) -> str:
-        return self.latest_version(slug)["digest"]
+    def timeline(self, d: Path) -> list:
+        path = d / "timeline.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
-    def cli_digest(self, slug: str) -> str:
-        output = self.main_rollup("--slug", slug, "--with-digest").stdout
-        match = re.search(r"^# 本版 digest（内部）：([0-9a-f]+)$", output, re.MULTILINE)
-        self.assertIsNotNone(match, output)
-        return match.group(1)
+    # ---- 读过就算处理过
 
-    def watch_events(self) -> list[str]:
-        result = self.main("watch", "--main", "--until-event", "--interval", "0.2", "--timeout", "1")
-        return [line.split(" @")[0] for line in result.stdout.splitlines() if line.startswith("EVENT ")]
+    def test_read_version_is_not_reported_again_for_both_hosts(self) -> None:
+        """没读的"等你决定"：watch --main 开头报一次、满 10 分钟再报一次；主会话读过这一版以后跑满 700 秒一次都不报。
+        Claude、Codex 主会话一样，不看聊天记录"""
+        for kind in HOSTS:
+            with self.subTest(host=kind):
+                self.set_main_host(kind)
+                slug = f"q-{kind}"
+                self.task(slug)
+                event = f"EVENT orch-{slug} rollup:等你决定"
+                self.assertEqual(self.watch_main().count(event), 2)
+                self.main("rollup", "--slug", slug)
+                self.assertEqual(self.watch_main().count(event), 0)
 
-    def test_digest_is_opt_in_and_matches_rollup_cli_output(self) -> None:
-        """默认 rollup 输出不带内部值，显式 opt-in 才能为后续 relay 取本版 digest。"""
-        self.task("digest", "Digest 任务")
-        plain = self.main_rollup("--slug", "digest").stdout
-        self.assertNotIn("本版 digest", plain)
-        with_digest = self.main_rollup("--slug", "digest", "--with-digest").stdout
-        self.assertEqual(self.cli_digest("digest"), self.latest_version("digest")["digest"])
-        self.assertIn("状态：等你决定", with_digest)
+    # ---- prompt 先送达、记已转答复、带待处理清单
 
-    def test_cli_digest_drives_supplement_and_stale_rejection(self) -> None:
-        """完整 CLI 回放只从 rollup 输出取值，覆盖补充与改版旧值拦截。"""
-        directory = self.task("cli", "CLI 版本任务", "进行中")
-        current = self.cli_digest("cli")
-        supplement = self.main("prompt", "--name", "orch-cli", "--purpose", "supplement",
-                               "--digest", current, "--text", "ADS 补充")
-        self.assertEqual(json.loads(supplement.stdout)["relay_action"]["status"], "supplemented")
-        directory.joinpath("rollup.md").write_text(
-            "# cli\n状态：进行中\n标题：CLI 版本任务\n\n## 当前进度\n- 新版\n")
-        updated = self.cli_digest("cli")
-        self.assertNotEqual(current, updated)
-        stale = self.main("prompt", "--name", "orch-cli", "--purpose", "supplement",
-                          "--digest", current, "--text", "迟到补充", rc=1)
-        result = json.loads(stale.stdout)
-        self.assertFalse(result["ok"])
-        self.assertIn("旧版", result["relay_action"]["reason"])
+    def test_prompt_after_read_delivers_and_records_answered_for_both_hosts(self) -> None:
+        """主会话读过"等你决定"后 drover prompt 不带别的参数：送进编排者，返回只有送达结果和 pending，answered.json 记这一版的
+        digest，时间线记 answered；看板把它算成"已转答复"。两种宿主一样"""
+        for kind in HOSTS:
+            with self.subTest(host=kind):
+                self.set_main_host(kind)
+                slug = f"a-{kind}"
+                d = self.task(slug)
+                self.main("rollup", "--slug", slug)
+                result = json.loads(self.main("prompt", "--name", f"orch-{slug}", "--text", "用户原话：选 A").stdout)
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(set(result), {"ok", "outcome", "status", "pending"})
+                self.assertEqual(self.herdr_state()["prompts"][-1], [f"orch-{slug}", "用户原话：选 A"])
+                answered = json.loads((d / "answered.json").read_text())
+                self.assertEqual(answered["rollup_digest"], rollup_digest(d / "rollup.md"))
+                self.assertEqual([e["head"] for e in self.timeline(d) if e["event"] == "answered"], ["用户原话：选 A"])
+                board = {t["slug"]: t for t in json.loads(self.drover("board", "--json").stdout)["tasks"]}
+                self.assertEqual((board[slug]["display_state"], board[slug]["answered_after_rollup"]), ("已转答复", True))
 
-    def test_prompt_purpose_and_global_next(self) -> None:
-        """补充、队列和优先级走真实 CLI，watch 的 EVENT 只作唤醒信号。"""
-        self.task("ads", "ADS 补充", "进行中")
-        blocked = self.task("cleanisp", "CleanISP 待决", "受阻")
-        decision = self.task("second", "第二待决")
-        complete = self.task("done", "已完成", "完成")
-        for slug in ("ads", "cleanisp", "second", "done"):
-            self.main_rollup("--slug", slug)
+    def test_prompt_wrapup_sent_only_when_text_starts_with_wrapup(self) -> None:
+        """时间线的 wrapup-sent（收尾请求）只按内容是不是以"收尾"开头记；answered 只带开头 20 个字，不存全文"""
+        d = self.task("w", "完成")
+        self.main("rollup", "--slug", "w")
+        self.main("prompt", "--name", "orch-w", "--text", "用户原话：那收尾掉吧")
+        self.main("prompt", "--name", "orch-w", "--text", "收尾")
+        events = [(e["event"], e.get("head")) for e in self.timeline(d) if e["event"] in ("answered", "wrapup-sent")]
+        self.assertEqual(events, [("answered", "用户原话：那收尾掉吧"), ("answered", "收尾"), ("wrapup-sent", None)])
+        self.assertFalse(any("prompt" in e for e in self.timeline(d)))
 
-        first_events = self.watch_events()
-        self.assertTrue(any("rollup:受阻" in event for event in first_events), first_events)
-        supplement = self.main("prompt", "--name", "orch-ads", "--purpose", "supplement",
-                               "--digest", self.version_digest("ads"), "--text", "补充日志已核对")
-        result = json.loads(supplement.stdout)
-        self.assertEqual(result["purpose"], "supplement")
-        self.assertEqual(result["relay_action"]["status"], "supplemented")
-        second_supplement = self.main("prompt", "--name", "orch-ads", "--purpose", "supplement",
-                                     "--digest", self.version_digest("ads"), "--text", "第二次补充")
-        self.assertEqual(json.loads(second_supplement.stdout)["relay_action"]["status"], "supplemented")
-        prompts = self.herdr_state().get("prompts", [])
-        self.assertEqual([item[1] for item in prompts[-2:]], ["补充日志已核对", "第二次补充"])
-        self.assertFalse((self.state / "ads" / "answered.json").exists())
+    def test_legacy_relay_record_does_not_block_prompt_for_both_hosts(self) -> None:
+        """旧版留下的记录（当前这一版记成 skipped、另一版 answered，还有锁文件）：主会话 drover prompt 不带别的参数，没读时
+        （--text）、读过这一版之后（--file）都照常送进编排者、记 answered.json、退出码 0；旧记录原样留着，新代码不读不写。
+        以前跑过跳过的那一版，再发补充会被拒、消息没送出。两种宿主一样"""
+        for kind in HOSTS:
+            with self.subTest(host=kind):
+                self.set_main_host(kind)
+                slug = f"legacy-{kind}"
+                d = self.task(slug)
+                digest = rollup_digest(d / "rollup.md")
+                legacy = {"versions": {digest: {"status": "skipped", "read_at": time.time() - 60,
+                                                "arrived_at": time.time() - 120, "session_id": f"main-{kind}"},
+                                       "0" * 40: {"status": "answered", "read_at": time.time() - 3600}},
+                          "calls": {}}
+                (d / LEGACY_RELAY_FILE).write_text(json.dumps(legacy))
+                (d / LEGACY_RELAY_LOCK).write_text("")
+                prompt_file = self.home / f"prompt-{kind}.md"
+                prompt_file.write_text("补充：读过之后再补一句\n")
+                for step, source in (("unread", ("--text", "补充：没读也照送")), ("read", ("--file", str(prompt_file)))):
+                    if step == "read":
+                        self.main("rollup", "--slug", slug)
+                    before = len(self.herdr_state().get("prompts", []))
+                    result = json.loads(self.main("prompt", "--name", f"orch-{slug}", *source).stdout)
+                    self.assertTrue(result["ok"], result)
+                    self.assertEqual(len(self.herdr_state()["prompts"]), before + 1, step)
+                    self.assertEqual(self.herdr_state()["prompts"][-1][0], f"orch-{slug}")
+                    answered = json.loads((d / "answered.json").read_text())
+                    self.assertEqual(answered["rollup_digest"], digest)
+                self.assertEqual([e["head"] for e in self.timeline(d) if e["event"] == "answered"],
+                                 ["补充：没读也照送", "补充：读过之后再补一句"])
+                self.assertEqual(json.loads((d / LEGACY_RELAY_FILE).read_text()), legacy)
+                self.assertEqual((d / LEGACY_RELAY_LOCK).read_text(), "")
 
-        current = self.main("relay", "--next")
-        self.assertEqual(json.loads(current.stdout)["current"]["slug"], "cleanisp")
-        blocked_queue = self.main("relay", "--queue", "--slug", "cleanisp",
-                                  "--digest", self.version_digest("cleanisp"), rc=1)
-        blocked_result = json.loads(blocked_queue.stdout)
-        self.assertFalse(blocked_result["ok"])
-        self.assertIn("只有待决事项可以排队", blocked_result["relay_action"]["reason"])
-        queued = self.main("relay", "--queue", "--slug", "second",
-                           "--digest", self.version_digest("second"))
-        self.assertEqual(json.loads(queued.stdout)["relay_action"]["status"], "queued")
-        self.assertEqual(json.loads(self.main("relay", "--next").stdout)["current"]["slug"], "cleanisp")
-        skipped = self.main("relay", "--skip", "--slug", "cleanisp",
-                            "--digest", self.version_digest("cleanisp"))
-        self.assertEqual(json.loads(skipped.stdout)["relay_action"]["status"], "skipped")
-        next_item = json.loads(self.main("relay", "--next").stdout)
-        self.assertEqual(next_item["current"]["slug"], "second")
-        self.assertEqual(next_item["remaining"], 1)
-        self.assertEqual(json.loads(self.main("relay", "--next").stdout)["current"]["slug"], "second")
-        self.assertNotIn("CleanISP", json.dumps(next_item["current"]))
-        self.assertNotEqual(blocked, decision)
-        self.assertTrue(complete.is_dir())
+    def test_prompt_returns_pending_for_main_session_only(self) -> None:
+        """主会话发给顶层编排者成功：返回 pending，列出除这个任务以外主会话还要处理的（看板路由分组 main 在前、user 在后，
+        同组按 rollup 旧的在前）：没读的完成、卡在确认框、等你决定还没转答复的；已转答复的、编排者在做的不列。
+        别人发、发给 worker、发给子编排者都不带 pending；发给子编排者照样记 answered.json"""
+        self.task("target", age=60)
+        self.task("done-unread", "完成", age=7200)
+        self.task("blocked", "进行中", agent_status="blocked", age=600)
+        self.task("wait", age=3600)
+        self.task("replied", age=1800)
+        self.task("busy", "进行中", agent_status="working")
+        self.task("sub", parent="target")
+        for slug in ("target", "wait", "replied"):
+            self.main("rollup", "--slug", slug)
+        self.main("prompt", "--name", "orch-replied", "--text", "选 B")
+        result = json.loads(self.main("prompt", "--name", "orch-target", "--text", "选 A").stdout)
+        pending = result["pending"]
+        self.assertEqual([(p["slug"], p["group"]) for p in pending],
+                         [("done-unread", "main"), ("blocked", "main"), ("wait", "user")])
+        self.assertTrue(all(set(p) == PENDING_KEYS for p in pending), pending)
+        by_slug = {p["slug"]: p for p in pending}
+        self.assertIn("未读", by_slug["done-unread"]["reason"])
+        self.assertIn("卡在确认框", by_slug["blocked"]["reason"])
+        self.assertEqual((by_slug["wait"]["reason"], by_slug["wait"]["ask"], by_slug["wait"]["status"],
+                          by_slug["wait"]["title"], by_slug["wait"]["name"]),
+                         (None, "看转达，回你的决定", "等你决定", "wait 标题", "orch-wait"))
 
-    def test_real_question_and_body_then_answer_reject_and_skip(self) -> None:
-        """真实 request_user_input_async + accepted 和最终正文分别关联本版，动作语义互不混淆。"""
-        self.task("cleanisp", "CleanISP")
-        self.task("other", "另一个待决")
-        body_task = self.task("body", "正文任务", "完成")
-        (body_task / "rollup.md").write_text(
-            "# body\n状态：完成\n标题：正文任务\n目标：正文任务目标\n\n## 交付\n- 已完成\n")
-        self.main_rollup("--slug", "cleanisp")
-        self.main_rollup("--slug", "other")
-        self.main_rollup("--slug", "body")
-        digest = self.version_digest("cleanisp")
-        self.append(*self.question("CleanISP等你决定：采用方案 A；另有：另一个待决的脚注", "clean-call"))
-        self.watch_events()
-        relayed = self.latest_version("cleanisp")
-        self.assertEqual(relayed["status"], "relayed")
-        answer = self.main("prompt", "--name", "orch-cleanisp", "--purpose", "answer",
-                           "--digest", digest, "--text", "按方案 A 处理")
-        answer_result = json.loads(answer.stdout)
-        self.assertEqual(answer_result["relay_action"]["status"], "answered")
-        self.assertEqual(json.loads((self.state / "cleanisp" / "answered.json").read_text())["rollup_digest"], digest)
-
-        other_digest = self.version_digest("other")
-        body_digest = self.version_digest("body")
-        self.append({"type": "event_msg", "payload": {"type": "task_complete",
-                       "last_agent_message": "【转达】目标：正文任务目标\n另有：另一个待决"}})
-        self.watch_events()
-        self.assertEqual(self.latest_version("body")["status"], "relayed")
-        rejected = self.main("prompt", "--name", "orch-other", "--purpose", "reject",
-                             "--digest", other_digest, "--text", "打回并补充证据")
-        self.assertEqual(json.loads(rejected.stdout)["relay_action"]["status"], "rejected")
-        self.assertFalse((self.state / "other" / "answered.json").exists())
-        self.assertNotEqual(body_digest, other_digest)
-
-        self.task("skip", "跳过项")
-        self.main_rollup("--slug", "skip")
-        skip_digest = self.version_digest("skip")
-        skipped = self.main("relay", "--skip", "--slug", "skip", "--digest", skip_digest)
-        self.assertEqual(json.loads(skipped.stdout)["relay_action"]["status"], "skipped")
-        self.assertEqual(self.latest_version("skip")["status"], "skipped")
-
-    def test_late_duplicate_and_old_actions_are_idempotent(self) -> None:
-        """迟到、重复和改版行动按当前 digest 处理，重启读取不会重复转达。"""
-        directory = self.task("versioned", "版本任务")
-        self.main_rollup("--slug", "versioned")
-        old_digest = self.version_digest("versioned")
-        (directory / "rollup.md").write_text("# versioned\n状态：等你决定\n标题：版本任务\n\n## 需要你决定\n- 新版\n")
-        self.main_rollup("--slug", "versioned")
-        new_digest = self.version_digest("versioned")
-        self.assertNotEqual(old_digest, new_digest)
-        self.append(*self.question("版本任务", "late-old"))
-        self.watch_events()
-        self.assertEqual(self.latest_version("versioned")["status"], "read")
-        stale = self.main("relay", "--skip", "--slug", "versioned", "--digest", old_digest, rc=1)
-        self.assertIn("拒绝处理旧版行动", stale.stdout)
-        self.append(*self.question("版本任务等你决定：新版", "new-call"))
-        self.watch_events()
-        self.assertEqual(self.latest_version("versioned")["status"], "relayed")
-        again = self.watch_events()
-        self.assertFalse(any("relay" in event for event in again), again)
-
-    def test_no_session_read_is_kept_until_session_binds(self) -> None:
-        """主登记文件没有 session 时仍保留读记录，后来绑定新 session 从文件尾开始。"""
-        directory = self.task("no-session", "无会话任务")
+        not_main = json.loads(self.other("prompt", "--name", "orch-target", "--text", "补一句").stdout)
+        self.assertTrue(not_main["ok"])
+        self.assertNotIn("pending", not_main)
         state = self.herdr_state()
-        state["panes"][self.pane]["session"] = ""
+        state["agents"]["w-worker"] = {"status": "idle", "agent": "codex", "pane_id": "w3:p1"}
         self.set_herdr_state(state)
-        self.main_rollup("--slug", "no-session")
-        self.assertEqual(json.loads(self.main("relay", "--next").stdout)["current"]["slug"], "no-session")
+        worker = json.loads(self.main("prompt", "--name", "w-worker", "--text", "接着做").stdout)
+        self.assertTrue(worker["ok"])
+        self.assertNotIn("pending", worker)
+        sub = json.loads(self.main("prompt", "--name", "orch-sub", "--text", "子任务的答复").stdout)
+        self.assertTrue(sub["ok"])
+        self.assertNotIn("pending", sub)
+        self.assertTrue((self.state / "sub" / "answered.json").exists())
 
+    def test_pending_is_null_with_error_when_agent_list_fails(self) -> None:
+        """送达以后取 agent 列表失败：照样是送达成功，pending 是 null，pending_error 写原因"""
+        self.task("target")
+        self.main("rollup", "--slug", "target")
+        self.env.update(HERDR_ENV="1", HERDR_PANE_ID=self.pane)
+
+        def broken(d) -> None:
+            def fail():
+                raise d.DroverError("herdr 连不上（herdr agent list 失败）")
+            d.board_agents = fail
+        out = self.drover_in_process("prompt", "--name", "orch-target", "--text", "选 A", setup=broken)
+        result = json.loads(out.stdout)
+        self.assertTrue(result["ok"], result)
+        self.assertIsNone(result["pending"])
+        self.assertIn("herdr 连不上", result["pending_error"])
+
+    # ---- 收尾完关编排者 tab
+
+    def test_done_wrapup_read_closes_only_this_orch_tab_for_both_hosts(self) -> None:
+        """"收尾：先别，已经收尾过了"的完成，主会话读到：关 orch.json 里记的这个任务的 tab（主会话、看板、别的任务的 tab 和
+        worker 的 pane 不动），输出第一行说关了，wrapup-tab-close.json 记 closed，时间线记 orch-tab-closed；再读第一行说之前已关、
+        不再调 herdr。Claude、Codex 主会话一样"""
         state = self.herdr_state()
-        state["panes"][self.pane]["session"] = self.session
+        state["panes"]["w3:p1"] = {"workspace_id": "w3", "agent": "codex", "name": "w-x", "present": True}
         self.set_herdr_state(state)
-        self.transcript.write_text(json.dumps(self.question("无会话任务", "late" )[0], ensure_ascii=False) + "\n")
-        self.watch_events()
-        self.assertEqual(self.latest_version("no-session")["status"], "read")
-        self.append(*self.question("无会话任务", "current"))
-        self.watch_events()
-        self.assertEqual(self.latest_version("no-session")["status"], "relayed")
-        self.assertTrue(directory.is_dir())
+        self.task("keep", "进行中", agent_status="working")
+        for kind in HOSTS:
+            with self.subTest(host=kind):
+                self.set_main_host(kind)
+                slug = f"done-{kind}"
+                d = self.task(slug, "完成", wrapup=DONE)
+                tab = f"w2:t-{slug}"
+                before = len(self.tab_calls())
+                self.assertEqual(self.first_line(slug), f"# 收尾已完成，编排者 tab {tab} 已关，主会话不用再关")
+                state = self.herdr_state()
+                self.assertNotIn(tab, state["tabs"])
+                self.assertTrue({"w1:main", "w1:board", "w2:t-keep"} <= set(state["tabs"]))
+                self.assertIn("w3:p1", state["panes"])
+                self.assertEqual(self.tab_calls()[before:], [["tab", "get", tab], ["tab", "close", tab]])
+                marker = json.loads((d / "wrapup-tab-close.json").read_text())
+                self.assertEqual((marker["tab_id"], marker["status"]), (tab, "closed"))
+                self.assertEqual([(e["tab_id"], e["status"]) for e in self.timeline(d) if e["event"] == "orch-tab-closed"],
+                                 [(tab, "closed")])
+                self.assertEqual(self.first_line(slug), f"# 收尾已完成，编排者 tab {tab} 之前已关，主会话不用再关")
+                self.assertEqual(len(self.tab_calls()), before + 2)
 
-    def test_read_interrupt_resume_and_exact_task_association(self) -> None:
-        """send-main / read 只触发提醒，真实 call 或第一行正文才完成当前版本。"""
-        self.task("task-a", "收录调整")
-        self.task("task-b", "发布调整")
-        self.main_rollup("--slug", "task-a")
-        self.main_rollup("--slug", "task-b")
+    def test_left_ready_summary_unfinished_and_sub_orch_do_not_close(self) -> None:
+        """不关：收尾做完但"留 …"的、只写了"收尾：可以"的、没写收尾行的完成、还没完成的、子编排者的；输出没有那一行"""
+        cases = {"left": ("完成", f"{DONE}，留 1 个 worktree", None), "ready": ("完成", "可以", None),
+                 "summary": ("完成", None, None), "unfinished": ("进行中", DONE, None),
+                 "sub": ("完成", DONE, "left")}
+        for slug, (status, wrapup, parent) in cases.items():
+            self.task(slug, status, wrapup=wrapup, parent=parent)
+        for slug in cases:
+            with self.subTest(slug=slug):
+                self.assertFalse(self.first_line(slug).startswith("# 收尾已完成"))
+        self.assertEqual(self.tab_calls(), [])
+        self.assertTrue({f"w2:t-{slug}" for slug in cases} <= set(self.herdr_state()["tabs"]))
 
-        # 另一个任务的正文带有 task-a 的脚注，不能让 task-a 变成已转达。
-        self.append({"type": "response_item", "payload": {"type": "message", "role": "assistant",
-                       "content": [{"type": "output_text", "text": "【转达】发布调整等你决定：选 B\n另有：收录调整"}]}})
-        self.drover("watch", "--main", "--until-event", "--interval", "0.2", "--timeout", "1")
-        a_version = self.relay_state("task-a")["versions"].popitem()[1]
-        self.assertEqual(a_version["status"], "read")
-        self.assertEqual(a_version.get("calls"), {})
+    def test_left_then_cleaned_rewrite_closes_on_next_main_read(self) -> None:
+        """收尾时留了东西（"已经收尾过了，留 …"）：主会话读到不关、不写 wrapup-tab-close.json；之后用户说清理、编排者清完改写成
+        "已经收尾过了"（没有留），主会话再读这一版就关，前一版没关不挡这一次"""
+        d = self.task("d", "完成", wrapup=f"{DONE}，留 1 个 worktree")
+        self.assertFalse(self.first_line("d").startswith("# 收尾已完成"))
+        self.assertFalse((d / "wrapup-tab-close.json").exists())
+        self.assertEqual(self.tab_calls(), [])
+        (d / "rollup.md").write_text(f"# d\n状态：完成\n标题：d 标题\n收尾：{DONE}\n\n## 结论\n- 清完了\n")
+        self.assertEqual(self.first_line("d"), "# 收尾已完成，编排者 tab w2:t-d 已关，主会话不用再关")
+        self.assertNotIn("w2:t-d", self.herdr_state()["tabs"])
+        self.assertEqual(json.loads((d / "wrapup-tab-close.json").read_text())["status"], "closed")
 
-        # 被中断后再次唤醒仍提醒，真实提问需匹配当前任务标题和同 call_id accepted。
-        self.append(*self.question("发布调整", "b-call"))
-        self.drover("watch", "--main", "--until-event", "--interval", "0.2", "--timeout", "1")
-        b_version = next(iter(self.relay_state("task-b")["versions"].values()))
-        self.assertEqual(b_version["status"], "relayed")
-        a_version = next(iter(self.relay_state("task-a")["versions"].values()))
-        self.assertEqual(a_version["status"], "read")
+    def test_non_main_read_does_not_close_then_main_read_does(self) -> None:
+        """编排者（别的 pane）读收尾完成的 rollup：照样输出、开头说不是主会话，不关 tab；主会话读才关"""
+        self.task("d", "完成", wrapup=DONE)
+        out = self.other("rollup", "--slug", "d").stdout.splitlines()
+        self.assertTrue(out[0].startswith("# 不是主会话"), out[0])
+        self.assertFalse(any(line.startswith("# 收尾已完成") for line in out))
+        self.assertEqual(self.tab_calls(), [])
+        self.assertEqual(self.first_line("d"), "# 收尾已完成，编排者 tab w2:t-d 已关，主会话不用再关")
 
-        # 当前会话中明确的 task-a 正文才完成 task-a，脚注不参与匹配。
-        self.append({"type": "event_msg", "payload": {"type": "task_complete",
-                       "last_agent_message": "【转达】收录调整等你决定：选 A"}})
-        self.drover("watch", "--main", "--until-event", "--interval", "0.2", "--timeout", "1")
-        self.assertEqual(next(iter(self.relay_state("task-a")["versions"].values()))["status"], "relayed")
-
-    def test_old_version_and_session_never_prove_new_version(self) -> None:
-        directory = self.task("task-v", "版本决策")
-        self.main_rollup("--slug", "task-v")
-        old_records = self.question("版本决策", "old")
-        self.append(*old_records)
-
-        # 改版后读时游标在旧记录之后，旧记录不能证明新版。
-        (directory / "rollup.md").write_text("# task-v\n状态：等你决定\n标题：版本决策\n\n## 需要你决定\n- 新版问题\n")
-        self.main_rollup("--slug", "task-v")
-        self.drover("watch", "--main", "--until-event", "--interval", "0.2", "--timeout", "1")
-        version = self.latest_version("task-v")
-        self.assertEqual(version["status"], "read")
-
-        # 会话切换时先写入旧内容，绑定新 session 从文件尾开始。
-        self.session = "main-s2"
-        self.transcript = self.transcript_dir / f"rollout-001-{self.session}.jsonl"
-        self.transcript.write_text(json.dumps(old_records[0], ensure_ascii=False) + "\n")
+    def test_missing_tab_counts_as_closed_and_null_tab_tells_user(self) -> None:
+        """tab 已经不在：算关过（already_gone），只查一次；orch.json 没记 tab（null）：告诉主会话让用户自己关，不调 herdr"""
+        gone = self.task("gone", "完成", wrapup=DONE)
         state = self.herdr_state()
-        state["panes"][self.pane]["session"] = self.session
+        del state["tabs"]["w2:t-gone"]
         self.set_herdr_state(state)
-        self.drover("watch", "--main", "--until-event", "--interval", "0.2", "--timeout", "1")
-        version = self.latest_version("task-v")
-        self.assertEqual(version["status"], "read")
-        self.append(*self.question("版本决策等你决定：新版问题", "new"))
-        self.drover("watch", "--main", "--until-event", "--interval", "0.2", "--timeout", "1")
-        version = self.latest_version("task-v")
-        self.assertEqual(version["status"], "relayed")
-        self.assertEqual(version["session_id"], self.session)
+        self.assertEqual(self.first_line("gone"), "# 收尾已完成，编排者 tab w2:t-gone 已经不在了，主会话不用再关")
+        self.assertEqual(json.loads((gone / "wrapup-tab-close.json").read_text())["status"], "already_gone")
+        self.assertEqual(self.first_line("gone"), "# 收尾已完成，编排者 tab w2:t-gone 之前已关，主会话不用再关")
+        self.assertEqual(self.tab_calls(), [["tab", "get", "w2:t-gone"]])
+        null = self.task("null", "完成", wrapup=DONE, tab=False)
+        self.assertEqual(self.first_line("null"),
+                         "# 收尾已完成，但 orch.json 没记编排者的 tab：告诉用户在 herdr 里自己关掉这个编排者的 tab")
+        self.assertFalse((null / "wrapup-tab-close.json").exists())
+        self.assertEqual(len(self.tab_calls()), 1)
 
-    def test_unread_candidate_and_supplement_keep_pending_state(self) -> None:
-        """未读的新版本仍是待审候选，补充记录时间但不关闭原待办。"""
-        ads = self.task("ads", "ADS", "进行中")
-        self.main_rollup("--slug", "ads")
-        cleanisp = self.task("cleanisp", "CleanISP")
-        cleanisp_digest = self.version_digest("cleanisp") if (self.state / "cleanisp" / "main-relay.json").exists() else None
-        self.assertIsNone(cleanisp_digest)
-        current = json.loads(self.main("relay", "--next").stdout)
-        self.assertEqual(current["current"]["slug"], "cleanisp")
-        self.assertTrue(current["current"]["unread"])
-        self.assertFalse((self.state / "cleanisp" / "main-relay.json").exists())
-        ads_digest = self.version_digest("ads")
-        supplement = self.main("prompt", "--name", "orch-ads", "--purpose", "supplement",
-                               "--digest", ads_digest, "--text", "第二次补充")
-        self.assertEqual(json.loads(supplement.stdout)["relay_action"]["status"], "supplemented")
-        self.assertEqual(self.latest_version("ads")["status"], "read")
-        self.assertTrue(self.latest_version("ads").get("supplemented_at"))
-
-    def test_batch_final_body_and_idle_recovery(self) -> None:
-        """批量最终正文按每条目标关联，读后中断只在主机空闲时恢复。"""
-        first = self.task("first", "第一项", "完成")
-        second = self.task("second", "第二项", "完成")
-        for slug, target in (("first", "第一项目标"), ("second", "第二项目标")):
-            path = self.state / slug / "rollup.md"
-            path.write_text(f"# {slug}\n状态：完成\n标题：{slug}\n目标：{target}\n\n## 结论\n- 已完成\n")
-            self.main_rollup("--slug", slug)
+    def test_herdr_failure_retries_only_on_next_main_read(self) -> None:
+        """herdr 一时失败：第一行带 herdr 的错误、不写 wrapup-tab-close.json；之后 watch --main、看板都不关，主会话下次读才再试"""
+        d = self.task("d", "完成", wrapup=DONE)
         state = self.herdr_state()
-        state["panes"][self.pane]["status"] = "working"
+        state["server"] = "stopped"
         self.set_herdr_state(state)
-        self.assertFalse(any("rollup:" in event for event in self.watch_events()))
+        line = self.first_line("d")
+        self.assertTrue(line.startswith("# 收尾已完成，关编排者 tab w2:t-d 没关成（server_not_running："), line)
+        self.assertTrue(line.endswith("），下次读这份 rollup 会再试"), line)
+        self.assertFalse((d / "wrapup-tab-close.json").exists())
         state = self.herdr_state()
-        state["panes"][self.pane]["status"] = "idle"
+        del state["server"]
         self.set_herdr_state(state)
-        self.assertTrue(any("rollup:完成" in event for event in self.watch_events()))
-        self.append({"type": "event_msg", "payload": {"type": "task_complete",
-                       "last_agent_message": "【转达】目标：第一项目标\n已完成。\n目标：第二项目标\n已完成。\n其他待决：第三项"}})
-        self.watch_events()
-        self.assertEqual(self.latest_version("first")["status"], "relayed")
-        self.assertEqual(self.latest_version("second")["status"], "relayed")
-
-    def test_codex_and_claude_completion_bodies_share_field_order(self) -> None:
-        """Codex 和 Claude 的完成正文都按公共结果汇总字段顺序转达。"""
-        for kind in ("codex", "claude"):
-            self.set_main_host(kind, f"main-{kind}")
-            slug = f"body-{kind}"
-            target = f"{kind} 完成目标"
-            self.task(slug, target, "完成", kind=kind)
-            (self.state / slug / "rollup.md").write_text(
-                f"# {slug}\n状态：完成\n标题：{target}\n目标：{target}\n\n## 结论\n- 已完成\n")
-            self.main_rollup("--slug", slug)
-            body = self.final_body(target)
-            self.append_final_body(kind, body)
-            self.watch_events()
-            self.assertEqual(self.latest_version(slug)["status"], "relayed")
-            self.assertEqual(self.body_fields(body), list(self.FINAL_FIELDS))
-            self.assertTrue(all(line.split("：", 1)[1] for line in body.splitlines()))
-            self.assertNotIn("收尾完成", body)
-
-    def test_blocked_completion_body_keeps_target_association(self) -> None:
-        """受阻完成正文沿用字段顺序，并且只关联当前目标。"""
-        target = "受阻目标"
-        self.task("blocked-body", target, "受阻")
-        (self.state / "blocked-body" / "rollup.md").write_text(
-            "# blocked-body\n状态：受阻\n标题：受阻目标\n目标：受阻目标\n\n## 需要你决定\n- 等待环境处理\n")
-        self.main_rollup("--slug", "blocked-body")
-        body = self.final_body(target, "受阻：等待环境处理")
-        self.append_final_body("codex", body)
-        self.watch_events()
-        self.assertEqual(self.latest_version("blocked-body")["status"], "relayed")
-        self.assertEqual(self.body_fields(body), list(self.FINAL_FIELDS))
-
-    def test_unrelayed_completion_stays_out_of_wrapup_and_does_not_close_tab(self) -> None:
-        """未收到完成正文时不进入自动收尾，也不关闭任务 tab。"""
-        self.task("unrelayed", "未转达完成", "完成")
-        self.main_rollup("--slug", "unrelayed")
-        board = json.loads(self.main("board", "--json").stdout)
-        self.assertNotIn("unrelayed", board.get("wrapup_ready", []))
-        self.assertFalse(any(call[:2] == ["tab", "close"] for call in self.herdr_calls()))
-
-    def test_stale_explicit_answer_is_rejected_before_delivery(self) -> None:
-        """带 digest 的旧版答复在 deliver 前拒绝，不能把错误决定发给编排者。"""
-        directory = self.task("stale", "旧版任务")
-        self.main_rollup("--slug", "stale")
-        old_digest = self.version_digest("stale")
-        directory.joinpath("rollup.md").write_text(
-            "# stale\n状态：等你决定\n标题：旧版任务\n\n## 需要你决定\n- 新版问题\n")
-        self.main_rollup("--slug", "stale")
-        before = len(self.herdr_state().get("prompts", []))
-        rejected = self.main("prompt", "--name", "orch-stale", "--purpose", "answer",
-                             "--digest", old_digest, "--text", "旧版决定", rc=1)
-        result = json.loads(rejected.stdout)
-        self.assertFalse(result["ok"])
-        self.assertIn("旧版", result["relay_action"]["reason"])
-        self.assertEqual(len(self.herdr_state().get("prompts", [])), before)
-
-    def test_skip_after_real_relay_preserves_evidence(self) -> None:
-        """跳过已转达的待决保留转达证据，并让下一项立即可问。"""
-        self.task("first", "第一待决")
-        self.task("next", "下一待决")
-        self.main_rollup("--slug", "first")
-        self.main_rollup("--slug", "next")
-        digest = self.version_digest("first")
-        self.append(*self.question("第一待决等你决定：选择 A", "skip-call"))
-        self.watch_events()
-        before = self.latest_version("first")
-        self.assertEqual(before["status"], "relayed")
-        skipped = self.main("relay", "--skip", "--slug", "first", "--digest", digest)
-        self.assertEqual(json.loads(skipped.stdout)["relay_action"]["status"], "skipped")
-        after = self.latest_version("first")
-        self.assertTrue(after.get("was_relayed"))
-        self.assertEqual(after.get("call_id"), "skip-call")
-
-    def test_completed_body_accepts_fixed_title_shorthand(self) -> None:
-        """完成正文的固定任务标题简写能关联当前版本，而不是只认完整目标行。"""
-        directory = self.task("title-short", "重做首页证据块", "进行中")
-        directory.joinpath("request.md").write_text("标题：重做首页证据块\n@仓库：cleanisp\n")
-        directory.joinpath("rollup.md").write_text(
-            "# title-short\n状态：完成\n标题：重做首页证据块\n"
-            "目标：在 cleanisp 首页仅重做指定证据块右侧的内容和结构，保留左侧文字。\n"
-            "收尾：先别，已经收尾过了\n\n## 交付\n- 已完成\n")
-        self.main_rollup("--slug", "title-short")
-        self.append({"type": "event_msg", "payload": {"type": "task_complete",
-                       "last_agent_message": "【转达】目标：重做 CleanISP 首页证据块\n已收尾并清理完成"}})
-        self.watch_events()
-        self.assertEqual(self.latest_version("title-short")["status"], "relayed")
-        self.assertFalse(any("title-short rollup:完成" in event for event in self.watch_events()))
-
-    def test_completed_body_title_shorthand_stays_ambiguous(self) -> None:
-        """两个任务共用固定标题时，简写正文不能互相认领。"""
-        first = self.task("same-title-a", "同一个标题", "进行中")
-        second = self.task("same-title-b", "同一个标题", "进行中")
-        for directory in (first, second):
-            directory.joinpath("rollup.md").write_text(
-                f"# {directory.name}\n状态：完成\n标题：同一个标题\n"
-                f"目标：{directory.name} 的完整目标\n收尾：先别，已经收尾过了\n\n## 交付\n- 已完成\n")
-            self.main_rollup("--slug", directory.name)
-        self.append({"type": "event_msg", "payload": {"type": "task_complete",
-                       "last_agent_message": "【转达】目标：同一个标题\n已收尾并清理完成"}})
-        self.watch_events()
-        self.assertEqual(self.latest_version("same-title-a")["status"], "read")
-        self.assertEqual(self.latest_version("same-title-b")["status"], "read")
-
-    def test_record_answered_preserves_real_wrapup_prompt_and_rejects_negative(self) -> None:
-        """真实 ads / cisp 用户原话写入完整 prompt，并只为明确命令补 wrapup-sent。"""
-        ads = self.task("ads-prompt", "排查录音语言缺失", "进行中")
-        cisp = self.task("cisp-prompt", "重做首页证据块", "进行中")
-        module = self.load_drover()
-        ads_text = "用户原话：排查录音语言缺失:收尾,已经发布到线上"
-        cisp_text = "用户原话：那收尾掉吧。请按收尾流程"
-        module.record_answered("orch-ads-prompt", ads_text)
-        module.record_answered("orch-cisp-prompt", cisp_text)
-        for directory, text in ((ads, ads_text), (cisp, cisp_text)):
-            events = [json.loads(line) for line in (directory / "timeline.jsonl").read_text().splitlines()]
-            answered = next(item for item in events if item["event"] == "answered")
-            self.assertEqual(answered["prompt"], text)
-            self.assertTrue(any(item["event"] == "wrapup-sent" for item in events))
-
-        negative = self.task("negative-prompt", "排查录音语言缺失", "进行中")
-        negative_text = "用户原话：排查录音语言缺失:先别收尾，先核实线上"
-        module.record_answered("orch-negative-prompt", negative_text)
-        events = [json.loads(line) for line in (negative / "timeline.jsonl").read_text().splitlines()]
-        self.assertFalse(any(item["event"] == "wrapup-sent" for item in events))
-
-    def test_read_explicit_wrapup_stays_pending_until_real_relay(self) -> None:
-        """明确收尾不跳过真实 Codex transcript，读后仍 read，正文后才 terminal。"""
-        directory = self.task("explicit-read", "显式收尾但未转达", "进行中")
-        self.orch_tab("explicit-read")
-        self.wrapup_request("explicit-read")
-        self.finish(directory, "显式收尾但未转达")
-        self.main_rollup("--slug", "explicit-read")
-        self.assertEqual(self.latest_version("explicit-read")["status"], "read")
-        self.assertIn("w1:t1", self.herdr_state()["tabs"])
-        self.append({"type": "event_msg", "payload": {"type": "task_complete",
-                       "last_agent_message": "【转达】目标：显式收尾但未转达 目标\n收尾完成"}})
-        self.watch("--main", "--interval", "0.2", "--timeout", "1")
-        self.assertEqual(self.latest_version("explicit-read")["status"], "terminal")
-        self.assertNotIn("w1:t1", self.herdr_state()["tabs"])
-
-    def test_real_cleanup_summary_replay_quiets_ads_cisp_and_keeps_medrec(self) -> None:
-        """隔离回放真实 ads / cisp 清理证据，多轮 watch 不重复；medrec 无证据不终态。"""
-        def replay(slug: str, title: str, prompt: str, count: int) -> None:
-            directory = self.task(slug, title, "进行中")
-            self.finish(directory, title)
-            (directory / "wrapup.md").write_text(
-                f"# 收尾汇总：{slug}\n\n## 清理\n- 已删 {count} 个 worktree、{count} 个本地任务分支。\n")
-            (directory / "timeline.jsonl").write_text(json.dumps(
-                {"at": time.time() - 5, "logged": time.time(), "event": "answered", "source": "prompt",
-                 "head": prompt[:20]}) + "\n")
-            self.main_rollup("--slug", slug)
-            digest = self.version_digest(slug)
-            (directory / "main-watch.json").write_text(json.dumps(
-                {"rollup_emitted": digest, "rollup_emitted_at": time.time() - 900,
-                 "relay_emitted": digest, "relay_emitted_at": time.time() - 900}))
-            self.assertEqual(self.latest_version(slug)["status"], "terminal")
-            for _ in range(3):
-                _, events, _ = self.watch("--main", "--interval", "0.2", "--timeout", "1")
-                self.assertFalse(any("rollup:完成" in event for event in events), events)
-            state = json.loads((directory / "main-watch.json").read_text())
-            self.assertEqual(state.get("terminal_digest"), digest)
-            self.assertNotIn("rollup_emitted", state)
-            self.assertNotIn("relay_emitted", state)
-            self.assertEqual(json.loads((directory / "main-relay.json").read_text())["versions"][digest]["status"], "terminal")
-
-        replay("ads-language-list", "排查录音语言缺失", "用户原话：排查录音语言缺失:收尾,已经发布到线上", 7)
-        replay("cleanisp-evidence", "重做首页证据块", "用户原话：那收尾掉吧。请按收尾流程", 3)
-
-        medrec = self.task("medrec-stem-params", "病历文书参数修复", "进行中")
-        self.finish(medrec, "病历文书参数修复")
-        self.orch_tab("medrec-stem-params")
-        self.main_rollup("--slug", "medrec-stem-params")
-        digest = self.version_digest("medrec-stem-params")
-        (medrec / "main-watch.json").write_text(json.dumps(
-            {"rollup_emitted": digest, "rollup_emitted_at": time.time() - 900,
-             "relay_emitted": digest, "relay_emitted_at": time.time() - 900}))
-        self.watch("--main", "--interval", "0.2", "--timeout", "1")
-        state = json.loads((medrec / "main-watch.json").read_text())
-        self.assertNotIn("terminal_digest", state)
-        self.assertIn("rollup_emitted", state)
-        self.assertEqual(self.latest_version("medrec-stem-params")["status"], "read")
-        self.assertIn("w1:t1", self.herdr_state()["tabs"])
-        self.assertFalse((medrec / "wrapup-tab-close.json").exists())
-
-    def test_completed_rollup_without_wrapup_does_not_close_orch_tab(self) -> None:
-        """完成和真实转达都成立，但没有用户收尾来源时不关编排者 tab。"""
-        directory = self.task("done-only", "只完成", "进行中")
-        self.orch_tab("done-only")
-        self.finish(directory, "只完成")
-        self.main_rollup("--slug", "done-only")
-        self.append({"type": "event_msg", "payload": {"type": "task_complete",
-                       "last_agent_message": "【转达】目标：只完成 目标\n已完成"}})
-        self.watch_events()
-        self.assertEqual(self.latest_version("done-only")["status"], "relayed")
-        self.assertIn("w1:t1", self.herdr_state()["tabs"])
-        self.assertEqual([call for call in self.herdr_calls() if call[:2] == ["tab", "close"]], [])
-
-    def test_wrapup_request_before_incomplete_summary_does_not_close(self) -> None:
-        """收尾请求存在但最终 rollup 仍是收尾可以，不能把请求和普通完成混成已收尾。"""
-        directory = self.task("wrapup-incomplete", "未完成收尾", "进行中")
-        self.orch_tab("wrapup-incomplete")
-        self.wrapup_request("wrapup-incomplete")
-        self.finish(directory, "未完成收尾", "可以")
-        self.main_rollup("--slug", "wrapup-incomplete")
-        self.append({"type": "event_msg", "payload": {"type": "task_complete",
-                       "last_agent_message": "【转达】目标：未完成收尾 目标\n汇总完成，未清理"}})
-        self.watch_events()
-        self.assertEqual(self.latest_version("wrapup-incomplete")["status"], "relayed")
-        self.assertIn("w1:t1", self.herdr_state()["tabs"])
-
-    def test_explicit_wrapup_and_real_relay_close_only_current_orch_tab_once(self) -> None:
-        """wrapup-sent + 已收尾完成 + 当前 transcript 真实转达时只关对应 orch tab，重复观察不再关。"""
-        directory = self.task("wrapup-done", "显式收尾", "进行中")
-        self.orch_tab("wrapup-done")
-        self.wrapup_request("wrapup-done")
-        self.finish(directory, "显式收尾")
-        self.main_rollup("--slug", "wrapup-done")
-        self.append({"type": "event_msg", "payload": {"type": "task_complete",
-                       "last_agent_message": "【转达】目标：显式收尾 目标\n收尾完成"}})
-        self.watch_events()
-        self.assertEqual(self.latest_version("wrapup-done")["status"], "terminal")
-        state = self.herdr_state()
-        self.assertNotIn("w1:t1", state["tabs"])
-        self.assertIn("w1:main", state["tabs"])
-        self.assertIn("w1:board", state["tabs"])
-        calls = self.herdr_calls()
-        self.assertEqual([call for call in calls if call[:2] == ["tab", "close"]], [["tab", "close", "w1:t1"]])
-        self.watch_events()
-        self.assertEqual([call for call in self.herdr_calls() if call[:2] == ["tab", "close"]],
-                         [["tab", "close", "w1:t1"]])
-
-    def test_board_wrapup_click_can_close_after_completed_relay(self) -> None:
-        """看板 wrapup-clicked 也能作为显式收尾来源，但仍要求完成 rollup 和真实 relay。"""
-        directory = self.task("wrapup-clicked", "看板收尾", "进行中")
-        self.orch_tab("wrapup-clicked")
-        self.wrapup_request("wrapup-clicked", "wrapup-clicked")
-        self.finish(directory, "看板收尾")
-        self.main_rollup("--slug", "wrapup-clicked")
-        self.append({"type": "event_msg", "payload": {"type": "task_complete",
-                       "last_agent_message": "【转达】目标：看板收尾 目标\n收尾完成"}})
-        self.watch_events()
-        self.assertEqual(self.latest_version("wrapup-clicked")["status"], "terminal")
-        self.assertNotIn("w1:t1", self.herdr_state()["tabs"])
-
-    def test_claude_relay_keeps_existing_tab_lifecycle(self) -> None:
-        """Claude transcript 真实转达仍走原有路径，不由 Codex 修复动作关闭 tab。"""
-        directory = self.task("claude-main", "Claude 收尾", "进行中")
-        self.orch_tab("claude-main")
-        self.wrapup_request("claude-main")
-        self.finish(directory, "Claude 收尾")
-        state = self.herdr_state()
-        state["panes"][self.pane].update({"agent": "claude", "session": "claude-s1"})
-        self.set_herdr_state(state)
-        self.transcript = self.home / ".claude" / "projects" / "w1" / "claude-s1.jsonl"
-        self.transcript.parent.mkdir(parents=True)
-        self.transcript.write_text("")
-        self.main_rollup("--slug", "claude-main")
-        self.append({"type": "assistant", "message": {"role": "assistant", "stop_reason": "end_turn",
-                       "content": [{"type": "text", "text": "【转达】目标：Claude 收尾 目标\n收尾完成"}]}})
-        self.watch_events()
-        self.assertEqual(self.latest_version("claude-main")["status"], "relayed")
-        self.assertIn("w1:t1", self.herdr_state()["tabs"])
-        self.assertEqual([call for call in self.herdr_calls() if call[:2] == ["tab", "close"]], [])
-
-    def test_already_closed_or_missing_tab_is_safe(self) -> None:
-        """tab 已经关闭或 orch.json 没有 tab_id 时，真实 relay 不报错也不碰主会话。"""
-        directory = self.task("closed-tab", "已关闭 tab", "进行中")
-        self.wrapup_request("closed-tab")
-        self.finish(directory, "已关闭 tab")
-        self.main_rollup("--slug", "closed-tab")
-        self.append({"type": "event_msg", "payload": {"type": "task_complete",
-                       "last_agent_message": "【转达】目标：已关闭 tab 目标\n收尾完成"}})
-        self.watch_events()
-        self.assertTrue(directory.exists())
-        self.assertIn(self.pane, self.herdr_state()["panes"])
-
-        missing = self.task("missing-tab", "缺失 tab", "进行中")
-        meta = json.loads((missing / "orch.json").read_text())
-        meta.pop("tab_id")
-        (missing / "orch.json").write_text(json.dumps(meta))
-        self.wrapup_request("missing-tab")
-        self.finish(missing, "缺失 tab")
-        self.main_rollup("--slug", "missing-tab")
-        self.append({"type": "event_msg", "payload": {"type": "task_complete",
-                       "last_agent_message": "【转达】目标：缺失 tab 目标\n收尾完成"}})
-        self.watch_events()
-        self.assertIn(self.pane, self.herdr_state()["panes"])
+        self.watch_main()
+        self.drover("board", "--json")
+        self.assertIn("w2:t-d", self.herdr_state()["tabs"])
+        self.assertEqual([call for call in self.tab_calls() if call[1] == "close"], [])
+        self.assertEqual(self.first_line("d"), "# 收尾已完成，编排者 tab w2:t-d 已关，主会话不用再关")

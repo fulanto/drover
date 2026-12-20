@@ -99,22 +99,19 @@ class BoardTestCase(DroverTestCase):
     def task(self, slug: str, name: str, status: str = None, *, parent: str = None, summary: str = None,
              sections: dict = None, age: float = 0, read: bool = False, answered_ago: float = None,
              deliver: list = None, wrapup: str = None, title: str = None, ask: str = None, note: str = None,
-             kind: str = "claude", default_kind: str = None, worker_kind: str = None, relayed: bool = False,
-             user_source: str = None) -> None:
-        """建一个任务：orch.json；status 不是 None 时写 rollup.md（开头按 dispatch.md 的顺序：状态、标题、摘要、要你做、收尾、
+             kind: str = "claude", worker_kind: str = None) -> None:
+        """建一个任务：orch.json（编排者和任务默认宿主都是 kind）；worker_kind 给了再写一份那种宿主的 worker 记录；status 不是
+        None 时写 rollup.md（开头按 dispatch.md 的顺序：状态、标题、摘要、要你做、收尾、
         提醒，再是旧的"## 交付"、各节），修改时间拨到 age 秒前；read 时主会话用 drover rollup 读一遍（已读，main_rollup）；answered_ago 不是 None
         时写 answered.json（那么多秒前转过答复，digest 是现在这份 rollup 的：转答复之后 rollup 没变）。"""
         d = self.state / slug
         d.mkdir(parents=True, exist_ok=True)
-        meta = {"slug": slug, "name": name, "kind": kind, "default_kind": default_kind or kind,
-                "parent": parent, "started": "01-02 09:00"}
+        meta = {"slug": slug, "name": name, "kind": kind, "default_kind": kind, "parent": parent, "started": "01-02 09:00"}
         (d / "orch.json").write_text(json.dumps(meta, ensure_ascii=False))
         if worker_kind:
             (d / f"worker-{slug}.agent.json").write_text(json.dumps(
                 {"name": f"worker-{slug}", "slug": slug, "kind": worker_kind, "state": "running"},
                 ensure_ascii=False))
-        if user_source:
-            (d / "request.md").write_text(f"用户原话\n{user_source}\n目标：测试收尾归因\n")
         if status is not None:
             head = (("标题", title), ("摘要", summary), ("要你做", ask), ("收尾", wrapup), ("提醒", note))
             lines = [f"# {slug}", f"状态：{status}", *[f"{k}：{v}" for k, v in head if v], ""]
@@ -128,10 +125,6 @@ class BoardTestCase(DroverTestCase):
                 os.utime(d / "rollup.md", (t, t))
             if read:
                 self.main_rollup("--slug", slug)
-                if relayed:
-                    (d / "main-relay.json").write_text(json.dumps(
-                        {"versions": {rollup_digest(d / "rollup.md"): {"status": "relayed"}}},
-                        ensure_ascii=False))
         if answered_ago is not None:
             (d / "answered.json").write_text(json.dumps({"at": time.time() - answered_ago,
                                                          "rollup_digest": rollup_digest(d / "rollup.md")}))
@@ -503,169 +496,34 @@ class BoardOutputTests(BoardTestCase):
         tasks = self.tasks_json()
         self.assertEqual((tasks["t-a"]["tab_id"], tasks["t-b"]["tab_id"]), ("w9:t3", None))
 
-    def test_legacy_no_cleanup_reasons_render_as_ready_for_codex_only(self) -> None:
-        """Codex 主会话→编排者→worker 链的旧完成 rollup 进入 ready；Claude 旧语义和真实未推送原因仍显示 hold。"""
-        self.task("t-legacy-user", "orch-legacy-user", "完成", summary="已推送上线，工作区保留",
-                  wrapup="先别，用户未要求清理", age=HOUR, read=True, kind="codex", default_kind="codex",
-                  worker_kind="codex", relayed=True)
-        self.task("t-legacy-wait", "orch-legacy-wait", "完成", summary="已正式集成并部署",
-                  wrapup="先别，工作目录和分支保留，等待明确清理指令", age=HOUR, read=True, kind="codex",
-                  default_kind="codex", worker_kind="codex", relayed=True)
-        self.task("t-real-hold", "orch-real-hold", "完成", summary="还缺远端核对",
-                  wrapup="先别，未推送远端", age=HOUR, read=True, kind="codex", default_kind="codex",
-                  worker_kind="codex", relayed=True)
-        self.task("t-claude-legacy", "orch-claude-legacy", "完成", summary="Claude 已上线，工作区保留",
-                  wrapup="先别，用户未要求清理", age=HOUR, read=True, kind="claude", default_kind="claude",
-                  worker_kind="claude", relayed=True)
-        self.set_panes({"w1:p1": {"name": "drover", "agent": "codex", "session": "main-codex-session"}})
-        self.assertEqual(self.herdr_state()["panes"]["w1:p1"]["agent"], "codex")
-        self.set_agents(**{name: {"status": "idle", "screen": NORMAL} for name in
-                           ("orch-legacy-user", "orch-legacy-wait", "orch-real-hold", "orch-claude-legacy")})
-        for slug in ("t-legacy-user", "t-legacy-wait"):
-            meta = json.loads((self.state / slug / "orch.json").read_text())
-            worker = json.loads((self.state / slug / f"worker-{slug}.agent.json").read_text())
-            self.assertEqual((meta["kind"], meta["default_kind"], worker["kind"]), ("codex", "codex", "codex"))
+    def test_legacy_wrapup_phrases_are_plain_hold_for_both_hosts(self) -> None:
+        """看板只认"可以 / 先别，<原因> / 已经收尾过了[，留 …]"：以前按宿主、措辞兼容过的几句旧写法（"用户未要求清理"之类、
+        "用户要求保留"）都按普通"先别"显示原文，不能一键收尾，Claude、Codex 三层（编排者、任务默认宿主、worker）一样"""
+        reasons = {"user": "用户未要求清理", "wait": "工作目录和分支保留，等待明确清理指令",
+                   "check": "用户未要求提交或推送，worktree 保留供主会话检查", "defer": "按要求不收尾，工作目录与分支保留",
+                   "keep": "用户要求保留"}
+        for kind in ("claude", "codex"):
+            for key, reason in reasons.items():
+                self.task(f"t-{kind}-{key}", f"orch-{kind}-{key}", "完成", summary="已推送上线", wrapup=f"先别，{reason}",
+                          age=HOUR, read=True, kind=kind, worker_kind=kind)
+        self.task("t-ok", "orch-ok", "完成", summary="可以收", wrapup="可以", age=HOUR, read=True)
+        self.set_agents(**{f"orch-{kind}-{key}": {"status": "idle", "screen": NORMAL}
+                           for kind in ("claude", "codex") for key in reasons},
+                        **{"orch-ok": {"status": "idle", "screen": NORMAL}})
         out = json.loads(self.board("--json"))
         tasks = {task["slug"]: task for task in out["tasks"]}
-        self.assertEqual(set(out["wrapup_ready"]), {"t-legacy-user", "t-legacy-wait"})
-        for slug in ("t-legacy-user", "t-legacy-wait"):
-            self.assertEqual((tasks[slug]["wrapup"], tasks[slug]["wrapup_reason"]), ("ready", "尚未收到收尾指令"))
-        self.assertEqual((tasks["t-real-hold"]["wrapup"], tasks["t-real-hold"]["wrapup_reason"]),
-                         ("hold", "未推送远端"))
-        self.assertEqual((tasks["t-claude-legacy"]["wrapup"], tasks["t-claude-legacy"]["wrapup_reason"]),
-                         ("hold", "尚未收到收尾指令"))
-        md = self.board()
-        self.assertIn("| t-legacy-user | 已推送上线，工作区保留 | 无 | 1 小时 | t-legacy-user | 先别：尚未收到收尾指令 |", md)
-        self.assertIn("| t-legacy-wait | 已正式集成并部署 | 无 | 1 小时 | t-legacy-wait | 先别：尚未收到收尾指令 |", md)
-        self.assertIn("| t-real-hold | 还缺远端核对 | 无 | 1 小时 | t-real-hold | 先别：未推送远端 |", md)
-        self.assertIn("| t-claude-legacy | Claude 已上线，工作区保留 | 无 | 1 小时 | t-claude-legacy | 先别：尚未收到收尾指令 |", md)
-        plain = self.board("--plain")
-        self.assertIn("t-legacy-user", plain)
-        self.assertIn("｜先别收尾：尚未收到收尾指令", plain)
-        self.assertIn("｜先别收尾：未推送远端", plain)
-        self.assertNotIn("｜先别收尾：用户未要求清理", plain)
-        live = self.live_lines(200)
-        self.assertIn("│ 先别：尚未收到收尾指令", "\n".join(live))
-        self.assertIn("│ 先别：未推送远端", "\n".join(live))
-        self.assertNotIn("│ 先别：用户未要求清理", "\n".join(live))
-
-    def test_wrapup_reason_provenance_matrix(self) -> None:
-        """收尾原因按来源归一化：用户来源才显示用户要求，编排者文字和历史写法不冒充用户。"""
-        keep_cases = {
-            "t-user-keep": ("请保留这个 worktree，方便后续检查。", "用户要求保留"),
-            "t-keep-worktree": ("不要清理这个 worktree", "用户要求保留"),
-            "t-keep-dir": ("不要清理工作目录", "用户要求保留"),
-            "t-negated-keep": ("用户没有要求保留这些工作区", "编排者建议暂缓清理"),
-            "t-unverified-keep": (None, "编排者建议暂缓清理"),
-        }
-        for slug, (source, _) in keep_cases.items():
-            self.task(slug, f"orch-{slug}", "完成", summary="核对保留来源", wrapup="先别，用户要求保留",
-                      age=HOUR, read=True, relayed=True, user_source=source)
-        self.task("t-orch-defer", "orch-orch-defer", "完成", summary="编排者建议暂缓",
-                  wrapup="先别，按要求不收尾，工作目录与分支保留", age=HOUR, read=True, relayed=True)
-        self.task("t-not-requested", "orch-not-requested", "完成", summary="供主会话检查",
-                  wrapup="先别，用户未要求提交或推送，worktree 保留供主会话检查", age=HOUR, read=True, relayed=True)
-        for slug, reason in (("t-legacy-user", "用户未要求清理"),
-                             ("t-legacy-wait", "工作目录和分支保留，等待明确清理指令")):
-            self.task(slug, f"orch-{slug}", "完成", summary="历史完成写法", wrapup=f"先别，{reason}", age=HOUR,
-                      read=True, relayed=True, kind="codex", default_kind="codex", worker_kind="codex")
-        self.task("t-legacy-claude", "orch-legacy-claude", "完成", summary="Claude 历史写法",
-                  wrapup="先别，用户未要求清理", age=HOUR, read=True, relayed=True,
-                  kind="claude", default_kind="claude", worker_kind="claude")
-        self.task("t-legacy-incomplete", "orch-legacy-incomplete", "进行中", summary="历史写法但尚未完成",
-                  wrapup="先别，用户未要求清理", age=HOUR, read=True, relayed=True,
-                  kind="codex", default_kind="codex", worker_kind="codex")
-        self.task("t-unpushed", "orch-unpushed", "完成", summary="远端还没核对", wrapup="先别，未推送远端",
-                  age=HOUR, read=True, relayed=True)
-        self.task("t-left", "orch-left", "完成", summary="收尾后仍留一项",
-                  wrapup="先别，已经收尾过了，留 1 个 worktree", age=HOUR, read=True, relayed=True)
-        self.set_agents(**{name: {"status": "idle", "screen": NORMAL} for name in (
-            *(f"orch-{slug}" for slug in keep_cases), "orch-orch-defer", "orch-not-requested",
-            "orch-t-legacy-user", "orch-t-legacy-wait", "orch-legacy-claude", "orch-legacy-incomplete",
-            "orch-unpushed", "orch-left")})
-
-        out = json.loads(self.board("--json"))
-        tasks = {task["slug"]: task for task in out["tasks"]}
-        for slug, (source, reason) in keep_cases.items():
-            with self.subTest(user_source=source):
-                self.assertEqual((tasks[slug]["wrapup"], tasks[slug]["wrapup_reason"]), ("hold", reason))
-        self.assertEqual((tasks["t-orch-defer"]["wrapup"], tasks["t-orch-defer"]["wrapup_reason"]),
-                         ("hold", "编排者建议暂缓清理"))
-        for slug in ("t-not-requested", "t-legacy-user", "t-legacy-wait", "t-legacy-claude"):
-            expected = "ready" if slug in ("t-legacy-user", "t-legacy-wait") else "hold"
-            self.assertEqual((tasks[slug]["wrapup"], tasks[slug]["wrapup_reason"]),
-                             (expected, "尚未收到收尾指令"))
-        self.assertEqual((tasks["t-legacy-incomplete"]["wrapup"], tasks["t-legacy-incomplete"]["wrapup_reason"]),
-                         ("hold", "尚未收到收尾指令"))
-        self.assertEqual((tasks["t-unpushed"]["wrapup"], tasks["t-unpushed"]["wrapup_reason"]),
-                         ("hold", "未推送远端"))
-        self.assertEqual((tasks["t-left"]["wrapup"], tasks["t-left"]["wrapup_reason"]),
-                         ("hold", "已经收尾过了，留 1 个 worktree"))
-        self.assertEqual(set(out["wrapup_ready"]), {"t-legacy-user", "t-legacy-wait"})
-
-        md = self.board()
-        plain = self.board("--plain")
-        for slug, (_, reason) in keep_cases.items():
-            self.assertIn(f"| {slug} | 先别：{reason} |", md)
-        for text in ("用户要求保留", "编排者建议暂缓清理", "尚未收到收尾指令", "未推送远端", "已收尾，留 1 个 worktree"):
-            self.assertIn(text, md)
-            self.assertIn(text, plain)
-
-    def test_legacy_no_cleanup_reasons_hold_for_claude_main_chain(self) -> None:
-        """Claude 主会话→编排者→worker 链不继承 Codex 历史兼容，两个旧写法都保持真实 hold。"""
-        self.task("t-claude-user", "orch-claude-user", "完成", summary="Claude 已推送，工作区保留",
-                  wrapup="先别，用户未要求清理", age=HOUR, read=True, kind="claude", default_kind="claude",
-                  worker_kind="claude", relayed=True)
-        self.task("t-claude-wait", "orch-claude-wait", "完成", summary="Claude 已部署",
-                  wrapup="先别，工作目录和分支保留，等待明确清理指令", age=HOUR, read=True,
-                  kind="claude", default_kind="claude", worker_kind="claude", relayed=True)
-        self.set_panes({"w1:p1": {"name": "drover", "agent": "claude", "session": "main-claude-session"}})
-        self.assertEqual(self.herdr_state()["panes"]["w1:p1"]["agent"], "claude")
-        self.set_agents(**{name: {"status": "idle", "screen": NORMAL} for name in
-                           ("orch-claude-user", "orch-claude-wait")})
-        out = json.loads(self.board("--json"))
-        tasks = {task["slug"]: task for task in out["tasks"]}
-        self.assertEqual(out["wrapup_ready"], [])
-        self.assertEqual((tasks["t-claude-user"]["wrapup"], tasks["t-claude-user"]["wrapup_reason"]),
-                         ("hold", "尚未收到收尾指令"))
-        self.assertEqual((tasks["t-claude-wait"]["wrapup"], tasks["t-claude-wait"]["wrapup_reason"]),
-                         ("hold", "尚未收到收尾指令"))
-
-    def test_legacy_no_cleanup_reasons_hold_for_mixed_codex_orch_claude_main(self) -> None:
-        """Codex 编排者但 default_kind 记录 Claude 主会话时，缺完整三层 Codex 证据，旧原因保持 hold。"""
-        self.task("t-codex-orch-claude-main", "orch-mixed-main", "完成", summary="混合宿主",
-                  wrapup="先别，用户未要求清理", age=HOUR, read=True, kind="codex", default_kind="claude",
-                  worker_kind="codex", relayed=True)
-        self.set_panes({"w1:p1": {"name": "drover", "agent": "claude", "session": "main-claude-session"}})
-        self.set_agents(**{"orch-mixed-main": {"status": "idle", "screen": NORMAL}})
-        out = json.loads(self.board("--json"))
-        task = next(item for item in out["tasks"] if item["slug"] == "t-codex-orch-claude-main")
-        self.assertEqual((task["wrapup"], task["wrapup_reason"], out["wrapup_ready"]),
-                         ("hold", "尚未收到收尾指令", []))
-
-    def test_legacy_no_cleanup_reasons_hold_for_codex_main_claude_worker(self) -> None:
-        """Codex 主会话和编排者但实际 worker 是 Claude 时，旧原因保持 hold。"""
-        self.task("t-codex-main-claude-worker", "orch-mixed-worker", "完成", summary="混合 worker",
-                  wrapup="先别，工作目录和分支保留，等待明确清理指令", age=HOUR, read=True, kind="codex",
-                  default_kind="codex", worker_kind="claude", relayed=True)
-        self.set_panes({"w1:p1": {"name": "drover", "agent": "codex", "session": "main-codex-session"}})
-        self.set_agents(**{"orch-mixed-worker": {"status": "idle", "screen": NORMAL}})
-        out = json.loads(self.board("--json"))
-        task = next(item for item in out["tasks"] if item["slug"] == "t-codex-main-claude-worker")
-        self.assertEqual((task["wrapup"], task["wrapup_reason"], out["wrapup_ready"]),
-                         ("hold", "尚未收到收尾指令", []))
-
-    def test_legacy_no_cleanup_reasons_hold_without_worker_evidence(self) -> None:
-        """Codex 主会话与编排者都有记录但没有 worker 记录时，不把缺证据当成三层 Codex。"""
-        self.task("t-codex-no-worker-record", "orch-no-worker-record", "完成", summary="缺 worker 证据",
-                  wrapup="先别，用户未要求清理", age=HOUR, read=True, kind="codex", default_kind="codex",
-                  relayed=True)
-        self.set_panes({"w1:p1": {"name": "drover", "agent": "codex", "session": "main-codex-session"}})
-        self.set_agents(**{"orch-no-worker-record": {"status": "idle", "screen": NORMAL}})
-        out = json.loads(self.board("--json"))
-        task = next(item for item in out["tasks"] if item["slug"] == "t-codex-no-worker-record")
-        self.assertEqual((task["wrapup"], task["wrapup_reason"], out["wrapup_ready"]),
-                         ("hold", "尚未收到收尾指令", []))
+        self.assertEqual(out["wrapup_ready"], ["t-ok"])
+        md, plain = self.board(), self.board("--plain")
+        d = self.load_drover()
+        for kind in ("claude", "codex"):
+            for key, reason in reasons.items():
+                slug = f"t-{kind}-{key}"
+                with self.subTest(slug=slug):
+                    self.assertEqual((tasks[slug]["wrapup"], tasks[slug]["wrapup_reason"]), ("hold", reason))
+                    self.assertIn(f"| {slug} | 先别：{d.fit_width(d.board_ascii(reason), 20)} |", md)
+                    self.assertIn(f"· {slug}\n  已推送上线｜要你：无｜已持续 1 小时｜先别收尾：{d.fit_width(reason, 20)}", plain)
+        for text in ("尚未收到收尾指令", "编排者建议暂缓清理"):
+            self.assertNotIn(text, md + plain)
 
     def test_answered_by_content(self) -> None:
         """"转过答复、rollup 还没更新"按内容比（answered.json 记的 digest），不按修改时间：编排者把 rollup 原样重写（修改时间
@@ -871,45 +729,29 @@ class BoardV2Tests(BoardTestCase):
             {"kind": "note", "item": "", "status": "测试环境现在不是最新 main — 新按钮要部署新版才看得到"},
             {"kind": "look", "item": "只有项目", "status": ""},
             {"kind": "look", "item": "订单列表页", "status": "已部署到测试环境"}])
-        self.assertEqual(d.rollup_wrapup(roll), (False, "有没推的改动", True))
+        self.assertEqual(self.wrapup_of(d, roll), (False, "有没推的改动", True, "hold"))
         for text in ("# x\n状态：等你决定\n摘要：导出改走哪个队列\n", "# x\n状态：进行中\n\n## 交付\n- 随手写的一行\n"):
             with self.subTest(text=text):
                 self.assertEqual(d.rollup_deliverables(self.rollup_of(d, text)), [])
         self.assertEqual(d.rollup_deliverables(None), [])
-        for head, want in (("状态：完成\n收尾：可以", (True, None, True)), ("状态：完成\n收尾：先别", (False, "先别", True)),
-                           ("状态：完成", (True, None, False)), ("状态：进行中", (False, "还没完成", False)),
-                           ("状态：进行中\n收尾：可以，做完再收", (True, None, True))):
+        for head, want in (("状态：完成\n收尾：可以", (True, None, True, "ready")),
+                           ("状态：完成\n收尾：先别", (False, "先别", True, "hold")),
+                           ("状态：完成", (True, None, False, "ready")), ("状态：进行中", (False, "还没完成", False, "hold")),
+                           ("状态：进行中\n收尾：可以，做完再收", (True, None, True, "ready")),
+                           ("状态：完成\n收尾：先别，已经收尾过了", (False, "已经收尾过了", True, "done")),
+                           ("状态：完成\n收尾：先别，已经收尾过了，留 1 个 worktree",
+                            (False, "已经收尾过了，留 1 个 worktree", True, "left")),
+                           ("状态：完成\n收尾：先别，用户未要求清理", (False, "用户未要求清理", True, "hold")),
+                           ("状态：进行中\n收尾：先别，用户未要求清理", (False, "用户未要求清理", True, "hold"))):
             with self.subTest(head=head):
-                self.assertEqual(d.rollup_wrapup(self.rollup_of(d, f"# x\n{head}\n")), want)
-        self.assertEqual(d.rollup_wrapup(None), (False, "还没完成", False))
+                self.assertEqual(self.wrapup_of(d, self.rollup_of(d, f"# x\n{head}\n")), want)
+        self.assertEqual(self.wrapup_of(d, None), (False, "还没完成", False, "hold"))
 
-    def test_legacy_no_cleanup_reasons_are_codex_only(self) -> None:
-        """Codex 编排链的两个历史清理触发写法只在完成时可收尾；Claude 和真实阻塞继续 hold。"""
-        d = self.load_drover()
-        legacy = ("用户未要求清理", "工作目录和分支保留，等待明确清理指令")
-        codex_chain = {"orch_kind": "codex", "default_kind": "codex", "worker_kinds": ["codex"],
-                       "codex_chain": True}
-        claude_chain = {"orch_kind": "claude", "default_kind": "claude", "worker_kinds": ["claude"],
-                        "codex_chain": False}
-        mixed_chain = {"orch_kind": "codex", "default_kind": "codex", "worker_kinds": ["claude"],
-                       "codex_chain": False}
-        missing_worker = {"orch_kind": "codex", "default_kind": "codex", "worker_kinds": [],
-                         "codex_chain": False}
-        for reason in legacy:
-            with self.subTest(reason=reason):
-                roll = self.rollup_of(d, f"# x\n状态：完成\n收尾：先别，{reason}\n")
-                self.assertEqual(d.rollup_wrapup(roll, codex_chain), (True, None, True))
-                self.assertEqual(d.task_wrapup(roll, False, host_evidence=codex_chain), (True, None))
-                self.assertEqual(d.rollup_wrapup(roll, claude_chain), (False, reason, True))
-                self.assertEqual(d.task_wrapup(roll, False, host_evidence=claude_chain), (False, reason))
-                incomplete = self.rollup_of(d, f"# x\n状态：进行中\n收尾：先别，{reason}\n")
-                for evidence in (codex_chain, claude_chain, mixed_chain, missing_worker):
-                    self.assertEqual(d.rollup_wrapup(incomplete, evidence), (False, "还没完成", True))
-                real_incomplete = self.rollup_of(d, "# x\n状态：进行中\n收尾：先别，未推送远端\n")
-                for evidence in (codex_chain, claude_chain, mixed_chain, missing_worker):
-                    self.assertEqual(d.rollup_wrapup(real_incomplete, evidence), (False, "未推送远端", True))
-                unknown = self.rollup_of(d, "# x\n状态：完成\n收尾：先别，有没推的改动\n")
-                self.assertEqual(d.rollup_wrapup(unknown, codex_chain), (False, "有没推的改动", True))
+    @staticmethod
+    def wrapup_of(d, roll) -> tuple:
+        """收尾行归成的结论：(能不能收尾, 不能的原因, 编排者写没写, 种类 ready / hold / done / left)。"""
+        result = d.wrapup_result(roll)
+        return result["can"], result["hold"], result["written"], result["kind"]
 
     def test_send_main_and_downgrade(self) -> None:
         """送进主会话：调插件的 bin/run-node.sh src/actions/send-main.mjs --source board --text "<话>"（工作目录是插件目录，
@@ -2350,30 +2192,28 @@ class BoardClickTests(PtyTestCase):
         self.assertEqual(p.returncode, 0)
         self.assert_restored(slave, before)
 
-    def test_click_legacy_ready_does_not_cleanup(self) -> None:
-        """旧的"用户未要求清理"完成 rollup 进入收尾按钮；点击只转达并记待收尾，不调用 cleanup 或删除任务状态。"""
+    def test_click_hold_cell_does_nothing(self) -> None:
+        """收尾格是"先别"的不是按钮（旧写法"用户未要求清理"也一样，Claude 三层、Codex 三层的任务都一样）：点它不送、不记点过；
+        只有能收尾的那格是 [收尾]"""
         self.setup_tab()
-        self.task("t-legacy", "orch-legacy", "完成", summary="已上线，工作区保留",
-                  wrapup="先别，用户未要求清理", age=HOUR, read=True, kind="codex", default_kind="codex",
-                  worker_kind="codex", relayed=True)
-        state = self.herdr_state()
-        state["panes"]["w1:p1"].update({"agent": "codex", "session": "main-codex-session"})
-        self.set_herdr_state(state)
-        self.set_agents(**{"orch-legacy": {"status": "idle", "screen": NORMAL}})
+        for kind in ("claude", "codex"):
+            self.task(f"t-{kind}", f"orch-{kind}", "完成", summary="已上线", wrapup="先别，用户未要求清理", age=HOUR,
+                      read=True, kind=kind, worker_kind=kind)
+        self.task("t-ok", "orch-ok", "完成", summary="能收", age=HOUR, read=True)
+        self.set_agents(**{name: {"status": "idle", "screen": NORMAL} for name in ("orch-claude", "orch-codex", "orch-ok")})
         root = self.fake_plugin(reply={"ok": True, "result": "delivered", "reason": "ready", "notice": "已送进主会话"})
         p, master, slave, before = self.start_pty("w1:p2", "--interval", "60", setup=False, cols=160)
         lines = self.until_frame(master, lambda f: any("[全部收尾（1 个）]" in x for x in f))
-        row = next(i for i, x in enumerate(lines) if "t-legacy" in x)
-        self.assertTrue(lines[row].endswith("│ [收尾] │"), lines[row])
-        self.click(master, lines, "[收尾]")
-        lines = self.until_frame(master, lambda f: any("已送进主会话" in x for x in f)
-                                 and any("收尾中" in x for x in f))
-        self.assertEqual(self.send_calls(root), [[str(root), "src/actions/send-main.mjs", "--source", "board",
-                                                  "--text", "收尾：t-legacy"]])
-        self.assertEqual(json.loads((self.state / "t-legacy" / "wrapup-clicked.json").read_text())["text"], "收尾：t-legacy")
-        self.assertTrue((self.state / "t-legacy" / "rollup.md").exists())
-        self.assertFalse(any(call[:1] == ["cleanup"] for call in self.herdr_calls()))
-        self.assertFalse(any(call[:2] == ["worktree", "remove"] for call in self.herdr_calls()))
+        for kind in ("claude", "codex"):
+            row = next(i for i, x in enumerate(lines) if f"t-{kind}" in x)
+            self.assertTrue(lines[row].endswith("│ 先别：用户未要求清理 │"), lines[row])
+        ok_row = next(i for i, x in enumerate(lines) if "t-ok" in x)
+        self.assertRegex(lines[ok_row], r"│ \[收尾\] +│$")
+        self.click(master, lines, "先别：用户未要求清理")
+        self.click(master, lines, "先别：用户未要求清理", nth=1)
+        self.wait_reading(master, lambda: False, timeout=1.5)
+        self.assertEqual(self.send_calls(root), [])
+        self.assertFalse(any((self.state / f"t-{kind}" / "wrapup-clicked.json").exists() for kind in ("claude", "codex")))
         p.send_signal(signal.SIGINT)
         self.read_until_exit(p, master)
         self.assertEqual(p.returncode, 0)
@@ -2720,8 +2560,8 @@ class RollupCommandTests(BoardTestCase):
     def test_other_pane_not_recorded(self) -> None:
         """别的 pane（编排者）读：开头多一行"不是主会话（这个 pane 是…，登记的主会话在…），没记已读"，其余和主会话这时读到的
         一字不差；main-seen.json、时间线的 main-read 都不写，看板照样算未读。主会话（Claude Code 的 hook 写的记录）再读 → 记已读；
-        改了之后编排者再读，main-seen.json 一个字节都不变、看板又算未读，主会话读了才不算。主会话转达核对会读取登记 pane 的当前
-        agent_session，herdr 连不上时仍只按主会话 pane 记已读"""
+        改了之后编排者再读，main-seen.json 一个字节都不变、看板又算未读，主会话读了才不算。认主会话不调 herdr（herdr-calls.log
+        不多一条），herdr 连不上也一样"""
         self.task("t-a", "orch-a", "等你决定", sections={"需要你决定": ["- 选 A 还是 B"]})
         self.set_agents(**{"orch-a": {"status": "done", "screen": NORMAL}})
         self.register_main({"session_id": "s1", "pane_id": "w1:p1", "source": "startup"})
@@ -2731,8 +2571,7 @@ class RollupCommandTests(BoardTestCase):
         other = self.other_rollup("--slug", "t-a")
         self.assertEqual((other[0], seen.exists(), self.main_reads("t-a")), (note, False, []))
         main = self.main_rollup("--slug", "t-a").stdout.splitlines()
-        # 主会话转达核对需要从登记 pane 读取当前 agent_session，旧版只按 pane 认主会话。
-        self.assertEqual(len(self.herdr_calls()), calls + 1)
+        self.assertEqual(len(self.herdr_calls()), calls)
         self.assertEqual((main[0], other[1:]), ("# 第一次读", main))
         self.assertEqual(len(self.main_reads("t-a")), 1)
         self.assertFalse(self.tasks_json()["t-a"]["unread"])

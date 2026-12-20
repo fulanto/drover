@@ -1937,7 +1937,7 @@ footer.end { margin-top: 64px; font-size: 13px; color: var(--muted); display: fl
     <li><span>worker 写报告 <code>&lt;slug&gt;/&lt;agent&gt;.md</code>（DONE / PARTIAL / FAILED / NEED_INPUT）→ 编排者 <code>accept --verify …</code> 按证据验收 → 带了 <code>--review</code> 的再 <code>review</code>（codex 只读复审）→ <code>collect</code>。</span></li>
     <li><span>编排者写 rollup（“完成”或“等你决定”），<code>watch --main</code> 报一行未读的 <code>rollup:&lt;状态&gt;</code>；主会话用 <code>drover rollup</code> 读（读了就记为已读），按里面的依据先审（见 <a href="#stage-8">⑧</a>），不过就打回编排者补；审过再转给用户，第一行以 <code>【转达】</code> 开头、接着是目标（飞书 oncall 只推这样开头的转达），末尾附上其他在等你的（<code>board --pending</code>）。</span></li>
     <li><span>用户说“提交推送” → 各条目提交 → <code>integrate</code> → <code>accept</code> 整体检查 → 迁移 → <code>push</code>。见<a href="#integrate">下一节</a>。</span></li>
-    <li><span>用户说“收尾”（或者在看板上点 [收尾] / [全部收尾]）→ 先汇总、再清理：编排者用 <code>drover wrapup</code> 收集事实（推送记录和远端核对、推送范围里的迁移和配置文件、整体检查结果、待清理的 worktree），补全成 <code>&lt;slug&gt;/wrapup.md</code>（变更、提交、数据库、配置、上线、验证、未决）；再用 <code>drover cleanup</code> 核实（里面的 worker 没在干活、内容都在这个任务推过的远端分支里）后删 worktree 和分支、关 pane，核实不过的不删、来问。rollup 里写精简版，主会话转给你后关掉编排者的 tab。几个任务一起收尾时，主会话用各 rollup 合成一张总表，末尾列出各 <code>wrapup.md</code> 的路径。只说“清理”就只清理，不写汇总。</span></li>
+    <li><span>用户说“收尾”（或者在看板上点 [收尾] / [全部收尾]）→ 先汇总、再清理：编排者用 <code>drover wrapup</code> 收集事实（推送记录和远端核对、推送范围里的迁移和配置文件、整体检查结果、待清理的 worktree），补全成 <code>&lt;slug&gt;/wrapup.md</code>（变更、提交、数据库、配置、上线、验证、未决）；再用 <code>drover cleanup</code> 核实（里面的 worker 没在干活、内容都在这个任务推过的远端分支里）后删 worktree 和分支、关 pane，核实不过的不删、来问。rollup 里写精简版，主会话用 <code>drover rollup</code> 读到“收尾：先别，已经收尾过了”的这一版时，drover 自己关掉编排者的 tab（两个宿主一样）。几个任务一起收尾时，主会话用各 rollup 合成一张总表，末尾列出各 <code>wrapup.md</code> 的路径。只说“清理”就只清理，不写汇总。</span></li>
   </ol>
 </section>
 
@@ -2525,6 +2525,7 @@ footer.end { margin-top: 64px; font-size: 13px; color: var(--muted); display: fl
 ├── answered.json      <span class="cm"># 主会话最近一次转答复</span>
 ├── timeline.jsonl     <span class="cm"># 时间线（统计用，只追加）</span>
 ├── wrapup-clicked.json <span class="cm"># 看板上点过收尾</span>
+├── wrapup-tab-close.json <span class="cm"># 收尾完关过哪个编排者 tab</span>
 ├── deps-&lt;仓库&gt;.json
 ├── &lt;agent&gt;.task.md    <span class="cm"># 任务段</span>
 ├── &lt;agent&gt;.prompt.md  <span class="cm"># 任务书</span>
