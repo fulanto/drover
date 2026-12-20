@@ -1593,7 +1593,7 @@ footer.end { margin-top: 64px; font-size: 13px; color: var(--muted); display: fl
         <line x1="310" y1="68" x2="310" y2="110" class="e" marker-end="url(#ar-ah)"/>
         <text x="302" y="94" text-anchor="end" class="tl">说需求</text>
         <line x1="370" y1="110" x2="370" y2="70" class="e" marker-end="url(#ar-ah)"/>
-        <text x="378" y="94" class="tl">转达结论（开头是目标）</text>
+        <text x="378" y="94" class="tl">转达结论（带任务名）</text>
 
         <!-- 飞书 oncall：离开电脑时 -->
         <rect x="530" y="16" width="176" height="52" rx="12" class="b-peach"/>
@@ -1911,7 +1911,7 @@ footer.end { margin-top: 64px; font-size: 13px; color: var(--muted); display: fl
         <line x1="480" y1="660" x2="282" y2="660" class="e e-terra dash" marker-end="url(#sq-ah-t)"/>
         <text x="380" y="652" text-anchor="middle" class="tl"><tspan class="tm">rollup.md</tspan>：完成 / 等你决定</text>
         <line x1="280" y1="696" x2="92" y2="696" class="e" marker-end="url(#sq-ah)"/>
-        <text x="185" y="688" text-anchor="middle" class="tl">先审，再【转达】（开头是目标）</text>
+        <text x="185" y="688" text-anchor="middle" class="tl">先审，再【转达】（带任务名）</text>
 
         <!-- 17..20 提交推送 -->
         <line x1="90" y1="768" x2="278" y2="768" class="e" marker-end="url(#sq-ah)"/>
@@ -1935,7 +1935,7 @@ footer.end { margin-top: 64px; font-size: 13px; color: var(--muted); display: fl
     <li><span>每个条目：<code>wt</code>（分支 <code>task/&lt;slug&gt;-&lt;条目&gt;</code>；新建前先同步主检出，从远端最新起；任务推过之后，下一轮从上一轮推的远端分支起，见<a href="#integrate">下一节</a>）→ <code>deps</code> → <code>agent-start</code> → 写任务段 <code>&lt;agent&gt;.task.md</code> → <code>brief --send</code>。任务书由脚本按模板拼：目标、任务、完成证据、工作目录、依赖、约束、完成协议。需要先核实现状的，加 <code>--survey</code> 让 worker 先摸底。</span></li>
     <li><span><code>watch</code> 追踪，状态一变就出一行 EVENT。<code>blocked</code> 的权限弹窗（包括它派的后台子 agent 弹出来的）编排者按决策表自己批，push、删分支、写数据库、部署这类才升级给人。</span></li>
     <li><span>worker 写报告 <code>&lt;slug&gt;/&lt;agent&gt;.md</code>（DONE / PARTIAL / FAILED / NEED_INPUT）→ 编排者 <code>accept --verify …</code> 按证据验收 → 带了 <code>--review</code> 的再 <code>review</code>（codex 只读复审）→ <code>collect</code>。</span></li>
-    <li><span>编排者写 rollup（“完成”或“等你决定”），<code>watch --main</code> 报一行未读的 <code>rollup:&lt;状态&gt;</code>；主会话用 <code>drover rollup</code> 读（读了就记为已读），按里面的依据先审（见 <a href="#stage-8">⑧</a>），不过就打回编排者补；审过再转给用户，第一行以 <code>【转达】</code> 开头、接着是目标（飞书 oncall 只推这样开头的转达），末尾附上其他在等你的（<code>board --pending</code>）。</span></li>
+    <li><span>编排者写 rollup（“完成”或“等你决定”），<code>watch --main</code> 报一行未读的 <code>rollup:&lt;状态&gt;</code>；主会话用 <code>drover rollup</code> 读（读了就记为已读），按里面的依据先审（见 <a href="#stage-8">⑧</a>），不过就打回编排者补；审过再转给用户，第一行是 <code>【转达】&lt;任务标题&gt;：&lt;状态&gt;，&lt;摘要&gt;</code>（飞书 oncall 只推 <code>【转达】</code> 开头的转达，带上任务名，手机上一眼看得出是哪个任务），完成、受阻下一行起原样转结论（从“目标：…”那行起），末尾附上其他在等你的（<code>board --pending</code>）。</span></li>
     <li><span>用户说“提交推送” → 各条目提交 → <code>integrate</code> → <code>accept</code> 整体检查 → 迁移 → <code>push</code>。见<a href="#integrate">下一节</a>。</span></li>
     <li><span>用户说“收尾”（或者在看板上点 [收尾] / [全部收尾]）→ 先汇总、再清理：编排者用 <code>drover wrapup</code> 收集事实（推送记录和远端核对、推送范围里的迁移和配置文件、整体检查结果、待清理的 worktree），补全成 <code>&lt;slug&gt;/wrapup.md</code>（变更、提交、数据库、配置、上线、验证、未决）；再用 <code>drover cleanup</code> 核实（里面的 worker 没在干活、内容都在这个任务推过的远端分支里）后删 worktree 和分支、关 pane，核实不过的不删、来问。rollup 里写精简版，主会话用 <code>drover rollup</code> 读到“收尾：先别，已经收尾过了”的这一版时，drover 自己关掉编排者的 tab（两个宿主一样）。几个任务一起收尾时，主会话用各 rollup 合成一张总表，末尾列出各 <code>wrapup.md</code> 的路径。只说“清理”就只清理，不写汇总。</span></li>
   </ol>
@@ -2113,7 +2113,7 @@ footer.end { margin-top: 64px; font-size: 13px; color: var(--muted); display: fl
     <table class="t-events">
       <thead><tr><th>事件</th><th>什么时候报</th><th>主会话怎么做</th></tr></thead>
       <tbody>
-        <tr><td><span class="ev ok">rollup:&lt;状态&gt;</span></td><td>状态是 等你决定 / 完成 / 受阻 / 需要换编排者，而且主会话还没读过这一版</td><td>用 <code>drover rollup</code> 读（记为已读），按依据先审，过了才转给你（第一行 <code>【转达】</code>）；不过就打回编排者补。需要换编排者的，起一个新的接着做。</td></tr>
+        <tr><td><span class="ev ok">rollup:&lt;状态&gt;</span></td><td>状态是 等你决定 / 完成 / 受阻 / 需要换编排者，而且主会话还没读过这一版</td><td>用 <code>drover rollup</code> 读（记为已读），按依据先审，过了才转给你（第一行 <code>【转达】&lt;任务标题&gt;：&lt;状态&gt;，&lt;摘要&gt;</code>）；不过就打回编排者补。需要换编排者的，起一个新的接着做。</td></tr>
         <tr><td><span class="ev warn">blocked</span></td><td>编排者卡在确认框上（包括按屏幕补报的后台子 agent 确认框）；同一个弹框只报一次，换了再报</td><td>看屏幕批掉，破坏性的才问你；批完再看一眼，子 agent 常常紧接着弹下一个。</td></tr>
         <tr><td><span class="ev warn">api-error</span></td><td>编排者这一轮被接口错误打断</td><td>等一两分钟让它接着做，它的 worker 也续上；连着 3 次都报错就告诉你是上游接口（API 或代理）的问题。</td></tr>
         <tr><td><span class="ev warn">gone</span></td><td>编排者不在 herdr 里了，rollup 却不是 完成 / 需要换编排者（意外退出）</td><td><code>orch-start --args "resume &lt;slug&gt;"</code> 起一个新的，宿主沿用原来的。</td></tr>
@@ -2337,9 +2337,9 @@ footer.end { margin-top: 64px; font-size: 13px; color: var(--muted); display: fl
   <p class="swipe">← 表格比屏幕宽，可以左右滑动 →</p>
 
   <div class="prose">
-    <p><strong>要你拍板的事推成带按钮的卡片</strong>：编排者在 rollup 里写了“等你决定”，主会话用提问框把问题转过来，推到飞书就是一张卡片：第一行“主会话在等你确认”，下面是问题和几个选项，再下面是每个选项一个按钮。点一下按钮就答了，也可以引用这张卡片打字回答。</p>
+    <p><strong>要你拍板的事推成带按钮的卡片</strong>：编排者在 rollup 里写了“等你决定”，主会话用提问框把问题转过来，推到飞书就是一张卡片：第一行“主会话在等你确认”，下面是问题（开头是“&lt;任务标题&gt;：等你决定，&lt;决定名&gt;”）和几个选项，再下面是每个选项一个按钮。点一下按钮就答了，也可以引用这张卡片打字回答。</p>
     <p><strong>在飞书里问“进度怎么样”</strong>：不引用任何通知直接发，机器人先回一句“已送达主会话”，主会话那一轮的回答挂在你那条消息的回复里，一屏讲清几个任务。发“看板”“进度”，回的是纯文字版的看板。</p>
-    <p><strong>以 <code>【转达】</code> 开头的转达</strong>：编排者写了“完成”“等你决定”或“受阻”，主会话转给你时，回复第一行以 <code>【转达】</code> 开头（完成是 <code>【转达】目标：…</code>，等你决定是 <code>【转达】&lt;任务&gt;等你决定：…</code>），插件只把这样开头的回答往外推；要你选的再接着弹提问框，到飞书就是上面那种卡片。每条转达末尾附上其他还在等你的（<code>board --pending</code>，最多 3 条），手机上每推一条都带着全部待定的事，前面的不会被后面的转达冲掉。几个任务一起收尾的总表也是这样推来的。</p>
+    <p><strong>以 <code>【转达】</code> 开头的转达</strong>：编排者写了“完成”“等你决定”或“受阻”，主会话转给你时，回复第一行是 <code>【转达】&lt;任务标题&gt;：&lt;状态&gt;，&lt;摘要&gt;</code>（三样照抄 rollup 开头的“标题：”“状态：”“摘要：”，完成、受阻下一行起原样转结论），插件只把 <code>【转达】</code> 开头的回答往外推，后面带任务名照样推；要你选的再接着弹提问框，到飞书就是上面那种卡片。每条转达末尾附上其他还在等你的（<code>board --pending</code>，最多 3 条），手机上每推一条都带着全部待定的事，前面的不会被后面的转达冲掉。几个任务一起收尾的总表也是这样推来的，第一行是 <code>【转达】收尾总表：&lt;标题1&gt;、&lt;标题2&gt;…</code>。</p>
     <p><strong>升级卡片</strong>：worker 的确认框平时由编排者批，同一个确认框卡了 10 分钟没人批（编排者是 5 分钟）插件才推给你。点按钮、或者引用这条卡片回复，回给的是那个 agent，不是主会话。</p>
   </div>
 

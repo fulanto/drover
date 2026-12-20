@@ -114,7 +114,7 @@
         <line x1="310" y1="68" x2="310" y2="110" class="e" marker-end="url(#ar-ah)"/>
         <text x="302" y="94" text-anchor="end" class="tl">说需求</text>
         <line x1="370" y1="110" x2="370" y2="70" class="e" marker-end="url(#ar-ah)"/>
-        <text x="378" y="94" class="tl">转达结论（开头是目标）</text>
+        <text x="378" y="94" class="tl">转达结论（带任务名）</text>
 
         <!-- 飞书 oncall：离开电脑时 -->
         <rect x="530" y="16" width="176" height="52" rx="12" class="b-peach"/>

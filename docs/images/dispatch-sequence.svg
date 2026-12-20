@@ -183,7 +183,7 @@
         <line x1="480" y1="660" x2="282" y2="660" class="e e-terra dash" marker-end="url(#sq-ah-t)"/>
         <text x="380" y="652" text-anchor="middle" class="tl"><tspan class="tm">rollup.md</tspan>：完成 / 等你决定</text>
         <line x1="280" y1="696" x2="92" y2="696" class="e" marker-end="url(#sq-ah)"/>
-        <text x="185" y="688" text-anchor="middle" class="tl">先审，再【转达】（开头是目标）</text>
+        <text x="185" y="688" text-anchor="middle" class="tl">先审，再【转达】（带任务名）</text>
 
         <!-- 17..20 提交推送 -->
         <line x1="90" y1="768" x2="278" y2="768" class="e" marker-end="url(#sq-ah)"/>

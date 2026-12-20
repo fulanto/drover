@@ -3746,7 +3746,7 @@ class RoutingOncallTests(InstallTestBase):
         self.assertNotIn("不结束这一轮", codex_part)
         asks = codex_part[codex_part.index("- **提问**"):]
         self.assertIn("提完问就结束这一轮，不用为了让提问挂着在前台等", asks)
-        self.assertIn("`已提问：<任务> <要定什么>。点卡片，或者直接回文字。`不加 `【转达】`", asks)
+        self.assertIn("`已提问：<任务标题> <要定什么>。点卡片，或者直接回文字。`不加 `【转达】`", asks)
         feishu = block[block.index("## 飞书消息"):block.index("## 宿主差异")]
         ask = next(line for line in feishu.splitlines() if "有明确选项的用提问工具" in line)
         self.assertIn("不显示 `preview`", ask)
@@ -3833,8 +3833,8 @@ class RoutingOncallTests(InstallTestBase):
         self.assertIn("第 6、7 条过了才转", decide.splitlines()[0])
 
     def test_rendered_block_has_final_report_rules(self) -> None:
-        """最终汇报固定带公共结果汇总字段：转达前先审第 5 条看"完成"的结论里有没有"对外接口变更""数据库变更"（没有的写着"无"），
-        缺一行打回、不自己补，普通完成与真正收尾的边界保持清楚；任务收尾、几个任务一起收尾三处列的内容都补上了这两项"""
+        """最终汇报固定带两行：转达前先审第 5 条看"完成"的结论里有没有"对外接口变更""数据库变更"（没有的写着"无"），
+        缺一行打回、不自己补，原来只看"验证"那几句还在；"完成"、任务收尾、几个任务一起收尾三处列的内容都补上了这两项"""
         self.install_json("--host", "claude", *self.ws_args())
         text = self.agents.read_text()
         block = text[text.index(BEGIN):text.index(END)]
@@ -3847,14 +3847,88 @@ class RoutingOncallTests(InstallTestBase):
             self.assertIn(phrase, fifth)
         rows = {key: next((line for line in relay.splitlines() if line.strip().startswith(key)), "")
                 for key in ("- **完成**", "- **任务收尾**", "- 用户一次让几个任务收尾")}
-        self.assertIn("普通完成正文按同一结果汇总顺序逐行写字段", rows["- **完成**"])
-        self.assertIn("字段顺序固定", relay)
-        self.assertIn("普通完成不写 `收尾完成`", relay)
-        self.assertIn("同一结果汇总顺序适用于 Claude Code 和 Codex", relay)
+        self.assertIn("精简版的收尾汇总（提交、对外接口变更、数据库变更、配置、上线、清理）", rows["- **完成**"])
         self.assertIn("变更、提交、对外接口变更、数据库变更、配置、上线）", rows["- **任务收尾**"])
         for phrase in ("提交、对外接口变更、数据库变更、配置、上线几行合成一份总表",
                        "对外接口变更（接口、变更、调用方要不要改、来源任务）；数据库变更；配置变更（"):
             self.assertIn(phrase, rows["- 用户一次让几个任务收尾"])
+
+    def rendered_block(self, host: str) -> str:
+        """装一遍这个宿主，取渲染进 AGENTS.md 的 drover 区块；先删掉上一次装出来的 AGENTS.md，区块一定是这次渲染的。"""
+        self.agents.unlink(missing_ok=True)
+        self.install_json("--host", host, *self.ws_args())
+        text = self.agents.read_text()
+        return text[text.index(BEGIN):text.index(END)]
+
+    def test_rendered_block_relays_as_is_same_for_both_hosts(self) -> None:
+        """转达回到"原样转"：完成 / 受阻 / 等你决定第一行是带任务名的抬头【转达】<任务标题>：<状态>，<摘要>（三样照抄
+        rollup 的标题、状态、摘要），完成 / 受阻下一行起原样转结论（目标那行原样保留），收尾的完成用同一个抬头、精简版原样转，
+        几个一起收尾的总表、建议另起任务各有固定的第一行，提问工具的问题正文开头写任务标题；转给编排者的答复、补充、
+        打回先写成任务目录下的文件再 --file；e179ffd 删掉的几条都在
+        （指代按刚转的那条对上名字、只转原话和方向、回执带来由、嫌复杂时原话转、warning 时告诉编排者答的是旧版、
+        提问工具转时其他待办附在问题正文末尾、"53 分钟里 7 条决定"、发过全文没答的只留一行）；prompt 送达后照返回里的
+        待处理清单接着处理下一个任务；没有核对转达那一层（relay、digest、purpose、transcript、agent_session、本地队列）
+        和完成的固定字段模板；Claude、Codex 两种宿主渲染出的区块一样"""
+        blocks = {host: self.rendered_block(host) for host in ("claude", "codex")}
+        self.assertEqual(blocks["claude"], blocks["codex"])
+        header = "`【转达】<任务标题>：<状态>，<摘要>`"
+        for host, rendered in blocks.items():  # 两种宿主各自渲染出来都是新抬头、都写成文件再 --file
+            for phrase in (header, "`【转达】收尾总表：<标题1>、<标题2>…`", "`【转达】<任务标题>：建议另起任务`",
+                           "开头写 `<任务标题>：等你决定，<决定名>`，两种宿主一样", "`已提问：<任务标题> <要定什么>。",
+                           "一律先写成 `~/.drover/<slug>/` 下的文件", "`drover prompt --name <编排者名> --file <文件>`"):
+                self.assertIn(phrase, rendered, host)
+            for old in ("`【转达】目标：", "<任务>等你决定：", "`已提问：<任务> ", "Codex 没有短标签", "--file/--text"):
+                self.assertNotIn(old, rendered, host)
+        block = blocks["codex"]
+        relay = block[block.index("## 追踪与转达"):block.index("## 派发约定")]
+        rows = {key: next((line for line in relay.splitlines() if line.strip().startswith(key)), "")
+                for key in ("- **等你决定**", "- **完成**", "- **受阻**", "- 用户答复后", "- 任何一条不过",
+                            "- **一次只发一个任务的决定**", "- **末尾附上其他在等你的**", "- **`【转达】` 标记**")}
+        self.assertIn(f"回复第一行是 {header}", rows["- **等你决定**"])
+        for phrase in (f"回复第一行是 {header}，下一行起原样转\"结论\"（从\"目标：…\"那行起，目标那行原样保留",
+                       "收尾的\"完成\"同样用这个抬头（状态就是\"完成\"），结论就是精简版的收尾汇总", "同样原样转"):
+            self.assertIn(phrase, rows["- **完成**"])
+        self.assertIn(f"把原因和编排者的建议转给用户，第一行同样是 {header}，下一行起原样转\"结论\"", rows["- **受阻**"])
+        for phrase in ("照抄这个任务 rollup 的\"标题：\"\"状态：\"\"摘要：\"三行", "没有\"摘要：\"就不带\"，<摘要>\"",
+                       "没有\"标题：\"就用看板\"任务\"列显示的名字", "只看正文认不出是哪个任务",
+                       "herdr-oncall src/lib/roles.mjs:319-321", "后面带任务名照样推"):
+            self.assertIn(phrase, rows["- **`【转达】` 标记**"])
+        self.assertIn("写成 `~/.drover/<slug>/reject-<N>.md`", rows["- 任何一条不过"])
+        for phrase in ("写成 `~/.drover/<slug>/answer-<N>.md`",
+                       "按你刚转给他的那一条对上名字再转；对不上就问用户一句，不猜（出过用户回\"第2件, 选A\"",
+                       "只转原话和方向，不替编排者补替代做法", "给用户的回执里第一次提到的事，和别的转达一样带来由",
+                       "嫌复杂时也一样：原话转给编排者，等它的 rollup，不自己拟选项弹提问框",
+                       "告诉编排者刚才那句答的是旧版、先别按它做", "返回里的 `pending`", "不只盯刚发的这个"):
+            self.assertIn(phrase, rows["- 用户答复后"])
+        for phrase in ("轮到的那份以前发过全文、用户没答就跳走了的，只留一行", "53 分钟里 7 条决定转达约 1.4 万字",
+                       "其余的先不读，watch 10 分钟后会再报"):
+            self.assertIn(phrase, rows["- **一次只发一个任务的决定**"])
+        self.assertIn("用提问工具转\"等你决定\"时，附在问题正文的末尾", rows["- **末尾附上其他在等你的**"])
+        for gone in ("relay", "digest", "--purpose", "transcript", "agent_session", "queued", "本地队列",
+                     "**已读和转达分开**", "**转达关联**", "**中断和版本**", "**并发轮次**", "**转达后的全局回执**",
+                     "**主会话实际顺序**", "字段顺序固定", "结果汇总顺序"):
+            self.assertNotIn(gone, block)
+
+    def test_rendered_block_wrapup_tab_closed_by_drover(self) -> None:
+        """收尾后编排者的 tab 由 drover 在主会话读到收尾的"完成"时关（两种宿主一样），主会话不再 herdr tab close，
+        看 drover rollup 输出的第一行：tab 没记的告诉用户自己关、herdr 关失败的再读时再试；"未清理""留 …"的不关；
+        换编排者关旧 tab 那步照旧；Codex 说"等着"时不 sleep、不循环跑 board --json"""
+        block = self.rendered_block("claude")
+        relay = block[block.index("## 追踪与转达"):block.index("## 派发约定")]
+        wrap = next(line for line in relay.splitlines() if line.startswith("- **任务收尾**"))
+        for phrase in ("编排者所在的 tab 不用你关", "drover 自动关", "看输出的第一行", "tab 没记的要用户自己关",
+                       "herdr 关失败的，之后再读这份 rollup 时 drover 会再试",
+                       "写\"未清理\"（用户只要汇总）、收尾行写了\"留 …\"的不关"):
+            self.assertIn(phrase, wrap)
+        marker = next(line for line in relay.splitlines() if "**`【转达】` 标记**" in line)
+        self.assertNotIn("关 tab", marker)
+        swap = next(line for line in relay.splitlines() if line.strip().startswith("- **需要换编排者**"))
+        self.assertIn("herdr tab close <记下的 tab_id>", swap)
+        self.assertEqual(block.count("herdr tab close"), 1)  # 只剩换编排者关旧 tab 那一处
+        codex_part = block[block.index("### Codex"):]
+        wait = next(line for line in codex_part.splitlines() if line.strip().startswith("- 用户说\"等着\""))
+        for phrase in ("不用在前台等", "不 sleep", "不循环跑 `board --json`"):
+            self.assertIn(phrase, wait)
 
     def test_rendered_block_has_named_decision_rules(self) -> None:
         """好认：决定和选项都用 rollup 里的名字叫（第 6 条：没有名字、拿字母或"第几件"当称呼的算没写）；
@@ -3969,7 +4043,8 @@ class RoutingOncallTests(InstallTestBase):
         wrap = relay[relay.index("**一键收尾**"):]
         for phrase in ("全部收尾", "收尾 <slug>", "`[看板] 全部收尾：<slug1>、<slug2>`", "`[看板] 收尾：<slug>`",
                        "~/.drover/bin/drover board --json", "`wrapup_ready`", "以消息里写的 slug 为准", "核对",
-                       "`wrapup_reason`", "drover prompt --name <编排者名>", "用户原话", "几个都收尾", "`【转达】`"):
+                       "`wrapup_reason`", "drover prompt --name <编排者名> --file <文件>", "用户原话", "几个都收尾",
+                       "`【转达】收尾总表：<标题1>、<标题2>…`"):
             self.assertIn(phrase, wrap)
         feishu = block[block.index("## 飞书消息"):block.index("## 宿主差异")]
         # [看板] 开头的有三种来源：只有收尾那种是用户本人点的，接上、追踪事件不是用户的话
@@ -4055,7 +4130,8 @@ class RoutingOncallTests(InstallTestBase):
 class RoutingHostKindTests(InstallTestBase):
     def test_rendered_block_follows_main_session_host(self) -> None:
         """编排者和 worker 默认跟主会话的宿主（主会话是 Codex 时派出的仍是 Claude Code）：第 4 步和"派发约定"都写明，
-        不再有"编排者默认跑在 claude 里"；resume 时显式传原来的 --kind（不传会跟主会话走）"""
+        不再有"编排者默认跑在 claude 里"；派发新任务照旧带 --request-file；续做旧任务（已有任务的后续、gone、需要换编排者）
+        由 drover 自动沿用原来的宿主和 request.md，不再要求显式传 --kind"""
         self.install_json("--host", "claude", *self.ws_args())
         text = self.agents.read_text()
         block = text[text.index(BEGIN):text.index(END)]
@@ -4063,11 +4139,16 @@ class RoutingHostKindTests(InstallTestBase):
         self.assertNotIn("默认都用 claude", block)
         start = next(line for line in block.splitlines() if line.strip().startswith("4. 启动："))
         self.assertIn("[--kind claude|codex]", start)
+        self.assertIn("--request-file ~/.drover/<slug>/request.md", start)
         self.assertIn("编排者默认和主会话同一个宿主", start)
         conventions = block[block.index("## 派发约定"):block.index("## 飞书消息")]
         self.assertIn("编排者和 worker 默认跟主会话的宿主", conventions)
         resume = next(line for line in block.splitlines() if line.startswith("- **已有任务的后续**"))
-        self.assertIn("显式传 `--kind", resume)
+        self.assertIn("drover 自动沿用这个任务原来的宿主和 request.md，不用再传 `--kind`、`--request-file`", resume)
+        for key in ("- `gone`", "- **需要换编排者**"):
+            row = next(line for line in block.splitlines() if line.strip().startswith(key))
+            self.assertIn("drover 自动沿用", row)
+        self.assertNotIn("显式传", block)
 
 
 # ---- 验收工具（crapper、dryer）：假 python、假 uv，工具源是本地仓库，不联网
