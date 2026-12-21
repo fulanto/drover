@@ -93,7 +93,6 @@ import shlex
 import shutil
 import signal
 import sqlite3
-import statistics
 import struct
 import subprocess
 import sys
@@ -229,8 +228,10 @@ WORKTREE_INCLUDE = ".worktreeinclude"
 # 这条要多少"决定马上跑还是排队，剩余和需求都按本机实测。来由：排他锁让轻命令排在全量测试后面（验收存档 107 次排队共 2.6 小时，
 # 0.5 秒的 compileall 等了 1014 秒）；实测（Apple M4，4 性能核 + 6 能效核）几条命令合计占用 ≤ 性能核数时同跑几乎不变慢、
 # 总用时降 29～37%，超过后每条慢 1.8～2.9 倍、全量 vitest 超时（同样的活 CPU 时间涨 2 倍多，挤到了能效核上），内存是次要因素。
-# 所以容量从性能核数起步、内存只当闸门。这条依据只来自这台 M4，
-# 别人的机器和项目不一样：容量之后按真实命令的表现自动调（heavy_calibrate），config 可固定。
+# 所以容量取性能核数、内存只当闸门。这条依据只来自这台 M4，别的机器想要别的值在 config 写 heavy_cpu_capacity。
+# 容量原来还按同时跑的快慢自动校准（同跑明显变慢就降一核、接近容量还几乎不变慢就加），12-21 发现它把本机容量从 4 压到 1、
+# 一个月没回来：负载远超容量时的变慢（一条全量 vitest 自己就 7 核）也算成容量太大，降到底以后一次只跑一条、同时跑的样本
+# 很少，升回又要连续很多个不变慢的样本。所以去掉了，容量固定用硬件值（heavy_capacity）。
 # 底线是"不能在 CPU 空闲的时候白白干等"：放行改成按实时 CPU（整机实测 + 各条命令进程树的实测），预留只补刚放行、
 # 还没在实测里显出来的那几秒；没跑过的命令不再按独占，先按 HEAVY_UNKNOWN_CORES 核（见 heavy_plan）。
 # 状态都在 HEAVY_DIR 下：
@@ -238,24 +239,22 @@ WORKTREE_INCLUDE = ".worktreeinclude"
 #   run-*.json    一条命令一张票（命令、cwd、需求、排队 / 在跑、在跑的进程树实测 CPU）；属主进程一直对它持 flock，进程没了
 #                 锁就没了，下一个拿 sched.lock 的进程试锁成功就删票（被杀、崩溃都能回收；不靠 pid：codex 沙箱里
 #                 kill(外部 pid, 0) 得 EPERM，pid 还会复用）
-#   history.json  按命令形状、按同一条命令分别记最近几次的实测（墙钟、CPU 时间、进程树内存峰值、退出码），同一条命令另记
-#                 单独跑的基准；以及容量校准的状态
+#   history.json  按命令形状、按同一条命令分别记最近几次的实测（墙钟、CPU 时间、进程树内存峰值、退出码）
 # accept --verify 和建图自动进调度，worker 用 `drover heavy -- <命令>`；codex worker 的沙箱由 agent-start 加 --add-dir 放行这个目录。
 HEAVY_DIR = STATE_HOME / "locks" / "heavy"
 HEAVY_SCHED_LOCK = HEAVY_DIR / "sched.lock"
 HEAVY_HISTORY = HEAVY_DIR / "history.json"
 HEAVY_HISTORY_RUNS = 5      # 每个命令形状、每条命令保留最近几次
 HEAVY_HISTORY_KEYS = 400    # 命令形状、同一条命令各自的条数上限，超了按最近一次使用的时间删旧的
-# 校准规则的版本：history.json 里别的版本的校准状态当成没有（heavy_doc），从硬件值重新校准。
-# 2：基准从"同一命令形状的单独跑"改成"同一条命令的单独跑"——形状把不同的测试文件归成一类，版本 1 拿 A 文件的耗时
-# 比 B 文件们的单独耗时（单独跑 3.1～35.8 秒的几个文件共用一个基准），把本机容量从 4 误降到 3。
-HEAVY_CAL_VERSION = 2
 HEAVY_POLL_SECONDS = 0.25   # 排队时多久看一次
 HEAVY_SAMPLE_SECONDS = 1.0  # 进程树内存、CPU 多久采一次（ps 一次约 0.02 秒）
 HEAVY_CPU_WINDOW = 2.0      # 整机、进程树的实测 CPU 取最近几秒的平均（排队时每 HEAVY_POLL_SECONDS 秒采一次整机）
 HEAVY_CPU_MIN_SPAN = 0.5    # 两次采样至少隔这么久才算数（刚开始排队、--status 现采时最多多等这么久）
 HEAVY_UNKNOWN_CORES = 1.0   # 没有历史的命令先按几核（一个进程最多占满一核；本机实测的单条测试命令多在 0.4～0.9 核），跑起来按实测
 HEAVY_KILL_GRACE = 5        # 被中断时转发信号后等子进程自己退出的秒数，到了补 SIGKILL；capture_run 超时停子进程也用它
+# 放行上限 = 容量 × 这个倍数（heavy_plan，不可配置）：CPU 不够分时同时跑的每条大约慢 合计 ÷ 容量 倍，超出容量两成以内
+# 每条慢不到 1.2 倍；也让按独占的（需求记成整个容量）在别的只占零头（I/O 型评测、浏览器检查）时就能开跑，不等它们全结束。
+HEAVY_ADMIT_FACTOR = 1.2
 # config.json 可覆盖的阈值（docs/configuration.md）；容量 heavy_cpu_capacity 见 heavy_capacity。
 HEAVY_SETTINGS = {
     "heavy_small_seconds": 10.0,   # 历史上最长也在这么多秒内跑完的小命令不排队、不计入占用
@@ -265,13 +264,6 @@ HEAVY_SETTINGS = {
     # 放行后 2.4 秒第一次有值（0.87 核）、4.4 秒爬到稳定（1.85 核，之后在 1.3～2.0 之间）
     "heavy_grace_seconds": 5.0,
     "heavy_mem_psi": 10.0,         # Linux：/proc/pressure/memory 的 some avg10 到这个百分比算内存紧张
-    # 容量校准（heavy_calibrate）：同时跑的命令比它单独跑慢到这个倍数算"明显变慢"、快于这个倍数算"几乎不变慢"，
-    # 连续几个明显变慢就降一核、连续几个几乎不变慢（负载接近容量时）就加一核。heavy_calib_fast 也是单独跑基准的抖动界线
-    # （heavy_baseline）
-    "heavy_calib_slow": 1.5,
-    "heavy_calib_fast": 1.2,
-    "heavy_calib_down": 2.0,
-    "heavy_calib_up": 3.0,
 }
 # 脚本运行器：第一个非选项参数是文件时，它就是程序本身（bun scripts/x.mjs、python3 run_tasks.py），进命令形状。
 HEAVY_SCRIPT_RUNNER_RE = re.compile(r"^(python(3(\.\d+)?)?|node|bun)$")
@@ -8790,42 +8782,27 @@ def sysctl_int(name: str) -> Optional[int]:
 
 
 def heavy_logical_cores() -> int:
-    """本进程可用的逻辑核数（Linux 认 taskset / cpuset）：容量校准的上限。"""
+    """本进程可用的逻辑核数（Linux 认 taskset / cpuset）：不是 Apple 芯片时的容量（heavy_hardware）。"""
     if hasattr(os, "sched_getaffinity"):
         return len(os.sched_getaffinity(0)) or 1
     return os.cpu_count() or 1
 
 
 def heavy_hardware() -> tuple:
-    """读硬件得出的容量和来由，校准从它起步：Apple 芯片取性能核数（hw.perflevel0.logicalcpu），其他取逻辑核数。
-    按性能核起步的依据见 HEAVY_DIR 上面的注释（只是这台 M4 的实测，别的机器靠校准调到合适的值）。"""
+    """读硬件得出的容量和来由：Apple 芯片取性能核数（hw.perflevel0.logicalcpu），其他取逻辑核数。
+    按性能核的依据见 HEAVY_DIR 上面的注释（只是这台 M4 的实测，别的机器想要别的值在 config 写 heavy_cpu_capacity）。"""
     perf = sysctl_int("hw.perflevel0.logicalcpu")
     if perf and perf > 0:
         return float(perf), "性能核数"
     return float(heavy_logical_cores()), "逻辑核数"
 
 
-def heavy_fixed_capacity() -> Optional[float]:
-    """config 写了 heavy_cpu_capacity（正数）就固定用它、不校准。"""
+def heavy_capacity() -> tuple:
+    """现在用的 CPU 容量（核数）和来由：config 写了 heavy_cpu_capacity（正数）就固定用它，否则是硬件值（heavy_hardware）。"""
     value = CONFIG.get("heavy_cpu_capacity")
     if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
-        return float(value)
-    return None
-
-
-def heavy_capacity(doc: Optional[dict] = None) -> tuple:
-    """现在用的 CPU 容量（核数）和来由：config 固定的；否则是校准后的值（history.json 的 calibration，硬件值变了、校准规则
-    的版本不对就作废）；还没校准过就是硬件值。doc 是 heavy_doc() 读到的调度历史，不给就现读。"""
-    fixed = heavy_fixed_capacity()
-    if fixed:
-        return fixed, "config 的 heavy_cpu_capacity，固定、不校准"
-    hardware, hardware_from = heavy_hardware()
-    cal = (doc if doc is not None else heavy_doc())["calibration"]
-    if cal.get("hardware") == hardware and isinstance(cal.get("capacity"), (int, float)):
-        capacity = min(max(1.0, float(cal["capacity"])), float(heavy_logical_cores()))
-        if capacity != hardware:
-            return capacity, f"按实测校准过，从{hardware_from} {hardware:g} 起步"
-    return hardware, hardware_from
+        return float(value), "config 的 heavy_cpu_capacity，固定"
+    return heavy_hardware()
 
 
 def heavy_memory() -> dict:
@@ -8998,8 +8975,8 @@ def heavy_shape(argv: list, cwd: str) -> dict:
     family 是"同程序"：仓库 + 开头到第一个选项 / 路径为止的词（python 的 -m 模块算在内）。命令形状没有实测时用它的实测：
     选项的值常变的命令（pytest -k、run_tasks.py --task X、vitest -t）不至于每次都按没跑过处理。
     exact 是"同一条命令"：参数一个不少、原样（选项的值、点名的文件、提交都在），路径换成相对 cwd 的规范写法（同一仓库的
-    不同 worktree 写法一致），exact_key 再加上仓库和子目录、不截断。形状只适合估需求（相似的命令取最大值，偏保守）；
-    校准的变慢倍数得拿同样的工作比（-p a.py 和 -p b.py 形状相同、耗时可以差十倍），需求也先看这条命令自己的实测。"""
+    不同 worktree 写法一致），exact_key 再加上仓库和子目录、不截断。形状只适合估需求（相似的命令取最大值，偏保守）：
+    -p a.py 和 -p b.py 形状相同、耗时可以差十倍，所以需求先看这条命令自己的实测。"""
     repo_id, prefix, repo_name, top = heavy_repo(cwd)
     i = 1 if argv and Path(argv[0]).name == "env" else 0
     while i < len(argv) and ENV_ASSIGN_RE.match(argv[i]):
@@ -9044,21 +9021,15 @@ def heavy_shape(argv: list, cwd: str) -> dict:
 
 
 def heavy_doc() -> dict:
-    """调度历史 history.json：keys（命令形状 → 最近几次实测）、exact（同一条命令 → 最近几次实测、单独跑的墙钟）、recent
-    （最近一天跑完的非小命令的起止时间和实测核数，算重叠用；旧版记的是预留，字段不同，当成没有）、calibration
-    （容量校准的状态，见 heavy_calibrate）。坏掉的部分、别的校准规则版本（HEAVY_CAL_VERSION）的校准状态当成空的：容量回到
-    硬件值重新校准。"""
+    """调度历史 history.json：keys（命令形状 → 最近几次实测）、exact（同一条命令 → 最近几次实测），坏掉的部分当成空的。
+    旧版还记了容量校准（calibration）、算重叠用的 recent、exact 条目里单独跑的 solo：都不读，前两个下次写回时就没了，
+    solo 随那条命令下次记实测整条重写时没了。"""
     data = read_json_dict(HEAVY_HISTORY)
 
     def table(name: str) -> dict:
         value = data.get(name)
         return {k: v for k, v in value.items() if isinstance(v, dict)} if isinstance(value, dict) else {}
-    recent = data.get("recent") if isinstance(data.get("recent"), list) else []
-    cal = data.get("calibration")
-    return {"keys": table("keys"), "exact": table("exact"),
-            "recent": [r for r in recent if isinstance(r, dict)
-                       and all(isinstance(r.get(f), (int, float)) for f in ("start", "end", "cores"))],
-            "calibration": cal if isinstance(cal, dict) and cal.get("version") == HEAVY_CAL_VERSION else {}}
+    return {"keys": table("keys"), "exact": table("exact")}
 
 
 def heavy_runs(entry: Optional[dict]) -> list:
@@ -9096,66 +9067,6 @@ def heavy_demand(doc: dict, shape: dict, capacity: float) -> dict:
             "source": f"{source} {len(runs)} 次" + (f"，{cores:.1f} 核 ≥ 容量，按独占" if exclusive else "")}
 
 
-def heavy_overlap(start: float, end: float, others: list) -> tuple:
-    """[start, end] 这段时间里别的非小命令的重叠：返回 (重叠秒数之和, 按时间加权的占用合计)。others 是 [(起, 止, 核数)]。"""
-    wall = max(end - start, 0.1)
-    spans = [(max(0.0, min(e, end) - max(s, start)), r) for s, e, r in others]
-    return sum(o for o, _ in spans), sum(o * r for o, r in spans) / wall
-
-
-def heavy_calibrate(cal: dict, sample: dict, hardware: float, logical: int) -> dict:
-    """容量校准（纯函数）：吃一个样本，返回新的校准状态 {version, hardware, capacity, streak, samples, changes, fails}。
-    样本是一条和别的非小命令同时跑完的命令：slowdown = 这次墙钟 ÷ 同一条命令单独跑的中位数（heavy_baseline 认可的基准），
-    load = 它跑的这段时间里全部非小命令的实测占用合计（按时间加权，含它自己，见 heavy_history_add）。判定：
-    - 明显变慢：slowdown ≥ heavy_calib_slow（1.5）且 load ≥ 容量的一半（负载很低还慢，是调度外的东西在抢，降容量治不了）；
-    - 几乎不变慢：slowdown ≤ heavy_calib_fast（1.2）且 load ≥ 容量 − 1（负载接近容量时才说明容量还能再大）；
-    - 其他不算数，不打断连续。
-    连续 heavy_calib_down（2）个明显变慢 → 降一核（不低于 1）；连续 heavy_calib_up（3）个几乎不变慢 → 加一核（不超过逻辑核数），
-    要升回去的值以前降下来过几次，就要几倍的连续样本（退避，最多 4 倍）。
-    一次只动一步，动完从头攒；硬件值变了（换机器）从硬件值重新起步。状态里 fails 记每个值降下来过几次。"""
-    if cal.get("hardware") != hardware or not isinstance(cal.get("capacity"), (int, float)):
-        cal = {"hardware": hardware, "capacity": hardware}
-    capacity = float(cal["capacity"])
-    slowdown, load = float(sample["slowdown"]), float(sample["load"])
-    verdict = "neutral"
-    if slowdown >= heavy_setting("heavy_calib_slow") and load >= capacity / 2:
-        verdict = "slow"
-    elif slowdown <= heavy_setting("heavy_calib_fast") and load >= capacity - 1:
-        verdict = "fast"
-    streak = [v for v in cal.get("streak") or [] if v in ("slow", "fast")]
-    down, up = max(1, int(heavy_setting("heavy_calib_down"))), max(1, int(heavy_setting("heavy_calib_up")))
-    # 退避：从某个值降下来过几次，再升回它就要几倍的连续样本（最多 4 倍），免得在两个值之间来回试
-    # （按这台机器的实测回放，没有它会在 4 和 5 之间来回：4 核时负载 3.6 的组合几乎不变慢，5 核时负载 4.5 的慢 1.8 倍）
-    fails = {k: v for k, v in (cal.get("fails") or {}).items() if isinstance(v, int)}
-    need_up = up * min(1 + fails.get(f"{capacity + 1:g}", 0), 4)
-    if verdict != "neutral":
-        streak = (streak + [verdict])[-max(down, up * 4):]
-    new = capacity
-    if len(streak) >= down and set(streak[-down:]) == {"slow"}:
-        new = max(1.0, capacity - 1)
-        fails[f"{capacity:g}"] = fails.get(f"{capacity:g}", 0) + 1
-    elif len(streak) >= need_up and set(streak[-need_up:]) == {"fast"}:
-        new = min(float(logical), capacity + 1)
-    changes = list(cal.get("changes") or [])
-    if new != capacity:
-        why = f"连续 {down} 个同时跑的明显变慢" if new < capacity else f"连续 {need_up} 个接近容量同时跑几乎不变慢"
-        changes = (changes + [{"at": sample.get("at"), "from": capacity, "to": new, "reason": why}])[-5:]
-        streak = []
-    samples = (list(cal.get("samples") or []) + [{**sample, "verdict": verdict, "capacity": capacity}])[-8:]
-    return {"version": HEAVY_CAL_VERSION, "hardware": hardware, "capacity": new, "streak": streak, "samples": samples,
-            "changes": changes, "fails": fails}
-
-
-def heavy_baseline(walls: list) -> Optional[float]:
-    """同一条命令单独跑的基准（墙钟的中位数）；不够格时 None，不出样本：
-    - 至少单独跑过 2 次：1 次看不出它自己抖不抖。
-    - 最慢 ÷ 最快 ≤ heavy_calib_fast：那是校准眼里"几乎不变慢"的界线，单独跑之间就差这么多，同时跑的变慢就和它自己的
-      抖动分不开（本机同一条 selftest/run.py 两次单独跑 52.0 / 58.1 秒，1.12 倍）。"""
-    if len(walls) < 2 or max(walls) > heavy_setting("heavy_calib_fast") * max(min(walls), 0.1):
-        return None
-    return statistics.median(walls)
-
-
 def heavy_newest(table: dict) -> dict:
     """条数超过 HEAVY_HISTORY_KEYS 时按最近一次使用的时间（last）留新的。"""
     if len(table) <= HEAVY_HISTORY_KEYS:
@@ -9164,47 +9075,20 @@ def heavy_newest(table: dict) -> dict:
     return {k: table[k] for k in keep}
 
 
-def heavy_history_add(ticket: dict, res: dict, tickets: list, capacity: float, now: Optional[float] = None) -> None:
+def heavy_history_add(ticket: dict, res: dict, now: Optional[float] = None) -> None:
     """记一次正常结束的实测（在 sched.lock 里调用；被杀、超时的调用方不记）：命令形状（keys）和同一条命令（exact）各留
-    最近 HEAVY_HISTORY_RUNS 次，两张表各自超过 HEAVY_HISTORY_KEYS 条时按最近一次使用的时间留新的。非小命令另外：
-    - 和 recent（最近一天跑完的）、tickets 里还在跑的非小命令比重叠：没重叠就是"单独跑"，墙钟记进这条命令的 solo（最近
-      3 次）；有重叠、且这条命令退出码同样是不是 0 的单独跑够格当基准（heavy_baseline），就是一个校准样本，交给
-      heavy_calibrate（config 固定容量时不校准）。基准只认同一条命令：同形状的别的命令做的不是同样的工作。
-    - 负载按实测：自己是这次的 CPU 时间 ÷ 墙钟，recent 里的是它们各自的，还在跑的按 heavy_usage（以前按预留，
-      放行改成按实测后，"独占"的收尾阶段和别的同跑会被算成满负载，校准就会误判"接近容量也不变慢"往上加）。
-    - 自己的起止和实测核数记进 recent，给之后的命令算重叠。"""
+    最近 HEAVY_HISTORY_RUNS 次（时间、墙钟、CPU 时间、进程树内存峰值、退出码），两张表各自超过 HEAVY_HISTORY_KEYS 条时
+    按最近一次使用的时间留新的。"""
     doc = heavy_doc()
     keys, exact, end = doc["keys"], doc["exact"], now if now is not None else time.time()
-    wall, ok = float(res["seconds"]), res["exit_code"] == 0
-    start = end - wall
     entry, mine = keys.pop(ticket["key"], {}), exact.pop(ticket["exact_key"], {})
-    run = {"at": round(end), "wall": wall, "cpu": res["cpu_seconds"], "mem_mb": res.get("mem_mb"), "exit": res["exit_code"]}
-    solo = [s for s in mine.get("solo") or [] if isinstance(s, dict) and isinstance(s.get("wall"), (int, float))]
-    if not ticket.get("small"):
-        cores = round(float(res["cpu_seconds"]) / max(wall, 0.1), 2)
-        others = [(r["start"], r["end"], r["cores"]) for r in doc["recent"]]
-        others += [(float(t["started_at"]), end, heavy_usage(t, capacity, end)) for t in tickets
-                   if t.get("state") == "running" and not t.get("small") and t.get("id") != ticket.get("id")
-                   and isinstance(t.get("started_at"), (int, float))]
-        overlap_s, others_load = heavy_overlap(start, end, others)
-        run.update(load=round(cores + others_load, 2), alone=overlap_s < max(1.0, 0.02 * wall))
-        base = [s["wall"] for s in solo if s.get("ok") == ok]
-        median = heavy_baseline(base)
-        if run["alone"]:
-            solo = (solo + [{"at": round(end), "wall": wall, "ok": ok}])[-3:]
-        elif median is not None and heavy_fixed_capacity() is None:
-            sample = {"at": round(end), "repo": ticket["repo"], "command": ticket["exact"], "load": run["load"],
-                      "slowdown": round(wall / max(median, 0.1), 2), "base": round(median, 1), "base_runs": len(base)}
-            hardware, _ = heavy_hardware()
-            doc["calibration"] = heavy_calibrate(doc["calibration"], sample, hardware, heavy_logical_cores())
-        doc["recent"] = [r for r in doc["recent"] if r["end"] > end - 86400][-299:] + [
-            {"start": round(start, 1), "end": round(end, 1), "cores": cores}]
+    run = {"at": round(end), "wall": float(res["seconds"]), "cpu": res["cpu_seconds"], "mem_mb": res.get("mem_mb"),
+           "exit": res["exit_code"]}
     keys[ticket["key"]] = {"family": ticket["family"], "shape": ticket["shape"], "repo": ticket["repo"], "last": round(end),
                            "runs": (heavy_runs(entry) + [run])[-HEAVY_HISTORY_RUNS:]}
     exact[ticket["exact_key"]] = {"command": ticket["exact"], "repo": ticket["repo"], "last": round(end),
-                                  "runs": (heavy_runs(mine) + [run])[-HEAVY_HISTORY_RUNS:], "solo": solo}
-    doc["keys"], doc["exact"] = heavy_newest(keys), heavy_newest(exact)
-    write_json_atomic(HEAVY_HISTORY, doc)
+                                  "runs": (heavy_runs(mine) + [run])[-HEAVY_HISTORY_RUNS:]}
+    write_json_atomic(HEAVY_HISTORY, {"keys": heavy_newest(keys), "exact": heavy_newest(exact)})
 
 
 @contextlib.contextmanager
@@ -9299,9 +9183,8 @@ def heavy_plan(tickets: list, capacity: float, mem: dict, now: float, starve: fl
     2. 没有别的 heavy 命令在跑（小命令不算）：放行。调度外的负载等下去不一定会降，总得有一条能跑（同内存闸门）。
     3. 否则同时满足才放行（需求 = 预留，按独占的是整个容量）：
        - 内存不紧张（heavy_mem_blocked）；
-       - heavy 的占用 + 需求 ≤ 容量 × heavy_calib_fast（heavy_load：刚放行的按预留，之后按进程树实测，合计不超过整机实测）。
-         "独占"的收尾、I/O 阶段实测空出来了就放别的进来；乘 1.2：那是校准眼里"几乎不变慢"的界线（CPU 不够分时，同跑的
-         每条大约慢 合计 ÷ 容量 倍），也让按独占的在别的只占零头（I/O 型评测、浏览器检查）时能开跑，不等它们全结束；
+       - heavy 的占用 + 需求 ≤ 容量 × HEAVY_ADMIT_FACTOR（1.2，来由见它的注释；heavy_load：刚放行的按预留，之后按进程树
+         实测，合计不超过整机实测）。"独占"的收尾、I/O 阶段实测空出来了就放别的进来；
        - 整机实测忙（加上宽限期里还没测到的预留）+ 需求 ≤ 逻辑核数：调度外的负载（编译、索引、浏览器）把机器占满了就不往上加。
        容量只管 heavy 自己的占用、整机只看有没有满：本机调度外的负载常年 2～6 核（实测：vitest 进程树 0 核时整机还忙
        6～9 核，Spotlight 0.9 核、WindowServer 0.5 核），算进容量（性能核数）里，机器空着一大半就开始排队。
@@ -9313,7 +9196,7 @@ def heavy_plan(tickets: list, capacity: float, mem: dict, now: float, starve: fl
        它就一直被插队。"""
     running = [t for t in tickets if t.get("state") == "running" and not t.get("small")]
     used, machine = heavy_load(running, capacity, cpu, now)
-    limit, logical = capacity * heavy_setting("heavy_calib_fast"), cpu.get("logical") or 1
+    limit, logical = capacity * HEAVY_ADMIT_FACTOR, cpu.get("logical") or 1
     queue = sorted((t for t in tickets if t.get("state") == "queued"),
                    key=lambda t: (float(t.get("enqueued_at") or 0), str(t.get("id"))))
     ends = [(heavy_expected_end(t, now), heavy_usage(t, capacity, now)) for t in running]
@@ -9326,7 +9209,7 @@ def heavy_plan(tickets: list, capacity: float, mem: dict, now: float, starve: fl
                 reason = f"{mem.get('text') or '内存紧张'}，等在跑的都结束"
             elif used + need > limit + 1e-6:
                 reason = (f"要 {need:.1f} 核，heavy 已占 {used:.1f} 核（放行上限 {limit:g} 核 = 容量 {capacity:g} × "
-                          f"{heavy_setting('heavy_calib_fast'):g}）")
+                          f"{HEAVY_ADMIT_FACTOR:g}）")
             elif machine is not None and machine + need > logical + 1e-6:
                 reason = f"要 {need:.1f} 核，整机实测已忙 {machine:.1f} / {logical} 核"
         wall = as_float(t.get("wall"))
@@ -9492,46 +9375,19 @@ def heavy_run(argv: list, cwd: str, *, lock: bool = True, timeout: Optional[floa
                            on_cpu=lambda cores, at: heavy_report_cpu(ticket, cores, at))
         if waited:
             res["lock_waited_seconds"] = waited
-        # 被信号杀掉、超时、没跑起来的不记：只跑了一部分，会把需求估小，也不能当校准样本
+        # 被信号杀掉、超时、没跑起来的不记：只跑了一部分，会把需求估小
         if exited_normally(res.get("exit_code")):
             with contextlib.suppress(OSError), heavy_sched_lock():
-                heavy_history_add(ticket["data"], res, heavy_tickets(), capacity)
+                heavy_history_add(ticket["data"], res)
         return res
     finally:
         heavy_drop(ticket)
 
 
-VERDICT_NAMES = {"slow": "明显变慢", "fast": "几乎不变慢", "neutral": "不算数"}
-
-
-def heavy_calibration_lines(doc: dict, capacity: float) -> list:
-    """--status 里容量校准的几行：硬件值、上限、现在用的值，最近一次调整和依据，最近几个样本。"""
-    hardware, hardware_from = heavy_hardware()
-    head = (f"容量校准：硬件值 {hardware:g} 核（{hardware_from}），上限 {heavy_logical_cores()} 核（逻辑核数），"
-            f"现在用 {capacity:g} 核")
-    if heavy_fixed_capacity():
-        return [head + "：config 写了 heavy_cpu_capacity，固定、不校准"]
-    cal = doc["calibration"] if doc["calibration"].get("hardware") == hardware else {}
-    changes, samples = cal.get("changes") or [], cal.get("samples") or []
-    lines = [head + ("" if samples else "：还没有样本（同一条命令单独跑过至少 2 次、耗时稳定，又和别的同时跑完才有），"
-                                        "用硬件值")]
-    if changes:
-        c = changes[-1]
-        lines.append(f"  最近一次调整：{clock(as_float(c.get('at')) or 0, '%m-%d %H:%M')} 从 {c.get('from'):g} 到 "
-                     f"{c.get('to'):g} 核，{c.get('reason')}")
-    if samples:
-        lines.append(f"  最近 {len(samples)} 个样本（变慢倍数 = 墙钟 ÷ 同一条命令单独跑的中位数，负载 = 同时在跑的 heavy 实测占用合计）：")
-    lines += [f"    {clock(as_float(s.get('at')) or 0, '%m-%d %H:%M')}  {s.get('repo')}: {s.get('command')}  "
-              f"负载 {s.get('load')} 核，变慢 {s.get('slowdown')} 倍（单独跑 {s.get('base_runs')} 次中位 {s.get('base')} 秒）"
-              f" → {VERDICT_NAMES.get(s.get('verdict'), s.get('verdict'))}（当时容量 {s.get('capacity')}）" for s in samples]
-    return lines
-
-
 def heavy_status_text() -> str:
-    """drover heavy --status：容量（含校准）、内存信号、整机和 heavy 的实测 CPU、在跑的（需求、实测、命令、目录、pid）、小命令、
+    """drover heavy --status：容量和来由、内存信号、整机和 heavy 的实测 CPU、在跑的（需求、实测、命令、目录、pid）、小命令、
     排队的（需求、等了多久、在等什么）。整机 CPU 现采：这个进程第一次采要隔 HEAVY_CPU_MIN_SPAN 秒再采一次。"""
-    doc = heavy_doc()
-    capacity, capacity_from = heavy_capacity(doc)
+    capacity, capacity_from = heavy_capacity()
     mem = heavy_memory()
     cpu = heavy_cpu()
     if cpu.get("warming"):
@@ -9550,11 +9406,9 @@ def heavy_status_text() -> str:
     small = [t for t in tickets if t.get("state") == "running" and t.get("small")]
     queued = sorted((t for t in tickets if t.get("state") == "queued"),
                     key=lambda t: (float(t.get("enqueued_at") or 0), str(t.get("id"))))
-    fast = heavy_setting("heavy_calib_fast")
     lines = [f"heavy 调度（{HEAVY_DIR}）：容量 {capacity:g} 核（{capacity_from}），{mem['text']}",
-             *heavy_calibration_lines(doc, capacity),
-             f"实测：{heavy_load_text(running, capacity, cpu, now)}（放行：heavy 占用 + 需求 ≤ 容量 × {fast:g} = "
-             f"{capacity * fast:g} 核，且整机忙 + 需求 ≤ {cpu.get('logical')} 核）",
+             f"实测：{heavy_load_text(running, capacity, cpu, now)}（放行：heavy 占用 + 需求 ≤ 容量 × {HEAVY_ADMIT_FACTOR:g} = "
+             f"{capacity * HEAVY_ADMIT_FACTOR:g} 核，且整机忙 + 需求 ≤ {cpu.get('logical')} 核）",
              f"在跑 {len(running)} 条" + ("：" if running else "")]
     lines += [f"  {heavy_need_text(t)}  {heavy_holder_text(t, now)}" for t in running]
     if small:

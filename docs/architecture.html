@@ -2540,7 +2540,7 @@ footer.end { margin-top: 64px; font-size: 13px; color: var(--muted); display: fl
 └── wrapup.md          <span class="cm"># 收尾汇总</span>
 
 ~/.drover/             <span class="cm"># 不属于哪个任务的</span>
-├── locks/heavy/       <span class="cm"># heavy 调度：排队票、实测历史、校准</span>
+├── locks/heavy/       <span class="cm"># heavy 调度：排队票、实测历史</span>
 ├── locks/update.lock  <span class="cm"># 同一时间只跑一个 update</span>
 ├── auto-update.json   <span class="cm"># 最近一次自动更新的结果</span>
 ├── auto-update.log
@@ -2636,7 +2636,7 @@ curl -fsSL https://github.com/fulanto/drover/releases/latest/download/install.sh
   <div class="prose">
     <p>瓶颈到了电脑身上，先别急着换，先把手上这台用足：</p>
     <ul>
-      <li><strong>满了才排队，空了不白等</strong>：11-04 几个 worktree 同时跑全量测试，把机器打满、用例超时，于是全量测试挪到集成时只跑一次，build 和大批测试进 <code>drover heavy</code> 的一把机器级锁，同一时间只跑一个。可这把锁不看命令占多少：11-18 翻验收存档，0.2～1.9 秒的命令排在全量测试后面等了 3～19 分钟，worker 那边最长等了 50 分钟。现在 heavy 按资源调度：容量从本机硬件起步（Apple 芯片按性能核数，其他机器按逻辑核数），按真实命令同时跑和单独跑的快慢自动校准；按整机实测的 CPU 放行，机器还有余量就马上跑，真满了才排队；没跑过的命令先按 1 核算，全量测试收尾、CPU 空出来时就放别的进来。设计底线：CPU 空着的时候不能让命令干等。</li>
+      <li><strong>满了才排队，空了不白等</strong>：11-04 几个 worktree 同时跑全量测试，把机器打满、用例超时，于是全量测试挪到集成时只跑一次，build 和大批测试进 <code>drover heavy</code> 的一把机器级锁，同一时间只跑一个。可这把锁不看命令占多少：11-18 翻验收存档，0.2～1.9 秒的命令排在全量测试后面等了 3～19 分钟，worker 那边最长等了 50 分钟。现在 heavy 按资源调度：容量取本机硬件值（Apple 芯片按性能核数，其他机器按逻辑核数，config 可改；原来还按同时跑的快慢自动校准，12-21 发现它把容量从 4 压到 1、一个月没回来，去掉了）；按整机实测的 CPU 放行，机器还有余量就马上跑，真满了才排队；没跑过的命令先按 1 核算，全量测试收尾、CPU 空出来时就放别的进来。设计底线：CPU 空着的时候不能让命令干等。</li>
       <li><strong>验证和自测并行</strong>：accept 的多条验证同时交给调度；drover 自己的自测按用例分给多个进程跑，约 7.4 分钟 → 约 52 秒（11-18 本机实测，520 个用例）。</li>
       <li><strong>用完的 worktree 清掉</strong>：11-19 实测，两个在跑的任务一共堆了 34 个 worktree、19 个 worker 进程，约占 2.9GB 内存。现在你说“清理”或“收尾”，<code>drover cleanup</code> 核实 worker 没在干活、内容都在推过的远端分支里，才删 worktree 和分支；探测用的 worktree 报告记下就删，改动先存成 patch。</li>
     </ul>

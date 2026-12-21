@@ -1,4 +1,4 @@
-"""heavy 按资源调度（按实时 CPU 放行）：容量按性能核、需求按实测，机器有余量就跑、
+"""heavy 按资源调度（按实时 CPU 放行）：容量按性能核（config 可改，不自动校准）、需求按实测，机器有余量就跑、
 整机或 heavy 实测满了才排队、没有历史的先按 1 核、小命令不排队、防饿死（只放能在排头开跑前跑完的）、持有者被杀后回收、
 被中断时结束子进程树、--status；整机 CPU 的读法、进程树 CPU 的算法；accept 的多条验证同时跑（结果顺序不变、--serial
 逐条）、基线准备不占预留、建图和复核进调度；codex worker 的可写目录；brief 的新约束。
@@ -90,7 +90,7 @@ class SchedTestCase(DroverTestCase):
         data["keys"][shape["key"]] = {"family": shape["family"], "shape": shape["shape"], "repo": shape["repo"],
                                       "last": time.time(), "runs": runs}
         data["exact"][shape["exact_key"]] = {"command": shape["exact"], "repo": shape["repo"], "last": time.time(),
-                                             "runs": runs, "solo": []}
+                                             "runs": runs}
         self.heavy.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data))
         return shape
@@ -414,8 +414,7 @@ class DemandAndShapeTests(SchedTestCase):
         for name, wall, cpu, end in (("test_big.py", 35.8, 26.9, 1000), ("test_light.py", 3.1, 2.8, 2000),
                                      ("test_light.py", 3.3, 3.0, 3000)):
             t = {**self.d.heavy_shape(argv(name), str(repo)), "id": name, "reserve": 1.0, "small": False}
-            self.d.heavy_history_add(t, {"seconds": wall, "cpu_seconds": cpu, "mem_mb": 100, "exit_code": 0}, [], 4.0,
-                                     now=end)
+            self.d.heavy_history_add(t, {"seconds": wall, "cpu_seconds": cpu, "mem_mb": 100, "exit_code": 0}, now=end)
         light = self.d.heavy_enqueue(argv("test_light.py"), str(repo), 4.0)
         self.addCleanup(self.d.heavy_drop, light)
         new = self.d.heavy_enqueue(argv("test_new.py"), str(repo), 4.0)
@@ -488,12 +487,12 @@ class DemandAndShapeTests(SchedTestCase):
         t = {"key": "k0", "family": "f", "shape": "s", "repo": "r", "reserve": 1.0, "small": True, "exact": "c0",
              "exact_key": "c0"}
         for _ in range(7):
-            self.d.heavy_history_add(t, res, [], 4.0)
+            self.d.heavy_history_add(t, res)
         self.assertEqual(len(self.history()["k0"]["runs"]), 5)
         self.assertEqual(len(self.d.heavy_doc()["exact"]["c0"]["runs"]), 5)
         self.d.HEAVY_HISTORY_KEYS = 3
         for i in range(1, 5):
-            self.d.heavy_history_add(dict(t, key=f"k{i}", exact_key=f"c{i}"), res, [], 4.0)
+            self.d.heavy_history_add(dict(t, key=f"k{i}", exact_key=f"c{i}"), res)
         self.assertEqual(sorted(self.history()), ["k2", "k3", "k4"])
         self.assertEqual(sorted(self.d.heavy_doc()["exact"]), ["c2", "c3", "c4"])
 
@@ -533,7 +532,7 @@ class HeavySchedCliTests(SchedTestCase):
         self.assertIn("hold.py a", err)
         self.assertIn(f"要 2.0 核，整机实测已忙 {logical:.1f} / {logical} 核", err)
         status = self.drover("heavy", "--status").stdout
-        self.assertIn("容量 4 核（config 的 heavy_cpu_capacity，固定、不校准）", status)
+        self.assertIn("容量 4 核（config 的 heavy_cpu_capacity，固定）", status)
         self.assertIn(f"实测：整机实测忙 {logical:.1f} / {logical} 核；heavy 占 ", status)
         self.assertIn("放行：heavy 占用 + 需求 ≤ 容量 × 1.2 = 4.8 核", status)
         self.assertIn("在跑 1 条：", status)
@@ -648,6 +647,13 @@ class HeavySchedCliTests(SchedTestCase):
         self.assertEqual(run["exit"], 3)
         self.assertGreater(run["mem_mb"], 0)
 
+    def test_killed_and_timed_out_not_recorded(self) -> None:
+        """被信号杀掉、超时的不记实测（只跑了一部分，会把需求估小）"""
+        self.drover("heavy", "--", sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)", rc=None)
+        res = self.d.heavy_run([sys.executable, "-c", "import time; time.sleep(5)"], str(self.tmp), timeout=0.3)
+        self.assertTrue(res["timed_out"])
+        self.assertEqual(self.d.heavy_doc()["keys"], {})
+
 
 class AcceptSchedTests(SchedTestCase):
     def setUp(self) -> None:
@@ -735,203 +741,73 @@ class AcceptSchedTests(SchedTestCase):
         self.assertEqual(self.tickets(), [])
 
 
-class CalibrationTests(SchedTestCase):
-    """容量自动校准：硬件值写死成 4、逻辑核数 5（不看本机），样本和时间都是造的。"""
+class CapacityTests(SchedTestCase):
+    """容量：config 写了 heavy_cpu_capacity 就用它，否则是硬件值（Apple 芯片的性能核数，其他的逻辑核数）。不再按同时跑的快慢
+    自动校准（12-21 发现它把本机容量从 4 压到 1、一个月没回来）。状态目录里放一份旧版写的 history.json：校准把容量降到了
+    1 核，还有算重叠用的 recent、单独跑的基准 solo。进程里调用的用例把硬件值写死成 4 核（不看本机）。"""
+
+    OLD_HISTORY = {
+        "keys": {"a": {"family": "a", "shape": "a", "repo": "r", "last": 100,
+                       "runs": [{"at": 100, "wall": 30.0, "cpu": 30.0, "mem_mb": 1, "exit": 0}]}},
+        "exact": {"r|a": {"command": "a", "repo": "r", "last": 100,
+                          "runs": [{"at": 100, "wall": 30.0, "cpu": 30.0, "mem_mb": 1, "exit": 0}],
+                          "solo": [{"at": 90, "wall": 20.0, "ok": True}, {"at": 95, "wall": 20.0, "ok": True}]}},
+        "recent": [{"start": 70.0, "end": 100.0, "cores": 1.0}],
+        "calibration": {"version": 2, "hardware": 4.0, "capacity": 1.0, "streak": [], "samples": [],
+                        "changes": [{"at": 100, "from": 2.0, "to": 1.0, "reason": "连续 2 个同时跑的明显变慢"}],
+                        "fails": {"4": 1, "3": 1, "2": 1}},
+    }
 
     def setUp(self) -> None:
         super().setUp()
         path = self.state / "config.json"
         cfg = json.loads(path.read_text())
-        cfg.pop("heavy_cpu_capacity")  # 不固定容量才校准
+        cfg.pop("heavy_cpu_capacity")
         path.write_text(json.dumps(cfg))
         self.d = self.load_drover()
-        self.real_hardware = self.d.heavy_hardware()[0]
-        self.d.heavy_hardware = lambda: (4.0, "测试硬件")
-        self.d.heavy_logical_cores = lambda: 5
-
-    def feed(self, *samples: tuple, cal: dict = None) -> dict:
-        cal = cal or {}
-        for slowdown, load in samples:
-            cal = self.d.heavy_calibrate(cal, {"at": 0, "shape": "s", "repo": "r", "slowdown": slowdown, "load": load},
-                                         4.0, 5)
-        return cal
-
-    def test_slow_lowers_one_step(self) -> None:
-        """同时跑明显变慢（≥ 1.5 倍、负载 ≥ 容量一半）连续 2 个 → 降一核；1 个不动；负载很低时的变慢不算数"""
-        self.assertEqual(self.feed((2.0, 3.5))["capacity"], 4.0)
-        cal = self.feed((2.0, 3.5), (1.8, 3.0))
-        self.assertEqual(cal["capacity"], 3.0)
-        self.assertIn("明显变慢", cal["changes"][-1]["reason"])
-        self.assertEqual(self.feed((2.0, 1.0), (2.0, 1.0), (2.0, 1.0))["capacity"], 4.0)
-        self.assertEqual(self.feed(*[(3.0, 4.0)] * 10)["capacity"], 1.0)  # 不低于 1，一次一步
-
-    def test_fast_raises_capped_at_logical_cores(self) -> None:
-        """接近容量（负载 ≥ 容量 − 1）几乎不变慢（≤ 1.2 倍）连续 3 个 → 加一核，不超过逻辑核数；中间夹着明显变慢的重新攒，
-        不算数的（负载低）不打断"""
-        self.assertEqual(self.feed((1.1, 3.5), (1.0, 3.2))["capacity"], 4.0)  # 样本不够不动
-        cal = self.feed((1.1, 3.5), (1.0, 3.2), (1.1, 1.0), (1.2, 3.6))
-        self.assertEqual(cal["capacity"], 5.0)
-        self.assertEqual([s["verdict"] for s in cal["samples"]], ["fast", "fast", "neutral", "fast"])
-        self.assertEqual(self.feed(*[(1.0, 4.5)] * 3, cal=cal)["capacity"], 5.0)  # 已到逻辑核数
-        self.assertEqual(self.feed((1.1, 3.5), (1.1, 3.5), (1.6, 3.5), (1.1, 3.5))["capacity"], 4.0)
-
-    def test_backoff_after_coming_down(self) -> None:
-        """从 5 降回 4 以后，再升到 5 要 2 倍的连续样本（6 个）：3 个不动，6 个才升；fails 记下 5 降过 1 次"""
-        cal = self.feed(*[(1.1, 3.5)] * 3)
-        cal = self.feed((2.0, 4.5), (2.0, 4.5), cal=cal)
-        self.assertEqual((cal["capacity"], cal["fails"]), (4.0, {"5": 1}))
-        cal = self.feed(*[(1.1, 3.5)] * 3, cal=cal)
-        self.assertEqual(cal["capacity"], 4.0)
-        cal = self.feed(*[(1.1, 3.5)] * 3, cal=cal)
-        self.assertEqual(cal["capacity"], 5.0)
-        self.assertIn("连续 6 个", cal["changes"][-1]["reason"])
-
-    def test_hardware_change_restarts(self) -> None:
-        """校准状态记的硬件值和现在的不一样（换了机器）→ 从现在的硬件值重新起步"""
-        cal = self.d.heavy_calibrate({"hardware": 8.0, "capacity": 2.0},
-                                     {"at": 0, "shape": "s", "repo": "r", "slowdown": 1.3, "load": 3.0}, 4.0, 5)
-        self.assertEqual((cal["hardware"], cal["capacity"]), (4.0, 4.0))
-
-    def add(self, key: str, wall: float, end: float, tickets: list = (), small: bool = False, exit_code: int = 0,
-            cmd: str = None) -> dict:
-        """记一次跑完的实测（时间是造的）：命令形状 key，同一条命令 cmd（不给就和 key 相同）。返回整个调度历史。"""
-        cmd = cmd or key
-        t = {"id": cmd, "key": key, "family": key, "shape": key, "repo": "r", "reserve": 1.0, "small": small,
-             "exact": cmd, "exact_key": "r|" + cmd}
-        self.d.heavy_history_add(t, {"seconds": wall, "cpu_seconds": wall, "mem_mb": 1, "exit_code": exit_code},
-                                 list(tickets), 4.0, now=end)
-        return self.d.heavy_doc()
-
-    def test_samples_from_history(self) -> None:
-        """同一条命令单独跑的墙钟当基准（取中位数）；和别的非小命令重叠的跑完成为样本：变慢 = 墙钟 ÷ 基准，负载按时间加权、
-        含自己，样本带命令和基准。小命令不当样本、不当基准；退出码非 0 不和退出码 0 的基准比"""
-        self.d.HEAVY_DIR.mkdir(parents=True)
-        self.add("a", 10, 100)
-        doc = self.add("a", 10, 200)
-        self.assertEqual(doc["exact"]["r|a"]["solo"], [{"at": 100, "wall": 10, "ok": True}, {"at": 200, "wall": 10, "ok": True}])
-        self.assertNotIn("solo", doc["keys"]["a"])  # 基准不按命令形状存
-        self.assertNotIn("samples", doc["calibration"])
-        b = {"id": "b", "state": "running", "started_at": 290.0, "reserve": 2.0}  # 2 核，后 10 秒和它重叠
-        doc = self.add("a", 20, 300, [b])
-        (sample,) = doc["calibration"]["samples"]
-        self.assertEqual((sample["slowdown"], sample["load"], sample["verdict"]), (2.0, 2.0, "slow"))
-        self.assertEqual((sample["command"], sample["base"], sample["base_runs"]), ("a", 10, 2))
-        doc = self.add("a", 20, 310, [b])  # 和上一条（recent 里，1 核重叠 10 秒）、b（2 核整 20 秒）都重叠
-        self.assertEqual(doc["calibration"]["samples"][-1]["load"], 3.5)
-        self.assertEqual(doc["calibration"]["capacity"], 3.0)  # 连续 2 个明显变慢
-        self.assertEqual(self.d.heavy_capacity(doc), (3.0, "按实测校准过，从测试硬件 4 起步"))
-        doc = self.add("tiny", 2, 320, [b], small=True)
-        self.assertEqual(len(doc["calibration"]["samples"]), 2)
-        self.assertEqual(doc["exact"]["r|tiny"]["solo"], [])
-        doc = self.add("a", 20, 330, [b], exit_code=1)
-        self.assertEqual(len(doc["calibration"]["samples"]), 2)
-
-    def test_baseline_only_same_command(self) -> None:
-        """参数不同的同形状命令不互为基准：a 单独跑过 2 次，同形状的 b 同时跑完不出样本；a 自己同时跑完才出样本"""
-        self.d.HEAVY_DIR.mkdir(parents=True)
-        self.add("s", 10, 100, cmd="s -p a.py")
-        self.add("s", 10, 200, cmd="s -p a.py")
-        b = {"id": "x", "state": "running", "started_at": 280.0, "reserve": 2.0}
-        doc = self.add("s", 30, 300, [b], cmd="s -p b.py")
-        self.assertNotIn("samples", doc["calibration"])
-        doc = self.add("s", 20, 400, [dict(b, started_at=380.0)], cmd="s -p a.py")
-        (sample,) = doc["calibration"]["samples"]
-        self.assertEqual((sample["command"], sample["slowdown"]), ("s -p a.py", 2.0))
-
-    def test_baseline_needs_two_solo_runs(self) -> None:
-        """同一条命令只单独跑过 1 次：同时跑完不出样本；单独跑满 2 次之后才出"""
-        self.d.HEAVY_DIR.mkdir(parents=True)
-        b = {"id": "x", "state": "running", "started_at": 0.0, "reserve": 2.0}
-        self.add("a", 10, 100)
-        doc = self.add("a", 20, 200, [b])
-        self.assertNotIn("samples", doc["calibration"])
-        self.add("a", 10, 300)
-        doc = self.add("a", 20, 400, [b])
-        self.assertEqual(len(doc["calibration"]["samples"]), 1)
-
-    def test_jittery_baseline_no_sample(self) -> None:
-        """单独跑本身就抖（最慢 ÷ 最快 > heavy_calib_fast 1.2）：不出样本，再单独跑一次快的也还抖；差 1.2 倍以内的出"""
-        self.d.HEAVY_DIR.mkdir(parents=True)
-        b = {"id": "x", "state": "running", "started_at": 0.0, "reserve": 2.0}
-        self.add("a", 10, 100)
-        self.add("a", 15, 200)
-        self.assertNotIn("samples", self.add("a", 30, 300, [b])["calibration"])
-        self.add("a", 10, 400)
-        self.assertNotIn("samples", self.add("a", 30, 500, [b])["calibration"])  # [10, 15, 10] 还是 1.5 倍
-        self.add("c", 10, 600)
-        self.add("c", 11, 700)
-        (sample,) = self.add("c", 21, 800, [b])["calibration"]["samples"]
-        self.assertEqual((sample["base"], sample["slowdown"]), (10.5, 2.0))
-
-    def test_old_state_discarded(self) -> None:
-        """旧版（校准规则版本 1）的状态：同形状不同文件混在一起的基准、被它们降下来的容量和 fails 作废，容量回到硬件值；
-        之后再来不同文件的同时跑也不出样本、不降容量。--status 也显示硬件值"""
-        hw = self.real_hardware
-        if hw < 2:
-            self.skipTest("本机硬件值不到 2 核，造不出降过一核的旧状态")
-        self.d.heavy_hardware = lambda: (hw, "测试硬件")
-        self.d.heavy_logical_cores = lambda: int(hw)
-        shape = "python3 -m unittest discover -s selftest -p <1 个文件>"
-        old_sample = {"at": 1795046333, "shape": shape, "repo": "drover", "load": 2.9, "slowdown": 1.92, "verdict": "slow",
-                      "capacity": hw}
-        old = {"keys": {"s": {"family": "f", "shape": shape, "repo": "drover", "last": 1795046333,
-                              "runs": [{"at": 1795046229, "wall": 35.8, "cpu": 26.88, "exit": 0}],
-                              "solo": [{"wall": 3.1, "ok": True}, {"wall": 7.4, "ok": True}, {"wall": 35.8, "ok": True}]}},
-               "recent": [],
-               "calibration": {"hardware": hw, "capacity": hw - 1, "streak": [], "samples": [old_sample] * 2,
-                               "changes": [{"at": 1795046333, "from": hw, "to": hw - 1, "reason": "连续 2 个同时跑的明显变慢"}],
-                               "fails": {f"{hw:g}": 1}}}
+        self.real_hardware = self.d.heavy_hardware()
+        self.d.heavy_hardware = lambda: (4.0, "性能核数")
         self.heavy.mkdir(parents=True)
-        (self.heavy / "history.json").write_text(json.dumps(old))
-        self.assertEqual(self.d.heavy_capacity(), (hw, "测试硬件"))
-        status = self.drover("heavy", "--status").stdout
-        self.assertIn(f"容量 {hw:g} 核（", status)
-        self.assertNotIn("按实测校准过", status)
-        self.assertIn("还没有样本", status)
-        b = {"id": "x", "state": "running", "started_at": 1795046300.0, "reserve": 2.0}
-        doc = self.add("s", 14.2, 1795046333, [b], cmd=shape.replace("<1 个文件>", "test_board.py"))
-        self.assertEqual((doc["calibration"], self.d.heavy_capacity(doc)), ({}, (hw, "测试硬件")))
-        self.assertNotIn("solo", doc["keys"]["s"])  # 旧的形状级基准随条目重写消失
-        current = dict(old["calibration"], version=self.d.HEAVY_CAL_VERSION)  # 对照：本版本的状态照用
-        (self.heavy / "history.json").write_text(json.dumps(dict(old, calibration=current)))
-        self.assertEqual(self.d.heavy_capacity()[0], hw - 1)
+        (self.heavy / "history.json").write_text(json.dumps(self.OLD_HISTORY))
 
-    def test_fixed_capacity_not_calibrated(self) -> None:
-        """config 写了 heavy_cpu_capacity：照样记实测，但不校准、容量就是它"""
+    def test_hardware_capacity_ignores_old_calibration(self) -> None:
+        """不写 config：容量就是硬件值，旧版校准降到的 1 核不起作用"""
+        self.assertEqual(self.d.heavy_capacity(), (4.0, "性能核数"))
+
+    def test_config_capacity(self) -> None:
+        """config 写了 heavy_cpu_capacity 就用它，不看硬件值"""
         self.set_config(heavy_cpu_capacity=6)
         self.d = self.load_drover()
-        self.d.HEAVY_DIR.mkdir(parents=True)
-        self.add("a", 10, 100)
-        self.add("a", 10, 150)
-        doc = self.add("a", 30, 200, [{"id": "b", "state": "running", "started_at": 170.0, "reserve": 3.0}])
-        self.assertEqual(doc["calibration"], {})
-        self.assertEqual(self.d.heavy_capacity(doc), (6.0, "config 的 heavy_cpu_capacity，固定、不校准"))
+        self.d.heavy_hardware = lambda: (4.0, "性能核数")
+        self.assertEqual(self.d.heavy_capacity(), (6.0, "config 的 heavy_cpu_capacity，固定"))
 
-    def test_killed_and_timed_out_not_recorded(self) -> None:
-        """被信号杀掉、超时的不记实测（也就不会成为样本或基准）"""
-        self.drover("heavy", "--", sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)", rc=None)
-        res = self.d.heavy_run([sys.executable, "-c", "import time; time.sleep(5)"], str(self.tmp), timeout=0.3)
-        self.assertTrue(res["timed_out"])
-        self.assertEqual(self.d.heavy_doc()["keys"], {})
+    def test_history_keeps_only_measurements(self) -> None:
+        """读旧版的 history.json 不出错、旧的实测照用；跑完一条命令写回的只有 keys、exact 两张表，每次实测只记时间、墙钟、
+        CPU 时间、内存峰值、退出码；旧的 calibration、recent 和 exact 条目里的 solo 都丢掉"""
+        demand = self.d.heavy_demand(self.d.heavy_doc(), {"key": "a", "family": "a", "exact_key": "r|a"}, 4.0)
+        self.assertEqual(demand["source"], "这条命令实测 1 次")
+        t = {"id": "a", "key": "a", "family": "a", "shape": "a", "repo": "r", "reserve": 1.0, "small": False,
+             "exact": "a", "exact_key": "r|a"}
+        self.d.heavy_history_add(t, {"seconds": 60.0, "cpu_seconds": 60.0, "mem_mb": 1, "exit_code": 0}, now=200)
+        data = json.loads((self.heavy / "history.json").read_text())
+        self.assertEqual(sorted(data), ["exact", "keys"])
+        self.assertEqual(sorted(data["exact"]["r|a"]), ["command", "last", "repo", "runs"])
+        for table in ("keys", "exact"):
+            (entry,) = data[table].values()
+            self.assertEqual([r["wall"] for r in entry["runs"]], [30.0, 60.0])
+            self.assertEqual(sorted(entry["runs"][-1]), ["at", "cpu", "exit", "mem_mb", "wall"])
 
-    def test_status_shows_calibration(self) -> None:
-        """--status：硬件值、现在用的值、最近一次调整和依据、最近的样本（完整命令、负载、变慢倍数、基准次数和中位数）"""
-        hw = self.real_hardware
-        if hw < 2:
-            self.skipTest("本机硬件值不到 2 核，造不出调小一核的校准状态")
-        sample = {"at": time.time(), "repo": "app", "command": "bunx vitest run src/a.test.ts", "slowdown": 2.1,
-                  "load": 3.5, "base": 10.0, "base_runs": 3, "verdict": "slow", "capacity": hw}
-        cal = {"version": self.d.HEAVY_CAL_VERSION, "hardware": hw, "capacity": hw - 1, "streak": [], "samples": [sample],
-               "changes": [{"at": time.time(), "from": hw, "to": hw - 1, "reason": "连续 2 个同时跑的明显变慢"}]}
-        self.heavy.mkdir(parents=True)
-        (self.heavy / "history.json").write_text(json.dumps({"keys": {}, "recent": [], "calibration": cal}))
+    def test_status_without_calibration(self) -> None:
+        """--status（真进程，硬件值是本机的）：第一行是"容量 N 核（硬件值的来由）"，旧版校准的 1 核不起作用，没有"容量校准"
+        那几行；放行上限的倍数固定是 1.2，config 里旧的 heavy_calib_fast 不再认"""
+        hw, hw_from = self.real_hardware
+        calibration = dict(self.OLD_HISTORY["calibration"], hardware=hw)
+        (self.heavy / "history.json").write_text(json.dumps(dict(self.OLD_HISTORY, calibration=calibration)))
+        self.set_config(heavy_calib_fast=2.0)
         status = self.drover("heavy", "--status").stdout
-        self.assertIn(f"容量 {hw - 1:g} 核（按实测校准过", status)
-        self.assertIn(f"容量校准：硬件值 {hw:g} 核", status)
-        self.assertIn(f"现在用 {hw - 1:g} 核", status)
-        self.assertIn(f"从 {hw:g} 到 {hw - 1:g} 核，连续 2 个同时跑的明显变慢", status)
-        self.assertIn("app: bunx vitest run src/a.test.ts  负载 3.5 核，变慢 2.1 倍（单独跑 3 次中位 10.0 秒） → 明显变慢",
-                      status)
+        self.assertIn(f"容量 {hw:g} 核（{hw_from}）", status.splitlines()[0])
+        self.assertNotIn("校准", status)
+        self.assertIn(f"放行：heavy 占用 + 需求 ≤ 容量 × 1.2 = {hw * 1.2:g} 核", status)
 
 
 class WorkerSetupTests(SchedTestCase):
