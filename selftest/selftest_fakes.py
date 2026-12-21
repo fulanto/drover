@@ -68,9 +68,11 @@
     agent_prompt_stalled、状态不变，之后 agent send-keys <名> enter 才把它提交（记进 prompts、变 working）；
     tab create 见上面的 tab
   - 其他子命令一律报错退出（误用一眼能看出来）
-假测试工具：按调用名（vitest / tsc / eslint / pytest）打印对应格式的输出，失败条目读当前目录的 fake-<工具>.json，
+假测试工具：按调用名（vitest / tsc / eslint / pytest / vite）打印对应格式的输出，失败条目读当前目录的 fake-<工具>.json，
 调用（工具名、参数、cwd）记进 tool-calls.log。vitest / pytest / eslint 的参数里带文件时只报这些文件里的失败
-（基线子集、vitest 的单独重跑）。tsc 不看参数。
+（基线子集、vitest 的单独重跑）。tsc 不看参数。vite（vite build）打构建输出，退出码取 spec 的 exit。
+vitest related <文件…>：spec["related"] 是 {源文件: [测试文件]}（假的导入图），点名的测试文件直接算上，按选中的测试文件跑；
+一个都没选中时打 "No test files found"、退出码 0（related 默认 passWithNoTests）。
 spec 里有 output 时原样回放（真实工具的输出样例），退出码取 exit（默认 0）；带 sleep 的先睡这么多秒，再重读一次 spec
 （真工具边跑边读文件：跑的过程中目录被删了就读不到、报错退出）。
 vitest 的失败条目：{file, test, kind, flaky?, errors?}。kind 见 VITEST_KINDS（assert / timeout / suite / file / file-timeout）；
@@ -616,6 +618,13 @@ def vitest():
     """照 vitest 4.1.7 在 AI agent 里跑时的结构打印（见 selftest_vitest_samples.py）：只列失败的文件；"Failed Suites N" 一节在前、"Failed Tests N" 一节
     在后，每个 error 一行 FAIL、一段报错、一条分隔线 [i/总 error 数]（一条失败带 errors: 2 就是同名的两行 FAIL）；最后是汇总行。"""
     picked = [a for a in args if TEST_FILE_RE.search(a)]
+    if args[:1] == ["related"]:  # vitest related <源文件或测试文件…>：按 spec["related"]（源文件 → 测试文件）当导入图选测试
+        targets = [os.path.relpath(a) if os.path.isabs(a) else a for a in args[1:] if not a.startswith("-")]
+        picked = sorted({t for t in targets if TEST_FILE_RE.search(t)}
+                        | {test for t in targets for test in spec.get("related", {}).get(t, [])})
+        if not picked:  # related 默认 passWithNoTests：一个都没选中时退出码 0（vitest 4.1.7 的输出）
+            print(" RUN  v4.1.7 %s\n\nNo test files found, exiting with code 0\n" % os.getcwd())
+            return 0
     if picked and spec.get("rerun_no_tests"):  # 点名的文件一个都没匹配上，命令又带 passWithNoTests（vitest 4.1.11 的样子）
         print(" RUN  v4.1.11 %s\n\nNo test files found, exiting with code 0\n" % os.getcwd())
         return 0
@@ -733,7 +742,13 @@ def eslint():
     return 1 if errors else 0
 
 
-sys.exit({"vitest": vitest, "pytest": pytest, "tsc": tsc, "eslint": eslint}[TOOL]())
+def vite():
+    """vite build：打两行构建输出，退出码取 spec 的 exit（默认 0）。"""
+    print("vite v6.0.0 building for production...\n✓ built in 12ms")
+    return spec.get("exit", 0)
+
+
+sys.exit({"vitest": vitest, "pytest": pytest, "tsc": tsc, "eslint": eslint, "vite": vite}[TOOL]())
 '''
 
 # 假 ssh（按需装，见 install_ssh）：同目录 fake-ssh.json 的 fail 还大于 0 时，打一行 message（ssh 的报错原文）、退出 255，
@@ -831,7 +846,7 @@ elif args[:2] == ["pip", "freeze"]:
     print("requests==2.31.0\npytest==8.0.0\n-e file://%s" % Path(opt("--python")).parents[2])
 '''
 PKG_TOOLS = ("pnpm", "npm", "uv")
-TOOLS = ("vitest", "tsc", "eslint", "pytest")
+TOOLS = ("vitest", "tsc", "eslint", "pytest", "vite")
 _shared: dict = {}  # 脚本内容 -> 这个进程里写好的那一份
 _shared_dir: Optional[Path] = None  # 放这些脚本的进程级临时目录，第一次用时建、进程退出时删
 

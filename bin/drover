@@ -9893,16 +9893,17 @@ def stopped_early(argv: list, output: str) -> Optional[str]:
     return None
 
 
-def failure_files(parser: str, output: str, current: Counter, wt: str) -> Optional[list]:
-    """当前失败条目所在的文件（相对 worktree，排序去重），基线只重跑这些。tsc 没法按文件拆（类型错误跨文件），返回 None；
-    有任何一条映射不到 worktree 里的文件（路径相对别的 root、在 worktree 外、vitest 的未处理错误）也返回 None：基线照整条
-    命令跑。"""
+def failure_files(parser: str, output: str, current: Counter, wt: str, keys=None) -> Optional[list]:
+    """当前失败条目（给了 keys 只看这几条，比如和基线比新增的）所在的文件（相对 worktree，排序去重），基线只重跑这些。tsc
+    没法按文件拆（类型错误跨文件），返回 None；有任何一条映射不到 worktree 里的文件（路径相对别的 root、在 worktree 外、
+    vitest 的未处理错误）也返回 None：基线照整条命令跑。"""
+    wanted = current if keys is None else keys
     if parser == "vitest":
-        paths = [path for _, path in vitest_failure_entries(ANSI_RE.sub("", output), wt)]
+        paths = [path for key, path in vitest_failure_entries(ANSI_RE.sub("", output), wt) if key in wanted]
     elif parser == "pytest":
-        paths = [key.split("::", 1)[0] for key in current]  # node id 的文件部分；收集失败的 ERROR 行只有文件
+        paths = [key.split("::", 1)[0] for key in wanted]  # node id 的文件部分；收集失败的 ERROR 行只有文件
     elif parser == "eslint":
-        paths = [key.rsplit(" ", 1)[0] for key in current]  # "文件 规则"，规则名里没有空格
+        paths = [key.rsplit(" ", 1)[0] for key in wanted]  # "文件 规则"，规则名里没有空格
     else:
         return None
     if not paths or any(p is None or os.path.isabs(p) or p.split("/")[0] == ".." or not os.path.isfile(os.path.join(wt, p))
@@ -9911,9 +9912,9 @@ def failure_files(parser: str, output: str, current: Counter, wt: str) -> Option
     return sorted(set(paths))
 
 
-def strip_positionals(rest: list, bool_long: set, value_short: set) -> list:
-    """去掉位置参数，保留选项和选项的值（规则见 PYTEST_BOOL_FLAGS 上面的注释）。"""
-    kept, expects_value = [], False
+def split_positionals(rest: list, bool_long: set, value_short: set) -> tuple[list, list]:
+    """(选项和选项的值, 位置参数)，规则见 PYTEST_BOOL_FLAGS 上面的注释。"""
+    kept, positionals, expects_value = [], [], False
     for token in rest:
         if expects_value:
             kept.append(token)
@@ -9924,8 +9925,14 @@ def strip_positionals(rest: list, bool_long: set, value_short: set) -> list:
         elif token.startswith("-") and len(token) > 1:
             kept.append(token)
             expects_value = token in value_short  # -kfoo、-ra、-vx 这类值连写或开关合写的，后面不再跟值
-        # 其余是位置参数（目录、文件），去掉
-    return kept
+        else:
+            positionals.append(token)  # 目录、文件
+    return kept, positionals
+
+
+def strip_positionals(rest: list, bool_long: set, value_short: set) -> list:
+    """去掉位置参数，保留选项和选项的值。"""
+    return split_positionals(rest, bool_long, value_short)[0]
 
 
 def baseline_subset_argv(parser: str, argv: list, files: list) -> Optional[list]:
@@ -10110,6 +10117,7 @@ def compare_with_baseline(entry: dict, argv: list, output: str, wt: str, base: s
     info["new_failures"] = new[:30]
     info["fixed"] = fixed[:30]
     entry["baseline"] = info
+    note_failed_files(entry, failure_files(parser, output, current, wt, keys=new) if new else None)
     if not new:
         entry["ok"] = True
         note = (f"失败 {sum(current.values())} 条，全部是基线 {base_data['base'][:12]} 上本来就有的，没有新增"
@@ -10209,16 +10217,29 @@ def vitest_isolated_rerun(entry: dict, argv: list, output: str, wt: str, *, lock
 def judge_failed_run(entry: dict, argv: list, output: str, wt: str, command: str, timeout: float, *, lock: bool,
                      baseline: Optional[str]) -> None:
     """命令失败之后的判定，带不带 baseline 都走这一处：vitest 先单独重跑失败的文件（vitest_isolated_rerun）；带 baseline、
-    重跑之后还没判通过的，再拿当前侧的结果（单独重跑那次的，没有就是整条命令那次的）和基线比。"""
+    重跑之后还没判通过的，再拿当前侧的结果（单独重跑那次的，没有就是整条命令那次的）和基线比。最后还没通过、失败条目
+    完整的，失败所在的文件记进 failed_files（带 baseline 的只记新增失败所在的；集成检查再跑时把它们补进补跑的范围）。"""
     rerun_output = vitest_isolated_rerun(entry, argv, output, wt, lock=lock, timeout=timeout)
-    if not baseline or entry["ok"]:
+    current = output if rerun_output is None else rerun_output
+    if entry["ok"]:
+        return
+    if not baseline:
+        parser, failures = parse_failures(argv, current, wt)
+        if not incomplete_failures(argv, current, parser, failures):
+            note_failed_files(entry, failure_files(parser, current, failures, wt))
         return
     entry["compare_baseline"] = True
     try:
-        compare_with_baseline(entry, argv, output if rerun_output is None else rerun_output, wt, baseline, command,
-                              timeout, lock=lock, isolated=rerun_output is not None)
+        compare_with_baseline(entry, argv, current, wt, baseline, command, timeout, lock=lock,
+                              isolated=rerun_output is not None)
     except DroverError as exc:
         entry["baseline"] = {"error": f"跑基线失败：{exc.message}", **exc.extra}
+
+
+def note_failed_files(entry: dict, files: Optional[list]) -> None:
+    """没通过的 verify 记下失败所在的文件（拿不全是 None，不记：集成检查再跑时就照原样跑全量）。"""
+    if files and not entry["ok"]:
+        entry["failed_files"] = files
 
 
 def run_verify(wt: str, command: str, timeout: float, *, lock: bool = True, baseline: Optional[str] = None) -> dict:
@@ -10454,15 +10475,366 @@ def duplicates_check(wt: str, changed: Optional[dict], lock: bool) -> dict:
     return out
 
 
-def verify_with_duplicates(wt: str, jobs: list, a: argparse.Namespace, changed: Optional[dict]) -> tuple:
-    """(验证命令的结果, dryer 的结果)。集成检查时 dryer 和验证命令同时交给 heavy 调度（扫全仓要一阵子，大仓库单核 85 秒）；
-    改动行在这之前就算好了。条目验收不跑 dryer，第二项是 None。"""
+def verify_with_duplicates(wt: str, jobs: list, a: argparse.Namespace, changed: Optional[dict],
+                           scope: Optional[dict]) -> tuple:
+    """(验证命令的结果, dryer 的结果, 补跑计划)。条目验收照传入的命令跑、不跑 dryer，后两项是 None。集成检查有集成状态时按
+    补跑计划跑（recheck_plan；没有集成状态的照原样跑，计划是 None）；dryer 能沿用就沿用（duplicates_reuse），否则和验证命令
+    同时交给 heavy 调度（扫全仓要一阵子）；改动行在这之前就算好了。"""
+    lock = not a.no_lock
     if not a.integration:
-        return run_verifies(wt, jobs, a.verify_timeout, lock=not a.no_lock, serial=a.serial), None
+        return run_verifies(wt, jobs, a.verify_timeout, lock=lock, serial=a.serial), None, None
+    ctx = recheck_context(wt, scope, a.full) if scope else None
+    plan = recheck_plan(ctx, jobs) if ctx else None
+
+    def verify() -> list:
+        return run_planned(wt, plan, a) if plan else run_verifies(wt, jobs, a.verify_timeout, lock=lock, serial=a.serial)
+
+    reused = duplicates_reuse(ctx) if ctx and changed is not None else None
+    if reused:
+        return verify(), reused, plan
     with ThreadPoolExecutor(max_workers=1) as pool:
-        dup = pool.submit(duplicates_check, wt, changed, not a.no_lock)
-        verify = run_verifies(wt, jobs, a.verify_timeout, lock=not a.no_lock, serial=a.serial)
-    return verify, dup.result()
+        dup = pool.submit(duplicates_check, wt, changed, lock)
+        result = verify()
+    return result, dup.result(), plan
+
+
+# ---------------------------------------------------------------- accept --integration：每条检查记下结果，再跑时按上一遍全量补跑
+
+# 用户定的规则（2026-12-21）：全量测试、构建、查重只在第一遍整体检查、以及依赖 / 配置 / 测试初始化文件变了时跑；之后不论改格式、
+# 修一处、上游进了新提交还是重新合并，都只按"这条命令上一遍全量之后改了哪些文件"补跑：全量 vitest 换成只跑受这些文件影响的
+# 测试（vitest related），eslint 只查这些文件，构建沿用，tsc 和认不出的命令照原样跑；只改文档的都不跑；一条没过不作废别的条已经
+# 拿到的结果，上一遍全量没过的，把它失败所在的文件补进补跑的范围。每次 accept --integration 把每条的结果记进
+# <slug>/checks-<仓库>@<目标>.jsonl（试集成和正式集成共用一份），编排者每次照传同一份完整的 --verify / --verify-baseline，
+# 全量、补跑还是沿用由这里定；--full 这一遍全部照原样跑。推送关卡不变：只认"这棵树有一遍通过的检查"。
+RECHECK_FULL, RECHECK_PARTIAL, RECHECK_REUSE = "全量", "补跑", "沿用"
+# 改了就照原样全量跑的：依赖（DEPS_FILE_RE）之外，决定测试 / 构建 / lint 怎么跑的配置和测试初始化文件（vitest 4.1.7 自己也把
+# package.json、vite / vitest 配置、setupFiles 当成要跑整套的改动：forceRerunTriggers）。认多了只是多跑一遍全量；被 git 忽略的
+# （.env、node_modules）不在树里，改了看不到。
+RECHECK_CONFIG_RE = re.compile(
+    r"(?i)(^|/)(tsconfig[^/]*\.json|jsconfig[^/]*\.json|[^/]+\.config\.(?:[cm]?[jt]s|json)|vitest\.workspace\.[^/]+"
+    r"|\.eslintrc[^/]*|\.eslintignore|\.prettierrc[^/]*|\.babelrc[^/]*|\.browserslistrc|bunfig\.toml|\.env[^/]*"
+    r"|conftest\.py|pytest\.ini|pyproject\.toml|tox\.ini"
+    r"|setup(?:tests?)?(?:[-_.][^/]*)?\.[cm]?[jt]sx?|[^/]*[-_.]setup\.[cm]?[jt]sx?|global-?setup[^/]*\.[cm]?[jt]sx?)$")
+RECHECK_LINT_EXTS = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".vue", ".svelte")
+VITEST_FILTER_FLAGS = ("-t", "--testNamePattern", "--changed", "--related", "--shard")  # 带了就不是全量，照原样跑
+# vitest related 只沿导入图找测试（vitest 4.1.7 的 getTestDependencies 只走 vite 转换结果里的 import），用 fs 读文件的测试
+# 不会被选中（用户定的：只按导入图补跑，不加词表）。
+RELATED_NOTE = ("补跑按导入图选测试（vitest related）：直接读文件的测试（源码守卫、fixture、迁移、快照这类）这次没跑，"
+                "第一遍全量跑过；怀疑漏了就加 --full 照原样跑")
+RECHECK_UNKNOWN = "照原样跑：认不出补跑方式"
+# 提示编排者怎么跑整体检查（integrate / trial / push 的 next、推送关卡拒绝时）：每次照传同一份完整的命令
+RECHECK_HINT = ("--verify 每次照传同一份完整的（全量测试、tsc、build 等，写直接调用的 bunx vitest run / bunx eslint …才能"
+                "自动补跑），全量、补跑还是沿用由 drover 按检查记录定；怀疑补跑漏了加 --full")
+
+
+def checks_file(state_file: Path) -> Optional[Path]:
+    """集成状态（integrate-*.json 或 trial-*.json）对应的检查记录 <slug>/checks-<仓库>@<目标>.jsonl：按任务 + 仓库 + 目标分支，
+    试集成和正式集成是同一份。状态里没记仓库或目标（太旧）返回 None。"""
+    state = read_json_dict(state_file)
+    if not (state.get("repo") and state.get("upstream")):
+        return None
+    return state_file.parent / f"checks-{state_key(state['repo'], state['upstream'])}.jsonl"
+
+
+def integration_scope(wt: str, trial: Optional[dict], status_lines: list) -> Optional[dict]:
+    """accept --integration 检查的是哪棵树、结论记到哪：{state_file, checks_file, where, tree, clean}。试集成是 trial_scope 在
+    验证之前取的工作区整体状态的树（它不提交，叠完、没有冲突就算干净）；正式集成是 HEAD 的树，有没提交的改动时不干净（这一遍
+    照原样跑、照记，不当之后补跑的依据，push 也不认）。没有集成状态（不是 integrate 建的）返回 None：结论记不下，也不补跑。"""
+    if trial:
+        path, where, tree, clean = trial["state_file"], "trial", trial["tree"], True
+    else:
+        path = find_integrate_state(wt, None)
+        if not path:
+            return None
+        where, tree, clean = "integrate", git_out(wt, "rev-parse", "HEAD^{tree}"), not status_lines
+    return {"state_file": path, "checks_file": checks_file(path), "where": where, "tree": tree, "clean": clean}
+
+
+def tree_changes(wt: str, old: str, new: str) -> Optional[list]:
+    """old → new 两棵树之间改了的文件 [(状态 A/M/D/T, 路径)]（不认改名：改名是一删一增）；old 在 git 里读不到返回 None。
+    试集成的树是没有引用的散对象，git gc 按 gc.pruneExpire（默认两周）才清，试集成和集成 worktree 共用源仓库的对象库。"""
+    if old == new:
+        return []
+    if git(wt, "cat-file", "-e", f"{old}^{{tree}}").returncode != 0:
+        return None
+    d = git(wt, "-c", "core.quotePath=false", "diff", "--no-renames", "--name-status", "-z", old, new)
+    if d.returncode != 0:
+        return None
+    parts = d.stdout.split("\0")
+    return [(status[:1], path) for status, path in zip(parts[0::2], parts[1::2]) if status]
+
+
+def change_scope(changes: list) -> dict:
+    """改动 → {changed: 改了几个文件, files: 还在的非文档文件, full: 要照原样全量跑的原因（依赖 / 配置 / 测试初始化文件变了、
+    删除或改名了非文档文件）或 None}。文档按 DOC_FILE_RE，和推送关卡的"只差文档"是同一条。"""
+    code = [(status, path) for status, path in changes if not DOC_FILE_RE.search(path)]
+    config = [path for _, path in code if DEPS_FILE_RE.search(path) or RECHECK_CONFIG_RE.search(path)]
+    gone = [path for status, path in code if status == "D"]
+    reasons = ([f"依赖 / 配置 / 测试初始化文件变了：{'、'.join(config[:8])}"] if config else []) + \
+        ([f"删除或改名了文件：{'、'.join(gone[:8])}"] if gone else [])
+    return {"changed": len(changes), "files": [path for status, path in code if status != "D"],
+            "full": "；".join(reasons) or None}
+
+
+def recheck_key(command: str, base: Optional[str]) -> str:
+    """一条 verify 在检查记录里的键：规范化的命令，--verify-baseline 的前面加 "baseline "（同一条命令两边各算一条）。"""
+    return ("baseline " if base else "") + command_key(command)
+
+
+def recheck_context(wt: str, scope: dict, full: bool) -> Optional[dict]:
+    """补跑要用的：之前干净的那几遍记录、按依据树算改动（同一棵树只算一次）、这一遍是不是全部照原样跑（forced 是原因：
+    --full，或者正式集成有没提交的改动）。检查记录的路径定不了（状态太旧）返回 None：照原样跑、不记。"""
+    if not scope["checks_file"]:
+        return None
+    cache: dict = {}
+
+    def changes_for(tree: str) -> Optional[dict]:
+        if tree not in cache:
+            rows = tree_changes(wt, tree, scope["tree"])
+            cache[tree] = None if rows is None else change_scope(rows)
+        return cache[tree]
+
+    forced = "--full：这一遍全部照原样跑" if full else (
+        None if scope["clean"] else "有没提交的改动：照原样跑（这一遍不当之后补跑的依据）")
+    return {"wt": wt, "history": [r for r in read_jsonl(scope["checks_file"]) if r.get("clean")],
+            "changes_for": changes_for, "forced": forced}
+
+
+def anchor_info(line: dict) -> dict:
+    """依据的那一遍：树、提交（试集成没有：它检查的不是提交）、时间、存档。"""
+    return {"tree": line.get("tree"), "head": line.get("head"), "at": line.get("at"), "saved_to": line.get("saved_to")}
+
+
+def recheck_anchors(history: list) -> dict:
+    """每条命令（recheck_key）的依据：{键: {"full": 最近一次全量跑的 (那一行, 那条的结果)（过没过都算）, "latest": 那之后最近
+    一次补跑或沿用的 (那一行, 那条的结果) 或 None}}。"""
+    found: dict = {}
+    for line in history:
+        for c in line.get("commands") or []:
+            if not c.get("key"):
+                continue
+            if c.get("mode") == RECHECK_FULL:
+                found[c["key"]] = {"full": (line, c), "latest": None}
+            elif c["key"] in found:
+                found[c["key"]]["latest"] = (line, c)
+    return found
+
+
+def recheck_plan(ctx: dict, jobs: list) -> list:
+    """每条 verify（[(命令, 基线或 None)]，accept_jobs 的结果）这一遍怎么跑，见 plan_command。"""
+    anchors = recheck_anchors(ctx["history"])
+    return [plan_command(ctx, cmd, base, anchors.get(recheck_key(cmd, base))) for cmd, base in jobs]
+
+
+def plan_command(ctx: dict, command: str, base: Optional[str], found: Optional[dict]) -> dict:
+    """一条 verify 这一遍怎么跑：{command, base, key, mode, run（实际执行的命令，沿用是 None）, reason, anchor?（依据的全量那一遍）,
+    rechecked?（沿用的补跑那一遍）, changed_files?, kind?, note?}。照原样全量跑：--full 或不干净、没有全量跑过的记录、上一遍全量
+    没过又拿不全失败清单、依据那棵树读不到、依赖 / 配置 / 测试初始化文件变了、删除或改名了文件。只改了文档（或树没变）、上一遍
+    全量通过的沿用；全量之后最近一次补跑（或沿用）通过、那之后只改了文档的也沿用。其余按命令种类定（partial_run）。"""
+    plan = {"command": command, "base": base, "key": recheck_key(command, base), "mode": RECHECK_FULL, "run": command}
+    why = ctx["forced"] or (None if found else "这条命令还没有全量跑过的记录（第一遍）")
+    if why:
+        return {**plan, "reason": why}
+    line, last = found["full"]
+    plan.update(anchor=anchor_info(line), anchor_ok=bool(last.get("ok")))
+    if not last.get("ok") and not last.get("failed_files"):
+        return {**plan, "reason": f"上一遍全量（{line.get('at')}）没过，失败清单拿不全（解析对不上、提前停、超时或没解析出"
+                                  "失败条目）"}
+    scope = ctx["changes_for"](line["tree"])
+    if scope is None:
+        return {**plan, "reason": f"依据那棵树 {str(line.get('tree'))[:9]} 在 git 里读不到了"}
+    plan["changed_files"] = scope["changed"]
+    if scope["full"]:
+        return {**plan, "reason": scope["full"]}
+    if not scope["files"] and last.get("ok"):
+        return {**plan, "mode": RECHECK_REUSE, "run": None,
+                "reason": "只改了文档" if scope["changed"] else "和上一遍全量检查的是同一棵树"}
+    reuse = reuse_recheck(ctx, found["latest"])
+    if reuse:
+        return {**plan, **reuse}
+    return {**plan, **partial_run(ctx["wt"], command, scope["files"], last)}
+
+
+def reuse_recheck(ctx: dict, latest: Optional[tuple]) -> Optional[dict]:
+    """全量之后最近一次补跑（或沿用补跑）通过、那之后只改了文档（或树没变）：沿用它，rechecked 是真补跑的那一遍。"""
+    if not latest or not latest[1].get("ok"):
+        return None
+    line, c = latest
+    rechecked = {k: line.get(k) for k in ("tree", "head", "at")} if c.get("mode") == RECHECK_PARTIAL else c.get("rechecked")
+    scope = ctx["changes_for"](line["tree"])
+    if not rechecked or scope is None or scope["full"] or scope["files"]:
+        return None
+    return {"mode": RECHECK_REUSE, "run": None, "rechecked": rechecked,
+            "reason": f"上一遍补跑（{rechecked.get('at')}）通过，" + ("之后只改了文档" if scope["changed"] else "树没变"),
+            **({"note": c["note"]} if c.get("note") else {})}
+
+
+def partial_run(wt: str, command: str, files: list, last: dict) -> dict:
+    """依据之后改了 files（还在的非文档文件）时按命令种类定：全量 vitest 换成同一启动方式的 vitest related（加上上一遍全量失败
+    所在的测试文件）；eslint 见 eslint_run；构建沿用（上一遍没过的照原样跑）；tsc 和认不出的照原样跑。"""
+    failed = last.get("failed_files") or []
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        argv = []
+    idx = vitest_full_at(argv)
+    if idx is not None:
+        # 给绝对路径：vitest related 按它的 root 解析传入的路径（vitest 4.1.7 coverage.DM_a_rWm.js:408），配置里另设了 root
+        # 时相对路径对不上、一个都选不中
+        targets = [str(Path(wt) / f) for f in files + [f for f in failed if f not in files]]
+        return {"mode": RECHECK_PARTIAL, "run": shlex.join(vitest_related_argv(argv, idx, targets)), "kind": "vitest",
+                "reason": f"只跑受改动的 {len(files)} 个文件影响的测试"
+                          + (f"，加上上一遍全量失败的 {len(failed)} 个测试文件" if failed else ""),
+                "note": RELATED_NOTE}
+    if any(Path(t).name == "eslint" for t in argv):
+        return eslint_run(wt, command, argv, files, last)
+    if is_build(argv):
+        return {"mode": RECHECK_REUSE, "run": None, "reason": "构建只在第一遍和依赖 / 配置变了时跑"} if last.get("ok") \
+            else {"reason": "上一遍全量构建没过：照原样跑"}
+    if any(Path(t).name == "tsc" for t in argv):
+        return {"reason": "tsc 照原样跑：类型检查看整个项目"}
+    return {"reason": RECHECK_UNKNOWN}
+
+
+def vitest_full_at(argv: list) -> Optional[int]:
+    """全量 vitest（vitest run / vitest --run，不点名文件或目录、不带 -t / --changed / --shard 这类筛选）里 vitest 那一项的位置，
+    不是返回 None。启动方式不管（bunx / npx / pnpm exec / node_modules/.bin/vitest）；包脚本（bun run test）看不到里面是什么，
+    认不出。选项带不带值按 VITEST_BOOL_FLAGS（同 vitest_rerun_argv）。"""
+    idx = next((i for i, t in enumerate(argv) if Path(t).name == "vitest"), None)
+    if idx is None:
+        return None
+    rest = argv[idx + 1:]
+    if rest[:1] == ["run"]:
+        rest = rest[1:]
+    elif "--run" not in rest:
+        return None
+    expects_value = False
+    for token in rest:
+        if expects_value:
+            expects_value = False
+        elif not token.startswith("-") or any(token == f or token.startswith(f + "=") for f in VITEST_FILTER_FLAGS):
+            return None  # 点名了文件 / 目录、related / watch 这类子命令，或者带了筛选
+        else:
+            expects_value = "=" not in token and token not in VITEST_BOOL_FLAGS and not token.startswith("--no-")
+    return idx
+
+
+def vitest_related_argv(argv: list, idx: int, files: list) -> list:
+    """全量 vitest 换成同一启动方式、同样选项的 vitest related --run <files>（related 默认 passWithNoTests：一个都没选中时
+    退出码 0、什么都不跑，见 planned_result）。"""
+    rest = argv[idx + 1:]
+    if rest[:1] == ["run"]:
+        rest = rest[1:]
+    return argv[:idx + 1] + ["related", "--run", *[t for t in rest if t != "--run"], *files]
+
+
+def eslint_run(wt: str, command: str, argv: list, files: list, last: dict) -> dict:
+    """eslint 补跑：只查 eslint_targets 选出的文件（选项照原命令，位置参数换掉，同基线子集的拼法）；一个都没有、上一遍全量
+    通过的沿用；范围认不出（通配符）的照原样跑。"""
+    idx = next(i for i, t in enumerate(argv) if Path(t).name == "eslint")
+    targets = eslint_targets(wt, argv[idx + 1:], files, last.get("failed_files") or [])
+    if targets is None:
+        return {"reason": "照原样跑：认不出 eslint 的检查范围（带通配符）"}
+    if not targets:
+        return {"mode": RECHECK_REUSE, "run": None, "reason": "改动的文件都不在 eslint 的检查范围里"} if last.get("ok") \
+            else {"reason": "上一遍全量报错的文件都不在了：照原样跑"}
+    return {"mode": RECHECK_PARTIAL, "run": shlex.join(baseline_subset_argv("eslint", argv, targets)),
+            "reason": f"只查 {len(targets)} 个文件：改动的" + ("，加上上一遍全量报错的" if last.get("failed_files") else "")}
+
+
+def eslint_targets(wt: str, rest: list, files: list, failed: list) -> Optional[list]:
+    """eslint 补跑要查的文件：改动的文件里在原命令范围里的（点名的文件；点名目录下的；没点名就是整个仓库）、eslint 认的扩展名
+    （RECHECK_LINT_EXTS，原命令点名的文件不看扩展名），加上上一遍全量报错、还在的文件。原命令范围带通配符认不出，返回 None。"""
+    _, scope = split_positionals(rest, ESLINT_BOOL_FLAGS, ESLINT_VALUE_SHORT)
+    if any(set(p) & set("*?[{") for p in scope):
+        return None
+    roots = {os.path.normpath(os.path.relpath(p, wt) if os.path.isabs(p) else p) for p in scope}
+
+    def wanted(path: str) -> bool:
+        inside = not roots or "." in roots or any(path == r or path.startswith(r + "/") for r in roots)
+        return inside and (path.endswith(RECHECK_LINT_EXTS) or path in roots)
+
+    return sorted({f for f in files if wanted(f)} | {f for f in failed if (Path(wt) / f).is_file()})
+
+
+def is_build(argv: list) -> bool:
+    """构建命令：<bun|npm|pnpm|yarn> run build、pnpm / yarn build、vite build（含 bunx / npx 等启动方式）。"""
+    if not argv:
+        return False
+    runner = Path(argv[0]).name
+    if runner in PACKAGE_RUNNERS and (argv[1:] == ["run", "build"] or (runner in ("pnpm", "yarn") and argv[1:] == ["build"])):
+        return True
+    return any(Path(t).name == "vite" and argv[i + 1:i + 2] == ["build"] for i, t in enumerate(argv))
+
+
+def duplicates_reuse(ctx: dict) -> Optional[dict]:
+    """查重沿用上一遍真跑过的结论（含"测不了：超时"这类）；没有、这一遍全部照原样跑、依据之后依赖 / 配置变了或依据树读不到
+    返回 None，照跑。"""
+    last = next((line for line in reversed(ctx["history"])
+                 if (line.get("duplicates") or {}).get("mode") == RECHECK_FULL), None)
+    if ctx["forced"] or not last:
+        return None
+    scope = ctx["changes_for"](last["tree"])
+    if scope is None or scope["full"]:
+        return None
+    return {**last["duplicates"]["result"],
+            "recheck": {"mode": RECHECK_REUSE, "anchor": anchor_info(last), "reason": "查重只在第一遍和依赖 / 配置变了时跑"}}
+
+
+def run_planned(wt: str, plan: list, a: argparse.Namespace) -> list:
+    """按补跑计划跑：要跑的（实际执行的命令）照常交给 run_verifies，沿用的不跑；结果按计划的顺序。"""
+    todo = [(p["run"], p["base"]) for p in plan if p["run"]]
+    done = iter(run_verifies(wt, todo, a.verify_timeout, lock=not a.no_lock, serial=a.serial))
+    return [planned_result(p, next(done) if p["run"] else None) for p in plan]
+
+
+def planned_result(p: dict, entry: Optional[dict]) -> dict:
+    """计划 + 跑的结果 → 一条 verify 的结果：command 是原命令，recheck 写这一遍怎么跑的（模式、原因、依据、实际执行的命令 ran、
+    改动文件数、说明）。沿用的直接给结论（依据的那一遍通过）。vitest related 一个测试都没选中（导入图里没有受影响的测试）也算
+    沿用，只在这里这么认；条目验收"一个测试都没跑不算通过"不变。"""
+    rc = {k: p[k] for k in ("mode", "reason", "anchor", "rechecked", "changed_files", "note") if p.get(k) is not None}
+    if entry is None:
+        return {"command": p["command"], "ok": True, "exit_code": None, "summary_line": f"沿用：{p['reason']}",
+                "counts": [], "recheck": rc}
+    if p["run"] != p["command"]:
+        rc["ran"] = p["run"]
+    entry.update(command=p["command"], recheck=rc)
+    tests = entry.get("tests") or {}
+    if p.get("kind") == "vitest" and p.get("anchor_ok") and entry.get("exit_code") == 0 and \
+            not tests.get("passed", 0) + tests.get("failed", 0):
+        rc.update(mode=RECHECK_REUSE, reason="导入图里没有受改动影响的测试（vitest related 没跑到测试），沿用上一遍全量的结论")
+        entry.update(ok=True, note="vitest related 没跑到测试：沿用上一遍全量的结论")
+    return entry
+
+
+def pushed_versions(v: dict, this: dict) -> dict:
+    """推送记录里一条检查的全量在哪一版、补跑在哪一版：{command, mode, full: {tree, head, at, saved_to}, recheck: {tree, head,
+    at} 或 None}。this 是这一遍；沿用补跑的，recheck 是真补跑的那一遍。"""
+    rc = v.get("recheck") or {}
+    mode = rc.get("mode", RECHECK_FULL)
+    recheck = {k: this[k] for k in ("tree", "head", "at")} if mode == RECHECK_PARTIAL else rc.get("rechecked")
+    return {"command": v.get("command"), "mode": mode, "full": this if mode == RECHECK_FULL else rc.get("anchor"),
+            "recheck": recheck}
+
+
+def checks_line(scope: dict, result: dict, plan: list, this: dict) -> dict:
+    """检查记录的一行（一次 accept --integration）：哪边、树、提交、base、干不干净、存档，每条命令的键、模式、实际执行的命令、
+    过没过、失败所在的文件（拿得全时）、依据、沿用的补跑、原因、改动文件数，查重的模式和结论。"""
+    commands = []
+    for p, v in zip(plan, result.get("verify") or []):
+        rc = v.get("recheck") or {}
+        c = {"key": p["key"], "command": p["command"], "mode": rc.get("mode"), "ok": bool(v.get("ok"))}
+        c.update({k: rc[k] for k in ("ran", "reason", "anchor", "rechecked", "changed_files", "note") if rc.get(k) is not None})
+        if v.get("failed_files"):
+            c["failed_files"] = v["failed_files"]
+        commands.append(c)
+    line = {**this, "where": scope["where"], "base": result.get("base"), "clean": scope["clean"], "commands": commands}
+    dup = result.get("duplicates")
+    if dup and not dup.get("skipped"):
+        rc = dup.get("recheck") or {}
+        line["duplicates"] = {"mode": rc.get("mode", RECHECK_FULL), "result": {k: v for k, v in dup.items() if k != "recheck"},
+                              **({"anchor": rc["anchor"]} if rc.get("anchor") else {})}
+    return line
 
 
 def cmd_accept(a: argparse.Namespace) -> dict:
@@ -10474,6 +10846,8 @@ def cmd_accept(a: argparse.Namespace) -> dict:
     # 试集成 worktree（不提交）：检查的是工作区整体状态写成的树，在标记新文件、跑验证命令之前取；没叠完、有冲突就不检查
     trial = trial_scope(wt) if a.integration else None
     status_lines = git_out(wt, "status", "--porcelain").splitlines()
+    # 集成检查检查的是哪棵树、结论和每条的结果记到哪（没有集成状态是 None），补跑按它定
+    scope = integration_scope(wt, trial, status_lines) if a.integration else None
     newly_marked = [line[3:] for line in status_lines if line.startswith("?? ")]
     p = git(wt, "add", "-N", ".")
     if p.returncode != 0:
@@ -10527,7 +10901,7 @@ def cmd_accept(a: argparse.Namespace) -> dict:
         "ok": True,
         "worktree_path": wt,
         "base": a.base,
-        # 集成检查全量通过后记下它：之后再跑检查按"比这个提交多了什么"定范围（flow/integrate.md 第 3 步）。
+        # 检查时的提交：集成检查的结论按它和它的树记（之后再跑时补跑哪些按检查记录里上一遍全量的树定，见 recheck_plan）。
         "head": git_out(wt, "rev-parse", "HEAD"),
         "status_porcelain": status_lines,
         "intent_to_add": newly_marked,
@@ -10542,7 +10916,7 @@ def cmd_accept(a: argparse.Namespace) -> dict:
         result["complexity"] = complexity_check(wt, a.base, changed)
     # 最后才重跑验证命令：测试可能生成缓存等文件，不能让它们混进上面的状态和 diff。
     # 任一条失败 ok 仍为 true（脚本本身没出错），由 verify_failed 表示验收不通过。
-    result["verify"], duplicates = verify_with_duplicates(wt, accept_jobs(a, evidence), a, changed)
+    result["verify"], duplicates, plan = verify_with_duplicates(wt, accept_jobs(a, evidence), a, changed, scope)
     if a.integration:
         result["duplicates"] = duplicates
     result["verify_failed"] = any(not v["ok"] for v in result["verify"])
@@ -10554,7 +10928,7 @@ def cmd_accept(a: argparse.Namespace) -> dict:
     result["fingerprint"] = worktree_fingerprint(wt) or None
     save = a.save or (str(STATE_HOME / a.slug / f"accept-{a.name}.json") if a.name else None)
     if a.integration:  # 结论记进集成状态（试集成 worktree 记进试集成状态）：push 按它核对要推的提交检查过没有
-        result["integration_check"] = record_integration_check(wt, result, save, trial)
+        result["integration_check"] = record_integration_check(result, save, scope, plan)
     if save:
         # review 子命令从这里取图谱摘要和验证结果，编排者不必再手抄一遍。
         result["saved_to"] = save_json(save, result)
@@ -10643,6 +11017,24 @@ def brief_verify(v: dict) -> dict:
         out["baseline"] = {k: b[k] for k in ("base", "parser", "cached", "baseline_failures", "current_failures",
                                              "targets", "not_on_base", "new_failures", "fixed", "error")
                            if k in b and b[k] not in (None, [])}
+    if v.get("recheck"):
+        out["recheck"] = brief_recheck(v["recheck"])
+    return out
+
+
+def brief_recheck(rc: dict) -> dict:
+    """集成检查这一条怎么跑的（全量 / 补跑 / 沿用、原因、补跑和沿用依据的全量在哪一版、实际执行的命令、改动文件数、说明）。"""
+    out = {"mode": rc.get("mode"), "reason": rc.get("reason")}
+    anchor = rc.get("anchor")
+    if anchor and rc.get("mode") != RECHECK_FULL:
+        out["full_on"] = f"{str(anchor.get('tree'))[:9]}（{anchor.get('at')}，{anchor.get('saved_to')}）"
+    if rc.get("rechecked"):
+        out["rechecked_on"] = f"{str(rc['rechecked'].get('tree'))[:9]}（{rc['rechecked'].get('at')}）"
+    if rc.get("ran"):
+        out["ran"] = rc["ran"][:200]
+    for key in ("changed_files", "note"):
+        if rc.get(key) is not None:
+            out[key] = rc[key]
     return out
 
 
@@ -10670,7 +11062,8 @@ def brief_duplicates(d: dict) -> dict:
     if not d.get("ok"):
         return d
     return {"ok": True, "threshold": d["threshold"], "candidates": d["candidates"],
-            "pairs": [f"{p['score']} {p['left']} ↔ {p['right']}" for p in d["pairs"]]}
+            "pairs": [f"{p['score']} {p['left']} ↔ {p['right']}" for p in d["pairs"]],
+            **({"recheck": brief_recheck(d["recheck"])} if d.get("recheck") else {})}
 
 
 def accept_brief(result: dict) -> dict:
@@ -10688,6 +11081,9 @@ def accept_brief(result: dict) -> dict:
         "verify": [brief_verify(v) for v in result.get("verify", [])],
         "verify_failed": result.get("verify_failed"),
     }
+    modes = Counter((v.get("recheck") or {}).get("mode") for v in result.get("verify", []) if v.get("recheck"))
+    if modes:  # 集成检查按补跑计划跑的：这一遍几条全量、几条补跑、几条沿用
+        out["recheck"] = " / ".join(f"{m} {modes[m]}" for m in (RECHECK_FULL, RECHECK_PARTIAL, RECHECK_REUSE) if modes[m])
     for key, brief in (("complexity", brief_complexity), ("duplicates", brief_duplicates)):
         if key in result:
             out[key] = brief(result[key])
@@ -11247,15 +11643,20 @@ def conflicted_files(wt: str) -> list:
     return git_out(wt, *DIFF_NO_REFRESH, "diff", "--name-only", "--diff-filter=U").splitlines()
 
 
-def integrate_state_path(slug: str, repo: str, upstream: str, kind: str = "integrate") -> tuple[Path, dict]:
-    """（仓库，目标分支）的集成状态文件和内容：<slug>/integrate-<仓库>@<目标>.json（目标里的 / 换成 ~，分支名里不会有 ~；
-    远端不是 origin 时目标前面带上远端名）。旧版本一个仓库只有一份 integrate-<仓库>.json：里面记的 upstream 是这个目标的就
-    接着用它（不改名）。都没有返回新名字和 {}。kind="trial" 是试集成状态 <slug>/trial-<仓库>@<目标>.json（同样的命名，
-    没有旧名字）。"""
+def state_key(repo: str, upstream: str) -> str:
+    """（仓库，目标分支）在任务目录里的文件名部分 <仓库>@<目标>：目标里的 / 换成 ~（分支名里不会有 ~），远端不是 origin 时目标
+    前面带上远端名。集成状态、试集成状态、检查记录共用。"""
     remote, _, target = upstream.partition("/")
-    name = Path(repo).name
     key = (target if remote == "origin" else f"{remote}~{target}").replace("/", "~")
-    new = STATE_HOME / slug / f"{kind}-{name}@{key}.json"
+    return f"{Path(repo).name}@{key}"
+
+
+def integrate_state_path(slug: str, repo: str, upstream: str, kind: str = "integrate") -> tuple[Path, dict]:
+    """（仓库，目标分支）的集成状态文件和内容：<slug>/integrate-<仓库>@<目标>.json（state_key）。旧版本一个仓库只有一份
+    integrate-<仓库>.json：里面记的 upstream 是这个目标的就接着用它（不改名）。都没有返回新名字和 {}。kind="trial" 是试集成
+    状态 <slug>/trial-<仓库>@<目标>.json（同样的命名，没有旧名字）。"""
+    name = Path(repo).name
+    new = STATE_HOME / slug / f"{kind}-{state_key(repo, upstream)}.json"
     for f in (new, STATE_HOME / slug / f"integrate-{name}.json") if kind == "integrate" else (new,):
         state = read_json_dict(f)
         if state.get("upstream") == upstream and \
@@ -11638,8 +12039,8 @@ def cmd_integrate(a: argparse.Namespace) -> dict:
 def integrate_next(wt: str, base: str, save: Path, versus: Optional[dict]) -> str:
     """integrate 之后做什么：树等于试集成验过的（检查通过）→ 直接 push（认试集成的检查）；只差几个文件 → 先看是不是合并修正；
     否则在集成 worktree 上整体检查。"""
-    check = (f"整体检查（全量测试、tsc、build 等）：drover accept --wt {wt} --base {base} --integration --save {save} --brief "
-             "--verify …（结论记进集成状态，push 只推检查通过的内容）")
+    check = (f"整体检查：drover accept --wt {wt} --base {base} --integration --save {save} --brief --verify …"
+             f"（{RECHECK_HINT}；结论记进集成状态，push 只推检查通过的内容）")
     if not (versus and versus["checked"]):
         return check
     if versus["matches_head"]:
@@ -11968,9 +12369,9 @@ def cmd_trial(a: argparse.Namespace) -> dict:
         "deps": {"has_failure": deps.get("has_failure"), "saved_to": deps.get("saved_to"),
                  "items": [{"kind": i["kind"], "action": i["action"]} for i in deps["items"]]},
         "state_file": str(state_path),
-        "next": (f"整体检查（和正式集成同样的命令：全量测试、tsc、build 等）：drover accept --wt {wt} --base {state['base']} "
-                 f"--integration --save {STATE_HOME / a.slug}/accept-trial-{name}.json --brief --verify …（结论记进试集成状态；"
-                 "批推送后正式集成的树和它验过的相同，push 就认这次检查，不用再跑）"),
+        "next": (f"整体检查（和正式集成同样的命令）：drover accept --wt {wt} --base {state['base']} "
+                 f"--integration --save {STATE_HOME / a.slug}/accept-trial-{name}.json --brief --verify …（{RECHECK_HINT}；"
+                 "结论记进试集成状态；批推送后正式集成的树和它验过的相同，push 就认这次检查，不用再跑）"),
     }
 
 
@@ -12018,29 +12419,36 @@ NO_INTEGRATE_STATE_HINT = ("推送一律在 integrate 建的集成 worktree 上�
                            "旧版 patch 模式留下的这种 worktree，用户明确要推时才加 --unchecked \"<用户的原话或理由>\"（理由记进推送记录）")
 
 
-def record_integration_check(wt: str, result: dict, save: Optional[str], trial: Optional[dict] = None) -> dict:
-    """accept --integration 的结论记进这个集成 worktree 的集成状态（integrate 写的那份，按 worktree 路径找），push 按它核对
-    要推的提交检查过没有：检查的提交和树、检查时 worktree 干不干净、跑了几条、几条没过、存档在哪。通过 = 有 verify、全过、
-    检查时干净（有没提交的改动时检查的不是提交本身）。试集成 worktree（trial，trial_scope 在验证命令跑之前取的）记进试集成
-    状态：它不提交，检查的树是工作区整体状态写成的树，"干净"换成叠完、没有没解决的冲突。没有集成状态的（不是 integrate 建的，
-    比如旧版 patch 模式 wt 建的）记不了：提示改去 integrate 建的集成 worktree 上检查（NO_INTEGRATE_STATE_HINT）。返回记下的
-    内容（或记不了的说明），accept 的结果里带上。"""
-    state_path = trial["state_file"] if trial else find_integrate_state(wt, None)
-    if not state_path:
+def record_integration_check(result: dict, save: Optional[str], scope: Optional[dict], plan: Optional[list]) -> dict:
+    """accept --integration 的结论记进这个集成 worktree 的集成状态（integration_scope 找的：integrate 写的那份，或试集成状态），
+    push 按它核对要推的提交检查过没有：检查的提交和树、检查时 worktree 干不干净、跑了几条、几条没过、存档在哪，按补跑计划跑的
+    还有每条的全量在哪一版、补跑在哪一版（commands，push 原样记进推送记录）。通过 = 有 verify、全过（沿用的按依据那一遍通过）、
+    检查时干净（有没提交的改动时检查的不是提交本身）。试集成不提交：检查的树是工作区整体状态写成的树，"干净"换成叠完、没有
+    没解决的冲突。每条的结果另外追加进检查记录（checks_line），之后再跑按它补跑。没有集成状态的（不是 integrate 建的，比如旧版
+    patch 模式 wt 建的）记不了：提示改去 integrate 建的集成 worktree 上检查（NO_INTEGRATE_STATE_HINT）。返回记下的内容（或记
+    不了的说明），accept 的结果里带上。"""
+    if not scope:
         return {"recorded": False, "note": "没找到这个 worktree 的集成状态（不是 integrate 建的），结论没有记下。"
                                            + NO_INTEGRATE_STATE_HINT}
+    state_path = scope["state_file"]
     verify = result.get("verify") or []
     failed = sum(1 for v in verify if not v.get("ok"))
-    # 试集成不提交：检查的是工作区整体状态写成的树，叠完、没有没解决的冲突（trial_scope 核过）就算干净
-    tree = trial["tree"] if trial else git_out(wt, "rev-parse", f"{result['head']}^{{tree}}")
-    clean = bool(trial) or not result.get("status_porcelain")
-    check = {"at": time.strftime("%m-%d %H:%M:%S"), "head": result["head"], "tree": tree, "clean": clean,
-             "verify": len(verify), "failed": failed, "passed": bool(verify) and not failed and clean,
+    check = {"at": time.strftime("%m-%d %H:%M:%S"), "head": result["head"], "tree": scope["tree"], "clean": scope["clean"],
+             "verify": len(verify), "failed": failed, "passed": bool(verify) and not failed and scope["clean"],
              "base": result.get("base"), "saved_to": str(Path(save).expanduser()) if save else None}
+    # 这一遍（试集成检查的不是提交，不记 head）
+    this = {"tree": check["tree"], "head": result["head"] if scope["where"] == "integrate" else None, "at": check["at"],
+            "saved_to": check["saved_to"]}
+    if plan:
+        check["commands"] = [pushed_versions(v, this) for v in verify]
     state = json.loads(state_path.read_text())
     state["check"] = check
     state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2))
-    return {"recorded": True, "state_file": str(state_path), **check}
+    out = {"recorded": True, "state_file": str(state_path), **{k: v for k, v in check.items() if k != "commands"}}
+    if plan:
+        append_jsonl(scope["checks_file"], checks_line(scope, result, plan, this))
+        out["checks_file"] = str(scope["checks_file"])
+    return out
 
 
 def trial_scope(wt: str) -> Optional[dict]:
@@ -12150,7 +12558,7 @@ def push_check(wt: str, state: Optional[dict], slug: str) -> tuple[Optional[dict
     if gap:
         return None, gap + miss, notes
     tree = git_out(wt, "rev-parse", "HEAD^{tree}")
-    covered = {k: check[k] for k in ("head", "tree", "at", "saved_to", "check_from") if check.get(k)}
+    covered = {k: check[k] for k in ("head", "tree", "at", "saved_to", "check_from", "commands") if check.get(k)}
     if tree != check["tree"]:
         covered["docs_only_after"] = git_out(wt, "diff", "--no-renames", "--name-only", check["tree"], tree).splitlines()[:10]
     return covered, None, notes
@@ -12214,8 +12622,8 @@ def push_gate(wt: str, a: argparse.Namespace, state: Optional[dict], slug: str, 
     if gap and not a.unchecked:
         how = NO_INTEGRATE_STATE_HINT if state is None else (
             f"先在这个 worktree 上跑整体检查：drover accept --wt {wt} --base {state.get('base')} --integration --save "
-            f"{STATE_HOME / slug}/accept-integrate-<仓库名>.json --brief --verify …（检查的就是现在的 HEAD，通过后再 push）；"
-            "用户明确要跳过检查时加 --unchecked \"<用户的原话或理由>\"（理由记进推送记录）")
+            f"{STATE_HOME / slug}/accept-integrate-<仓库名>.json --brief --verify …（{RECHECK_HINT}；检查的就是现在的 "
+            "HEAD，通过后再 push）；用户明确要跳过检查时加 --unchecked \"<用户的原话或理由>\"（理由记进推送记录）")
         raise DroverError(f"{gap}，没推。{how}", check_gap=gap, worktree_path=wt, head=head,
                           **({"warnings": notes} if notes else {}))
     if a.unchecked and not gap:
@@ -12311,8 +12719,8 @@ def cmd_push(a: argparse.Namespace) -> dict:
             # 冲突要人工解：解完 --continue 后树和整体检查时不同，下一次 push 的检查核对会拒绝，补完检查才推。
             raise DroverError(f"rebase 到 {upstream} 冲突：解完 → git -C {wt} add <文件> → "
                                 f"git -C {wt} -c core.editor=true rebase --continue → 用新 base {upstream_sha[:12]} 补检查"
-                                "（accept --integration）→ 再跑一次 push", conflicts=conflicted_files(wt),
-                                stderr=tail(rb.stderr or rb.stdout, 800), **info)
+                                "（accept --integration，--verify 照传同一份完整的）→ 再跑一次 push",
+                                conflicts=conflicted_files(wt), stderr=tail(rb.stderr or rb.stdout, 800), **info)
         needs = bool(groups["code"] or groups["deps"] or groups["migrations"] or overlap)
         if state is not None:
             state.setdefault("rebases", []).append({"at": stamp, "from": state.get("base"), "to": upstream_sha,
@@ -12321,9 +12729,9 @@ def cmd_push(a: argparse.Namespace) -> dict:
             save_state()
         result = {"ok": True, "pushed": False, "rebased": True, **info, "head": git_out(wt, "rev-parse", "HEAD"),
                   "base": upstream_sha, "needs_reverify": needs,
-                  "next": (f"上游改了代码 / 依赖 / 迁移，或和我们改了同一个文件：依赖变了先重跑 deps，再跑 tsc 和相关测试"
-                           f"（accept --base {upstream_sha[:12]} --integration --verify …），通过后再跑一次 push（检查结论"
-                           "对不上现在的提交，push 不推）" if needs else
+                  "next": (f"上游改了代码 / 依赖 / 迁移，或和我们改了同一个文件：依赖变了先重跑 deps，再跑整体检查"
+                           f"（accept --base {upstream_sha[:12]} --integration --verify …，{RECHECK_HINT}），通过后再跑一次 "
+                           "push（检查结论对不上现在的提交，push 不推）" if needs else
                            "上游只改了文档：不用重新检查，直接再跑一次 push")}
         if groups["migrations"]:
             result["migrations_note"] = "上游带了新迁移：确认它们和我们已在测试环境执行的迁移没有依赖，文件名先后合理"
@@ -15828,7 +16236,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="集成检查：不建图、不跑 crapper；dryer 扫全仓（和 verify 同时交给 heavy 调度），只留至少一边碰到这次"
                         "改动行的重复对，进 duplicates。不带时是条目验收：crapper 只算复杂度，这次改动碰到的函数里圈复杂度 ≥ "
                         f"{COMPLEXITY_THRESHOLD} 的进 complexity。两个工具没装、出错都只报\"测不了\"，不挡验收；config 的 "
-                        "quality_tools 是 false 时都不跑")
+                        "quality_tools 是 false 时都不跑。每条的结果记进 <slug>/checks-<仓库>@<目标>.jsonl，再跑时按这条命令"
+                        "上一遍全量之后改了什么自动定全量 / 补跑 / 沿用（全量 vitest → vitest related，eslint 只查改动的文件，"
+                        "构建和 dryer 沿用，tsc 和认不出的照原样跑，只改文档的不跑）：--verify 每次照传同一份完整的")
+    p.add_argument("--full", action="store_true",
+                   help="集成检查这一遍全部照原样跑（不补跑、不沿用，dryer 也重跑），记成新的全量；只给 --integration 用")
     p.add_argument("--save", help="把结果另存为 JSON（review 从这里取图谱摘要和验证结果）。带 --name 时默认存 "
                                   "~/.drover/<slug>/accept-<name>.json，给了 --save 以它为准")
     p.add_argument("--slug", help="任务 slug，和 --name 一起给")
@@ -16180,13 +16592,22 @@ def usage_problem(a: argparse.Namespace) -> Optional[str]:
         return "heavy --status 只看调度状态，不带要执行的命令"
     if a.command == "cleanup" and a.probe and not a.wt:
         return "cleanup --probe 要配 --wt：探测模式不要求内容在远端，只对写明的探测 / 调研 worktree 用，不对整个任务用"
-    if a.command == "accept" and a.name and not a.slug:
-        return "accept --name 要配 --slug：证据清单和默认存档都在 ~/.drover/<slug>/ 下"
+    if a.command == "accept":
+        return accept_usage(a)
     if a.command == "release" and a.idle and a.slug:
         return "release --idle 扫的是所有任务的 worker，不和 --slug 一起用"
     if a.command == "orch-start" and not a.request_file and not is_resume(a.args):
         # 新任务必填（报错和改成可省之前的 argparse 一样）；续做（--args "resume <slug>"）可省，见 orch_request_file。
         return "the following arguments are required: --request-file"
+    return None
+
+
+def accept_usage(a: argparse.Namespace) -> Optional[str]:
+    """accept 的参数搭配。"""
+    if a.name and not a.slug:
+        return "accept --name 要配 --slug：证据清单和默认存档都在 ~/.drover/<slug>/ 下"
+    if a.full and not a.integration:
+        return "accept --full 只给 --integration 用：条目验收本来就照原样跑"
     return None
 
 
