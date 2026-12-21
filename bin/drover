@@ -226,9 +226,13 @@ REPO_DOC_NAMES = ["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md"]
 WORKTREE_INCLUDE = ".worktreeinclude"
 # heavy 调度（替换了早先的"机器级排他锁，同一时间只跑一个"）：构建 / 测试命令按"机器还剩多少、
 # 这条要多少"决定马上跑还是排队，剩余和需求都按本机实测。来由：排他锁让轻命令排在全量测试后面（验收存档 107 次排队共 2.6 小时，
-# 0.5 秒的 compileall 等了 1014 秒）；实测（Apple M4，4 性能核 + 6 能效核）几条命令合计占用 ≤ 性能核数时同跑几乎不变慢、
-# 总用时降 29～37%，超过后每条慢 1.8～2.9 倍、全量 vitest 超时（同样的活 CPU 时间涨 2 倍多，挤到了能效核上），内存是次要因素。
-# 所以容量取性能核数、内存只当闸门。这条依据只来自这台 M4，别的机器想要别的值在 config 写 heavy_cpu_capacity。
+# 0.5 秒的 compileall 等了 1014 秒）。
+# 容量（heavy_capacity）所有机器都取逻辑核数，放不放主要看整机现场实测还有没有空（heavy_plan 的整机那道关），内存只当闸门；
+# 想压低的在 config 写更小的 heavy_cpu_capacity。依据：11-18 在一台 Apple M4（10 个逻辑核）上实测，同跑变慢、比串行还慢、
+# 全量 vitest 超时的几组合计都超过了逻辑核数（按各条单独跑时的占用加：全量 vitest + tsc + eslint + 两套自测约 11 核，两条全量
+# vitest 约 14 核，vitest + tsc 约 8.3 核加上开跑前 loadavg 约 3 的背景负载），整机那道关拦得住；没超过的照样比串行快
+# （tsc + eslint + build 合计 5.4 核，每条慢 1.8～2.9 倍、总用时仍快 10%；合计 ≤ 4 核的快 29～37%）。变慢时同样的活 CPU 时间
+# 涨 2 倍多、主要是用户态，不是在等换页，内存是次要因素。原来容量取 Apple 芯片的性能核数，依据只有这一台机器，12-21 改掉了。
 # 容量原来还按同时跑的快慢自动校准（同跑明显变慢就降一核、接近容量还几乎不变慢就加），12-21 发现它把本机容量从 4 压到 1、
 # 一个月没回来：负载远超容量时的变慢（一条全量 vitest 自己就 7 核）也算成容量太大，降到底以后一次只跑一条、同时跑的样本
 # 很少，升回又要连续很多个不变慢的样本。所以去掉了，容量固定用硬件值（heavy_capacity）。
@@ -8766,8 +8770,9 @@ def heavy_setting(name: str) -> float:
 
 
 def sysctl_int(name: str) -> Optional[int]:
-    """macOS 的整数 sysctl，用 ctypes 调 sysctlbyname。不用 sysctl 命令：codex 沙箱里它报 Operation not permitted，
-    sysctlbyname 能读 hw.perflevel0.logicalcpu（实测）。别的系统、读不到（沙箱拦了）时返回 None。"""
+    """macOS 的整数 sysctl，用 ctypes 调 sysctlbyname（heavy_memory 读内存压力用）。不用 sysctl 命令：codex 沙箱里它报
+    Operation not permitted，sysctlbyname 能读 hw.perflevel0.logicalcpu（实测；内存压力在沙箱里仍读不到，见 heavy_memory）。
+    别的系统、读不到（沙箱拦了）时返回 None。"""
     if sys.platform != "darwin":
         return None
     try:
@@ -8782,18 +8787,14 @@ def sysctl_int(name: str) -> Optional[int]:
 
 
 def heavy_logical_cores() -> int:
-    """本进程可用的逻辑核数（Linux 认 taskset / cpuset）：不是 Apple 芯片时的容量（heavy_hardware）。"""
+    """本进程可用的逻辑核数（Linux 认 taskset / cpuset）：容量的硬件值（heavy_hardware）。"""
     if hasattr(os, "sched_getaffinity"):
         return len(os.sched_getaffinity(0)) or 1
     return os.cpu_count() or 1
 
 
 def heavy_hardware() -> tuple:
-    """读硬件得出的容量和来由：Apple 芯片取性能核数（hw.perflevel0.logicalcpu），其他取逻辑核数。
-    按性能核的依据见 HEAVY_DIR 上面的注释（只是这台 M4 的实测，别的机器想要别的值在 config 写 heavy_cpu_capacity）。"""
-    perf = sysctl_int("hw.perflevel0.logicalcpu")
-    if perf and perf > 0:
-        return float(perf), "性能核数"
+    """读硬件得出的容量和来由：所有机器（含 Apple 芯片）都取逻辑核数。依据见 HEAVY_DIR 上面的注释。"""
     return float(heavy_logical_cores()), "逻辑核数"
 
 
@@ -8810,7 +8811,8 @@ def heavy_memory() -> dict:
     - macOS：kern.memorystatus_vm_pressure_level。XNU 的 sysctl_memorystatus_vm_pressure_level（kern_memorystatus_notify.c）
       返回 NOTE_MEMORYSTATUS_PRESSURE_NORMAL / WARN / CRITICAL，bsd/sys/event_private.h 定义为 1 / 2 / 4，urgent 也报成 WARN。
       只有 4（严重）算紧张：在本机（24GB）别的 agent 跑测试时采样，30 秒里有 5 秒是 2（警告），警告是忙时的常态；
-      实测的变慢又是 CPU 挤到能效核上、不是换页（HEAVY_DIR 上面的注释），按警告卡就等于退回一次只跑一条。
+      实测同跑的变慢是 CPU 不够分、不是换页（同样的活 CPU 时间涨 2 倍多、主要是用户态，见 HEAVY_DIR 上面的注释），
+      按警告卡就等于退回一次只跑一条。
       codex 沙箱里读不到（EPERM，实测），按不紧张。
     - Linux：/proc/pressure/memory 的 some avg10（PSI，docs.kernel.org/accounting/psi.html："the share of time in which at
       least some tasks are stalled"）≥ heavy_mem_psi 算紧张；另给 MemAvailable（docs.kernel.org/filesystems/proc.html：
@@ -9187,7 +9189,8 @@ def heavy_plan(tickets: list, capacity: float, mem: dict, now: float, starve: fl
          实测，合计不超过整机实测）。"独占"的收尾、I/O 阶段实测空出来了就放别的进来；
        - 整机实测忙（加上宽限期里还没测到的预留）+ 需求 ≤ 逻辑核数：调度外的负载（编译、索引、浏览器）把机器占满了就不往上加。
        容量只管 heavy 自己的占用、整机只看有没有满：本机调度外的负载常年 2～6 核（实测：vitest 进程树 0 核时整机还忙
-       6～9 核，Spotlight 0.9 核、WindowServer 0.5 核），算进容量（性能核数）里，机器空着一大半就开始排队。
+       6～9 核，Spotlight 0.9 核、WindowServer 0.5 核），由整机这道关管；再算进容量里就扣了两遍，容量压低时机器还空着
+       就开始排队。
        放行的计入占用。
     4. 防饿死：排头等了 ≥ starve 秒还没放行时，后来的只放"装得下、并且在排头预计开跑之前就跑完"的（EASY backfill：
        排头预计开跑 = 在跑的陆续结束、空出来够它的时刻，见 heavy_shadow；各条的结束按历史最长墙钟算，超过了的、没有

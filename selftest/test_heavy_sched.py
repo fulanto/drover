@@ -1,4 +1,4 @@
-"""heavy 按资源调度（按实时 CPU 放行）：容量按性能核（config 可改，不自动校准）、需求按实测，机器有余量就跑、
+"""heavy 按资源调度（按实时 CPU 放行）：容量按逻辑核数（config 可改，不自动校准）、需求按实测，机器有余量就跑、
 整机或 heavy 实测满了才排队、没有历史的先按 1 核、小命令不排队、防饿死（只放能在排头开跑前跑完的）、持有者被杀后回收、
 被中断时结束子进程树、--status；整机 CPU 的读法、进程树 CPU 的算法；accept 的多条验证同时跑（结果顺序不变、--serial
 逐条）、基线准备不占预留、建图和复核进调度；codex worker 的可写目录；brief 的新约束。
@@ -742,9 +742,10 @@ class AcceptSchedTests(SchedTestCase):
 
 
 class CapacityTests(SchedTestCase):
-    """容量：config 写了 heavy_cpu_capacity 就用它，否则是硬件值（Apple 芯片的性能核数，其他的逻辑核数）。不再按同时跑的快慢
-    自动校准（12-21 发现它把本机容量从 4 压到 1、一个月没回来）。状态目录里放一份旧版写的 history.json：校准把容量降到了
-    1 核，还有算重叠用的 recent、单独跑的基准 solo。进程里调用的用例把硬件值写死成 4 核（不看本机）。"""
+    """容量：config 写了 heavy_cpu_capacity 就用它，否则是硬件值：所有机器都是逻辑核数（Apple 芯片也不再按性能核数）。不再
+    按同时跑的快慢自动校准（12-21 发现它把本机容量从 4 压到 1、一个月没回来）。状态目录里放一份旧版写的 history.json：校准
+    把容量降到了 1 核，还有算重叠用的 recent、单独跑的基准 solo。进程里调用的用例把硬件读数写死成一台 Apple 芯片
+    （fake_apple_cores，不看本机）。"""
 
     OLD_HISTORY = {
         "keys": {"a": {"family": "a", "shape": "a", "repo": "r", "last": 100,
@@ -766,20 +767,26 @@ class CapacityTests(SchedTestCase):
         path.write_text(json.dumps(cfg))
         self.d = self.load_drover()
         self.real_hardware = self.d.heavy_hardware()
-        self.d.heavy_hardware = lambda: (4.0, "性能核数")
+        self.fake_apple_cores()
         self.heavy.mkdir(parents=True)
         (self.heavy / "history.json").write_text(json.dumps(self.OLD_HISTORY))
 
-    def test_hardware_capacity_ignores_old_calibration(self) -> None:
-        """不写 config：容量就是硬件值，旧版校准降到的 1 核不起作用"""
-        self.assertEqual(self.d.heavy_capacity(), (4.0, "性能核数"))
+    def fake_apple_cores(self) -> None:
+        """把进程里的硬件读数写死成一台 Apple 芯片：读得到 4 个性能核（hw.perflevel0.logicalcpu），逻辑核 10 个。"""
+        self.d.sysctl_int = lambda name: 4 if name == "hw.perflevel0.logicalcpu" else None
+        self.d.heavy_logical_cores = lambda: 10
+
+    def test_hardware_capacity_is_logical_cores(self) -> None:
+        """不写 config：硬件值和容量都是逻辑核数（10），来由"逻辑核数"；读得到的性能核数（4）、旧版校准降到的 1 核都不起作用"""
+        self.assertEqual(self.d.heavy_hardware(), (10.0, "逻辑核数"))
+        self.assertEqual(self.d.heavy_capacity(), (10.0, "逻辑核数"))
 
     def test_config_capacity(self) -> None:
-        """config 写了 heavy_cpu_capacity 就用它，不看硬件值"""
-        self.set_config(heavy_cpu_capacity=6)
+        """config 写了 heavy_cpu_capacity 就用它，不看硬件值（写比逻辑核数小的数压低容量）"""
+        self.set_config(heavy_cpu_capacity=8)
         self.d = self.load_drover()
-        self.d.heavy_hardware = lambda: (4.0, "性能核数")
-        self.assertEqual(self.d.heavy_capacity(), (6.0, "config 的 heavy_cpu_capacity，固定"))
+        self.fake_apple_cores()
+        self.assertEqual(self.d.heavy_capacity(), (8.0, "config 的 heavy_cpu_capacity，固定"))
 
     def test_history_keeps_only_measurements(self) -> None:
         """读旧版的 history.json 不出错、旧的实测照用；跑完一条命令写回的只有 keys、exact 两张表，每次实测只记时间、墙钟、
@@ -798,14 +805,14 @@ class CapacityTests(SchedTestCase):
             self.assertEqual(sorted(entry["runs"][-1]), ["at", "cpu", "exit", "mem_mb", "wall"])
 
     def test_status_without_calibration(self) -> None:
-        """--status（真进程，硬件值是本机的）：第一行是"容量 N 核（硬件值的来由）"，旧版校准的 1 核不起作用，没有"容量校准"
+        """--status（真进程，硬件值是本机的）：第一行是"容量 N 核（逻辑核数）"，旧版校准的 1 核不起作用，没有"容量校准"
         那几行；放行上限的倍数固定是 1.2，config 里旧的 heavy_calib_fast 不再认"""
-        hw, hw_from = self.real_hardware
+        hw, _ = self.real_hardware
         calibration = dict(self.OLD_HISTORY["calibration"], hardware=hw)
         (self.heavy / "history.json").write_text(json.dumps(dict(self.OLD_HISTORY, calibration=calibration)))
         self.set_config(heavy_calib_fast=2.0)
         status = self.drover("heavy", "--status").stdout
-        self.assertIn(f"容量 {hw:g} 核（{hw_from}）", status.splitlines()[0])
+        self.assertIn(f"容量 {hw:g} 核（逻辑核数）", status.splitlines()[0])
         self.assertNotIn("校准", status)
         self.assertIn(f"放行：heavy 占用 + 需求 ≤ 容量 × 1.2 = {hw * 1.2:g} 核", status)
 
