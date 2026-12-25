@@ -24,7 +24,7 @@ import unittest
 
 from selftest_screens import (API_337_ARCHIVED, BASH_NAMED, HIDDEN_DIALOG_337, IDLE_337, IDLE_AFTER_START, TRUST_ADD_DIR,
                               TRUST_ADD_DIR_337, TRUST_ADD_DIR_337_YES, TRUST_ADD_DIR_YES, TRUST_MOVE_DIR, TRUST_QUOTED_IDLE)
-from selftest_support import DROVER, DroverTestCase, FakeClock, events, run_cli, wait_for
+from selftest_support import DROVER, DroverTestCase, FakeClock, events, no_main_rules_args, run_cli, wait_for
 
 MINUTE = 60
 TASK = "### 背景\n测试用。\n\n### 要做的\n什么都不做。\n\n### 不做\n不改任何文件。\n"
@@ -1087,7 +1087,7 @@ class ResumeReportTests(ReleaseCase):
         self.assertEqual(sorted(r["name"] for r in sync["reported"]), ["orch-t1", "orch-t2"])
         self.assertEqual(self.stored("orch-t1"), ["claude", "--model", "opus[1m]", "--effort", "xhigh", "--permission-mode",
                                                   "acceptEdits", "--name", "orch-t1", "--add-dir", str(self.state),
-                                                  "--resume", "o-1"])
+                                                  *no_main_rules_args(self.work), "--resume", "o-1"])
         self.assertEqual(self.stored("orch-t2"), ["codex", "resume", "o-2", "-s", "danger-full-access", "-a", "on-request",
                                                   "--no-daemon", "--no-alt-screen", "-c", "check_for_update_on_startup=false",
                                                   "-m", "gpt-x", "-c", "model_reasoning_effort=low"])

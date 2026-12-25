@@ -63,6 +63,12 @@ def events(stdout: str) -> list:
     return [line.split(" @")[0] for line in stdout.splitlines() if line.startswith("EVENT ")]
 
 
+def no_main_rules_args(*dirs: Path) -> list:
+    """claude 编排者启动参数里"不加载主会话规则"的那两个：dirs 是主工作台的写法（config 里的，和解开软链的，一样时只写一个）。"""
+    files = [f"{d}/{name}" for d in dirs for name in ("CLAUDE.md", "AGENTS.md")]
+    return ["--settings", json.dumps({"claudeMdExcludes": files})]
+
+
 def rollup_digest(path: Path) -> str:
     """drover 记的 rollup 内容哈希（read_rollup 的 digest：每行去掉首尾空白、删掉空行，再 sha1）。用例写 answered.json 时用：
     "转过答复之后 rollup 没变"按它比。"""

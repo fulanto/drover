@@ -92,8 +92,10 @@ PLACEHOLDER_RE = re.compile(r"\{\{\s*([a-z_]+)\s*\}\}")
 # ~/.drover/bin/drover heavy -- …；它只执行构建 / 测试工具，见 bin/drover 的 heavy_allowed）。整个 drover CLI 只在主工作台
 # 放行：主会话和编排者都在主工作台里起（bin/drover 的 ORCH_CWD），worker 在 worktree 里拿不到。以前全局放行整个 CLI，
 # worker 跑 accept --verify "<任意命令>"、push、cleanup、prompt 都不弹框。
+# drover CLI 的规则都写 ~ 和完整路径两条：规则按命令原文的开头匹配，agent 两种写法都会用，只有 ~ 那条时写完整路径的就弹框。
 CLAUDE_GLOBAL_RULES = [
     "Bash(~/.drover/bin/drover heavy:*)",
+    f"Bash({BIN_LINK} heavy:*)",
     "Read(~/.drover/**)",
     "Edit(~/.drover/**)",
     "Read(~/.herdr/worktrees/**)",
@@ -107,6 +109,7 @@ CLAUDE_GLOBAL_RULES = [
 ]
 CLAUDE_WORKSPACE_RULES = [
     "Bash(~/.drover/bin/drover:*)",
+    f"Bash({BIN_LINK}:*)",
     "Skill(drover)",
     "Skill(herdr)",
     "Bash(herdr workspace *)",
@@ -4550,8 +4553,8 @@ EPILOG = f"""\
     ~/.claude/commands/drover.md         软链到 ~/.drover/pkg/flow/dispatch.md（/drover 命令）
     ~/.claude/skills/herdr/SKILL.md      没有时用 herdr --skill 的输出写一份
     ~/.claude/settings.json              permissions.allow 追加 drover heavy（只放行它：这里对所有会话生效，含 worker；
-                                         以前加的整个 drover CLI 换掉）、~/.drover 和 ~/.herdr/worktrees 读写、
-                                         herdr agent / pane / worktree / workspace list / tab list / status；
+                                         ~ 和完整路径两种写法各一条；以前加的整个 drover CLI 换掉）、~/.drover 和
+                                         ~/.herdr/worktrees 读写、herdr agent / pane / worktree / workspace list / tab list / status；
                                          hooks.PreToolUse 加一项 cd+git 拦截 hook（matcher Bash，跑装好的包里的
                                          ~/.drover/pkg/hooks/cd_git_guard.py，timeout 5 秒）：拒绝同一条里有 cd 又有 git
                                          的命令（不分先后），提示改成 git -C <目录> …。这种命令会触发 Claude Code 内置的强制确认
@@ -4565,8 +4568,8 @@ EPILOG = f"""\
                                          里的 drover 规则时，把改动跟着用户的下一条消息送进主会话（不用 /clear）；
                                          主会话的追踪（watch --main）没在跑时送一句提醒让它先挂上；不是主会话时什么都
                                          不输出，是主会话、规则没变、追踪挂着时也不输出
-    <workspace>/.claude/settings.local.json  追加整个 drover CLI（主会话、编排者在主工作台里起）、Skill(drover)、Skill(herdr)、
-                                             Bash(herdr workspace *)、Bash(herdr tab *)
+    <workspace>/.claude/settings.local.json  追加整个 drover CLI（同样两种写法；主会话、编排者在主工作台里起）、Skill(drover)、
+                                             Skill(herdr)、Bash(herdr workspace *)、Bash(herdr tab *)
     <workspace>/CLAUDE.md                含一行 @AGENTS.md（没有就新建 / 追加）
     herdr integration install claude     claude 的状态 hook 不是 current 时执行
   Codex（--host 含 codex；设了 CODEX_HOME 时用它代替 ~/.codex）：

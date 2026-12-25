@@ -19,7 +19,7 @@ import unittest
 from typing import Optional
 
 from selftest_screens import IDLE_AFTER_START
-from selftest_support import DroverTestCase
+from selftest_support import DroverTestCase, no_main_rules_args
 
 FABLE = "claude-fable-5-2"
 GPT = "gpt-5.5"
@@ -293,8 +293,9 @@ class ModelFlagTests(DroverTestCase):
         self.assertEqual((self.orch_meta("c1")["name"], self.orch_meta("x1")["name"]), ("orch-c1b", "orch-x1c"))
 
     def test_without_model_launch_args_unchanged(self) -> None:
-        """没人给 --model（任务 orch.json 没有 model / effort，或是旧版写的没这两个键）：四种启动参数和改之前一字不差（codex 的
-        三种都带 -c check_for_update_on_startup=false：起 codex 不弹升级框），开场 prompt 里没有模型那句"""
+        """没人给 --model（任务 orch.json 没有 model / effort，或是旧版写的没这两个键）：启动参数和改之前一字不差（codex 的
+        三种都带 -c check_for_update_on_startup=false：起 codex 不弹升级框；claude 编排者带不加载主会话规则的 --settings），
+        开场 prompt 里没有模型那句"""
         s1, heavy = str(self.state / "s1"), str(self.state / "locks" / "heavy")
         no_update = ["-c", "check_for_update_on_startup=false"]
         want = {
@@ -303,7 +304,7 @@ class ModelFlagTests(DroverTestCase):
             "agent codex": ["-a", "on-request", "-s", "workspace-write", "--no-daemon", "--no-alt-screen", *no_update,
                             "--add-dir", s1, "--add-dir", heavy, "-c", "model_reasoning_effort=xhigh"],
             "orch claude": ["--model", "opus[1m]", "--effort", "xhigh", "--permission-mode", "acceptEdits",
-                            "--name", "orch-t1", "--add-dir", str(self.state)],
+                            "--name", "orch-t1", "--add-dir", str(self.state), *no_main_rules_args(self.work)],
             "orch codex": ["-s", "danger-full-access", "-a", "on-request", "--no-daemon", "--no-alt-screen", *no_update,
                            "-c", "model_reasoning_effort=xhigh"],
             "review": ["-a", "on-request", "-s", "read-only", "--no-daemon", "--no-alt-screen", *no_update,
@@ -319,7 +320,7 @@ class ModelFlagTests(DroverTestCase):
         self.write_orch("s1", name="orch-s1", kind="claude", default_kind="claude")  # 旧版 orch.json：没有 model / effort
         self.assertEqual(self.agent_args("claude"), want["agent claude"])
         self.orch_start("t3", "orch-t3", "claude")
-        self.assertEqual(self.started_args("orch-t3"), want["orch claude"][:7] + ["orch-t3", "--add-dir", str(self.state)])
+        self.assertEqual(self.started_args("orch-t3"), want["orch claude"][:7] + ["orch-t3", *want["orch claude"][8:]])
         self.assertNotIn("--model", self.kickoff("orch-t3"))
         self.assertEqual(self.agent_args("claude", slug="t3"), want["agent claude"][:7] + ["worker-t3", "--add-dir",
                                                                                           str(self.state / "t3")])

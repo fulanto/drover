@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import unittest
 
@@ -20,6 +21,8 @@ from selftest_screens import BASH_DIALOG, SUBAGENT_DIALOG, bash_dialog
 from selftest_support import DroverTestCase, events
 
 FAST = ["--interval", "0.2"]
+# 这一轮报的全是 blocked 时，最后一行在时间前面带这句提醒（混有别的事件时不带）
+BLOCKED = "EVENT orch-b blocked（非破坏性的批完照常追踪，不向用户写文字，系统催你说话时只回「已批」）"
 NORMAL = """⏺ rollup 已更新，等主会话转达。
 
 ✻ Cooked for 3m · done 1:05 AM
@@ -267,18 +270,37 @@ class WatchMainTests(DroverTestCase):
         self.orch("task-b", "orch-b")
         self.rollup("task-b", "进行中")
         self.set_agents(**{"orch-b": {"status": "blocked", "screen": BASH_DIALOG}})
-        self.assertEqual(self.main_watch(), ["EVENT orch-b blocked"])
+        self.assertEqual(self.main_watch(), [BLOCKED])
         self.assertEqual(self.main_watch(), ["EVENT timeout"])
         self.set_agents(**{"orch-b": {"status": "blocked", "screen": bash_dialog("b")}})
-        self.assertEqual(self.main_watch(), ["EVENT orch-b blocked"])
+        self.assertEqual(self.main_watch(), [BLOCKED])
         self.set_agents(**{"orch-b": {"status": "done", "screen": NORMAL}})
         self.assertEqual(self.main_watch(timeout="1"), ["EVENT timeout"])
         self.assertNotIn("blocked_fp", self.main_state("task-b"))
         self.set_agents(**{"orch-b": {"status": "blocked", "screen": bash_dialog("b")}})
-        self.assertEqual(self.main_watch(), ["EVENT orch-b blocked"])
+        self.assertEqual(self.main_watch(), [BLOCKED])
         self.set_agents(**{"orch-b": {"status": "working", "agent": "claude", "screen": SUBAGENT_DIALOG}})
-        self.assertEqual(self.main_watch(), ["EVENT orch-b blocked"])
+        self.assertEqual(self.main_watch(), [BLOCKED])
         self.assertEqual(self.main_watch(), ["EVENT timeout"])
+
+    def test_only_blocked_round_reminds_to_stay_silent(self) -> None:
+        """一轮报的全是 blocked：最后一行在 " @时间" 前面带一句"批完不向用户写文字"（两个编排者都卡住也只带一次）；同一轮还有要
+        转达的（rollup）、drover 自己的事时不带。提醒只在输出里：main-watch.json 不记，满 10 分钟照样再报、照样带"""
+        self.orch("task-a", "orch-a")
+        self.rollup("task-a", "进行中")
+        self.orch("task-b", "orch-b")
+        self.rollup("task-b", "进行中")
+        stuck = {"status": "blocked", "screen": BASH_DIALOG}
+        self.set_agents(**{"orch-a": stuck, "orch-b": stuck})
+        p = self.drover_in_process("watch", "--main", "--interval", "30", "--timeout", "700")
+        blocked = r"EVENT orch-a blocked @\d\d:\d\d:\d\d\n" + re.escape(BLOCKED) + r" @\d\d:\d\d:\d\d\n"
+        self.assertRegex(p.stdout, "^" + blocked * 2 + r"EVENT timeout @\d\d:\d\d:\d\d\n$")
+        self.assertNotIn("不向用户", json.dumps(self.main_state("task-b"), ensure_ascii=False))
+
+        for slug in ("task-a", "task-b"):
+            (self.state / slug / "main-watch.json").unlink()
+        self.rollup("task-a", "等你决定", "- 选 A 还是 B", later=2)
+        self.assertEqual(self.main_watch(), ["EVENT orch-a blocked", "EVENT orch-a rollup:等你决定", "EVENT orch-b blocked"])
 
     def test_api_error_once(self) -> None:
         """停在接口错误上：报一次 api-error（不算停下没更新），重挂不再报；恢复后清掉记录，再出错再报"""

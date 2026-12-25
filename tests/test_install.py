@@ -213,15 +213,10 @@ def place_fake(path: Path, body: str) -> None:
     except OSError:
         shutil.copy2(src, path)
 
-GLOBAL_RULES = [
-    "Bash(~/.drover/bin/drover heavy:*)", "Read(~/.drover/**)", "Edit(~/.drover/**)",
-    "Read(~/.herdr/worktrees/**)", "Edit(~/.herdr/worktrees/**)", "Bash(herdr agent:*)", "Bash(herdr pane:*)",
-    "Bash(herdr worktree:*)", "Bash(herdr workspace list:*)", "Bash(herdr tab list:*)", "Bash(herdr status:*)",
-]
 # 整个 drover CLI 的放行只在主工作台（主会话、编排者在那里起）；全局（含 worker）只放行 heavy。旧版本把它加在全局。
+# 两条各有 ~ 和完整路径两种写法（规则按命令原文的开头匹配），完整路径的随临时 HOME 变，见 InstallTestBase.setUp。
 CLI_RULE = "Bash(~/.drover/bin/drover:*)"
 HEAVY_RULE = "Bash(~/.drover/bin/drover heavy:*)"
-WORKSPACE_RULES = [CLI_RULE, "Skill(drover)", "Skill(herdr)", "Bash(herdr workspace *)", "Bash(herdr tab *)"]
 # 改名前的名字：新装后不能出现在任何入口、规则、计划路径里（用户自己写的同名命令 / 技能除外，install 不碰它们）。
 OLD_NAMES = [".herdr/dispatch", "commands/dispatch", "skills/dispatch", "Skill(dispatch)", "bin/dispatch"]
 
@@ -296,6 +291,14 @@ class InstallTestBase(unittest.TestCase):
         self.claude_md = self.ws / "CLAUDE.md"
         self.oncall_dir = self.home / ".config" / "herdr" / "plugins" / "config" / PLUGIN_ID
         self.drover_env = self.oncall_dir / "drover.env"
+        self.heavy_full, self.cli_full = f"Bash({self.bin} heavy:*)", f"Bash({self.bin}:*)"
+        self.global_rules = [
+            HEAVY_RULE, self.heavy_full, "Read(~/.drover/**)", "Edit(~/.drover/**)",
+            "Read(~/.herdr/worktrees/**)", "Edit(~/.herdr/worktrees/**)", "Bash(herdr agent:*)", "Bash(herdr pane:*)",
+            "Bash(herdr worktree:*)", "Bash(herdr workspace list:*)", "Bash(herdr tab list:*)", "Bash(herdr status:*)",
+        ]
+        self.ws_rules = [CLI_RULE, self.cli_full, "Skill(drover)", "Skill(herdr)", "Bash(herdr workspace *)",
+                         "Bash(herdr tab *)"]
 
     # ---- 工具
 
@@ -509,7 +512,7 @@ class LinkInstallTests(InstallTestBase):
         self.assertEqual(settings["permissions"]["deny"], ["Bash(rm:*)"])
         allow = settings["permissions"]["allow"]
         self.assertEqual(allow[:2], ["Bash(git:*)", "Read(~/.drover/**)"])  # 已有的不动、不重排
-        for rule in GLOBAL_RULES:
+        for rule in self.global_rules:
             self.assertEqual(allow.count(rule), 1, rule)
         bak = self.backups(self.claude, "settings.json")
         self.assertEqual(len(bak), 1)
@@ -517,7 +520,7 @@ class LinkInstallTests(InstallTestBase):
 
         ws_settings = self.load(self.ws_settings)
         self.assertEqual(ws_settings["enabledMcpjsonServers"], ["code-review-graph"])
-        self.assertEqual(ws_settings["permissions"]["allow"], ["Skill(code-review)", *WORKSPACE_RULES])
+        self.assertEqual(ws_settings["permissions"]["allow"], ["Skill(code-review)", *self.ws_rules])
         self.assertEqual(len(self.backups(self.ws / ".claude", "settings.local.json")), 1)
 
         self.assertEqual(self.claude_md.read_text(), "@AGENTS.md\n")
@@ -675,7 +678,7 @@ class BackupIdempotencyTests(InstallTestBase):
         self.assertEqual([s["key"] for s in second["steps"] if s["changes"]], [])  # 全部跳过
         self.assertEqual(self.all_backups(), backups_before)  # 不产生新备份
         self.assertEqual(self.agents.read_bytes(), agents_before)
-        for path, rules in [(self.settings, GLOBAL_RULES), (self.ws_settings, WORKSPACE_RULES)]:
+        for path, rules in [(self.settings, self.global_rules), (self.ws_settings, self.ws_rules)]:
             allow = self.load(path)["permissions"]["allow"]
             for rule in rules:
                 self.assertEqual(allow.count(rule), 1, f"{path.name} 里 {rule} 重复了")
@@ -711,11 +714,39 @@ class PermissionScopeTests(InstallTestBase):
         out = self.install_json("--host", "claude", *self.ws_args())
         self.assertTrue(out["ok"], dump_steps(out))
         allow = self.load(self.settings)["permissions"]["allow"]
-        self.assertEqual([r for r in allow if "/bin/drover" in r], [HEAVY_RULE])
-        self.assertIn(CLI_RULE, self.load(self.ws_settings)["permissions"]["allow"])
+        self.assertEqual([r for r in allow if "/bin/drover" in r], [HEAVY_RULE, self.heavy_full])
+        ws_allow = self.load(self.ws_settings)["permissions"]["allow"]
+        self.assertEqual([r for r in ws_allow if "/bin/drover" in r], [CLI_RULE, self.cli_full])
         record = self.load(self.state)["added_rules"]
-        self.assertNotIn(CLI_RULE, record[str(self.settings)])
-        self.assertIn(CLI_RULE, record[str(self.ws_settings)])
+        self.assertEqual([r for r in record[str(self.settings)] if "/bin/drover" in r], [HEAVY_RULE, self.heavy_full])
+        self.assertEqual([r for r in record[str(self.ws_settings)] if "/bin/drover" in r], [CLI_RULE, self.cli_full])
+
+    def test_full_path_rules_added_by_rerun_and_uninstalled(self) -> None:
+        """装过的机器升级到放行完整路径写法的版本：--check、--dry-run 各报缺一条、写明是哪条，重跑 install 补上（别的不动），
+        --check 通过；--uninstall 两种写法都删，用户自己加的完整路径规则留着"""
+        self.install_json("--host", "claude", *self.ws_args())
+        own = f"Bash({self.bin} watch *)"
+        full = {"claude-settings": (self.settings, self.heavy_full), "workspace-settings": (self.ws_settings, self.cli_full)}
+        record = self.load(self.state)
+        for path, rule in full.values():
+            data = self.load(path)
+            data["permissions"]["allow"].remove(rule)
+            data["permissions"]["allow"].append(own)
+            self.write_json(path, data)
+            record["added_rules"][str(path)].remove(rule)
+        self.write_json(self.state, record)
+
+        for out in (self.install_json("--check", rc=1), self.install_json("--dry-run", "--host", "claude")):
+            for key, (_, rule) in full.items():
+                self.assertEqual(self.step(out, key)["action"], f"追加：{rule}")
+        self.assertTrue(self.install_json("--host", "claude")["ok"])
+        for path, rule in full.values():
+            self.assertEqual(self.load(path)["permissions"]["allow"][-2:], [own, rule])
+        self.assertTrue(self.install_json("--check")["ok"])
+
+        self.assertTrue(self.install_json("--uninstall")["ok"])
+        for path, _ in full.values():
+            self.assertEqual(self.load(path)["permissions"]["allow"], [own])
 
     def test_rerun_replaces_old_wide_rule(self) -> None:
         """旧版本装出来的样子：全局有 Bash(~/.drover/bin/drover:*)（安装记录里也记着）、主工作台没有。--check 报这两项没装对；
@@ -731,8 +762,8 @@ class PermissionScopeTests(InstallTestBase):
         ws_settings["permissions"]["allow"].remove(CLI_RULE)
         self.write_json(self.ws_settings, ws_settings)
         record = self.load(self.state)
-        record["added_rules"] = {str(self.settings): [CLI_RULE, *GLOBAL_RULES[1:]],
-                                 str(self.ws_settings): WORKSPACE_RULES[1:]}
+        record["added_rules"] = {str(self.settings): [CLI_RULE, *self.global_rules[1:]],
+                                 str(self.ws_settings): self.ws_rules[1:]}
         self.write_json(self.state, record)
 
         check = self.install_json("--check", rc=1)
@@ -1547,7 +1578,7 @@ class NewLayoutTests(InstallTestBase):
         self.assertEqual(self.step(out, "bin")["path"], "~/.drover/bin/drover")
         self.assertEqual(self.step(out, "config")["path"], "~/.drover/config.json")
         self.assertEqual(self.step(out, "state")["path"], "~/.drover/drover-install.json")
-        for path, rules in ((self.settings, GLOBAL_RULES), (self.ws_settings, WORKSPACE_RULES)):
+        for path, rules in ((self.settings, self.global_rules), (self.ws_settings, self.ws_rules)):
             allow = self.load(path)["permissions"]["allow"]
             self.assertEqual(allow, rules)
             self.assert_no_old_names(json.dumps(allow), path.name)

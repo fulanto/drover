@@ -484,8 +484,8 @@ class BriefCodingRulesTests(PlaybookTestBase):
         self.assertTrue((PKG / "selftest" / "live_herdr.py").is_file())
 
     def test_heavy_path_is_literal_tilde(self) -> None:
-        # 任务书里 heavy 写成字面的 ~/.drover/bin/drover（命中 install.py 加进全局的 Bash(~/.drover/bin/drover heavy:*)，
-        # 展开成绝对路径时 worker 每跑一次都弹框）：不展开成 HOME 的绝对路径，也不指向 DROVER_STATE_DIR
+        # 任务书里 heavy 写成字面的 ~/.drover/bin/drover（命中 install.py 加进全局的 Bash(~/.drover/bin/drover heavy:*)）：
+        # 不展开成 HOME 的绝对路径，也不指向 DROVER_STATE_DIR
         for kind in ("claude", "codex"):
             prompt = self.brief(kind, self.repo)["prompt"]
             self.assertIn("`~/.drover/bin/drover heavy -- <命令>`", prompt)
@@ -493,9 +493,13 @@ class BriefCodingRulesTests(PlaybookTestBase):
             self.assertNotIn(str(self.state / "bin"), prompt)
 
     def test_claude_approval_rules_name_assignment_prefix(self) -> None:
-        # 审批友好写法里有"不用变量赋值前缀，路径写全"；带 VAR=值 的构建命令套 heavy 执行
+        # 审批友好写法里有"不用变量赋值前缀，路径写全"、cp 不带参数、搜索的正则里不写反引号和 $；带 VAR=值 的构建命令套 heavy
+        # 执行。只给 claude：codex 没有这些弹框
         prompt = self.brief("claude", self.repo)["prompt"]
         self.assertIn("不用变量赋值前缀（`W=/path; grep … $W/…`），路径写全", prompt)
+        cp_and_search = "`cp` 不带参数（要带的写成脚本）；搜索的正则里不写反引号、`$`、`${…}`，用 `.` 代替"
+        self.assertIn(cp_and_search, prompt)
+        self.assertNotIn(cp_and_search, self.brief("codex", self.repo)["prompt"])
         self.assertIn("`~/.drover/bin/drover heavy -- JAVA_HOME=… mvn …`", prompt)
 
     def test_brief_names_orchestrator(self) -> None:

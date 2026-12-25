@@ -342,6 +342,33 @@ class WatchWakeTests(test_board.BoardTestCase):
         merged = d.main_wake_merge(["EVENT a blocked @12:00:00", "EVENT b gone @12:00:01"], ["EVENT a blocked @12:10:00"])
         self.assertEqual(merged, ["EVENT b gone @12:00:01", "EVENT a blocked @12:10:00"])
 
+    def test_only_blocked_text_reminds_to_stay_silent(self) -> None:
+        """送进主会话的那句话里全是 blocked：最后一个事件在时间前面带提醒，每一段照样是 EVENT … @时:分:秒（插件按它认这是追踪送来的、
+        不是用户的话，认不出就把 Codex 还没答的提问当成已答）；混有别的事件时不带。算进字数上限；送完去掉的、留着下次送的都是原来的行"""
+        root = self.fake_plugin()
+        self.task("t-b", "orch-b", "进行中", age=test_board.HOUR)
+        self.set_agents(**{"orch-b": {"status": "blocked", "screen": test_board.BASH_DIALOG}})
+        rc, out = self.wake("--until-event")
+        self.assertEqual(rc, 0, out)
+        hint = "（非破坏性的批完照常追踪，不向用户写文字，系统催你说话时只回「已批」）"
+        text = self.sent_texts(root)[0]
+        self.assertRegex(text, "^" + re.escape(PREFIX + "EVENT orch-b blocked" + hint) + r" @\d\d:\d\d:\d\d$")
+        self.assertEqual(self.pending(), [])
+
+        d = self.load_drover()
+        for lines, hinted in ((["EVENT a blocked @12:00:00", "EVENT b blocked @12:00:00"], True),
+                              (["EVENT a blocked @12:00:00", "EVENT b rollup:完成 @12:00:00"], False),
+                              (["EVENT drover updated(v1..v2) @12:00:00"], False)):
+            text, taken = d.main_wake_text(lines)
+            self.assertEqual(taken, lines)
+            self.assertEqual(text.count(hint), int(hinted), text)
+            for part in text[len(PREFIX):].split("；"):
+                self.assertRegex(part, r"^EVENT .+ @\d{2}:\d{2}:\d{2}$")
+        many = [f"EVENT orch-{i:03d} blocked @12:00:{i % 60:02d}" for i in range(80)]
+        text, taken = d.main_wake_text(many)
+        self.assertLessEqual(len(text), d.MAIN_WAKE_TEXT_MAX)
+        self.assertEqual((text.count(hint), taken), (1, many[:len(taken)]))
+
     def test_usage(self) -> None:
         p = self.drover("watch", "--wake", "orch-a", rc=2)
         self.assertIn("--wake 只给 watch --main 用", p.stderr)

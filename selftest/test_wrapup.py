@@ -313,6 +313,8 @@ class WrapupTests(WrapupCase):
         db = text[text.index("## 数据库变更"):text.index("## 配置")]
         self.assertEqual(db.splitlines()[1:3], ["- 推送范围里没有迁移文件", DB_CODE_LINE])
         self.assertNotIn("→ 无", db)
+        self.assertEqual([line.split("：")[0] for line in text[text.index("## 清理"):].splitlines() if "（待填）" in line],
+                         ["- 停了的本地服务", "- 已删", "- 保留"])
         self.assertNotIn("\n## 数据库\n", text)
         self.assertIn("对外接口变更、数据库变更和执行情况", res["next"])
         self.assertEqual(res["draft"]["path"], str(draft))

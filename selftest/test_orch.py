@@ -12,13 +12,14 @@ import argparse
 import json
 import os
 import re
+import shlex
 import time
 import unittest
 from pathlib import Path
 from typing import Optional
 
 from selftest_screens import CODEX_QUOTE_WORKING, IDLE_AFTER_START, QUOTE_NAMED, SUBAGENT_DIALOG
-from selftest_support import DROVER, DroverTestCase, rollup_digest
+from selftest_support import DROVER, DroverTestCase, no_main_rules_args, rollup_digest
 
 # 写完 rollup 还挂着 Monitor 的编排者（herdr 报 done，屏幕修正成 waiting-background(1)）
 MONITOR = """⏺ 两个 worker 都在干活，等 monitor 的事件。
@@ -125,6 +126,94 @@ class OrchStartTests(DroverTestCase):
                     sentences[kind, slug] = next(line for line in kickoff.splitlines() if "被自动压缩后" in line)
         for slug in ("t4", "t5-shop"):
             self.assertEqual(sentences["claude", slug], sentences["codex", slug], slug)
+
+    # ---- claude 编排者不加载主会话的规则（主工作台的 CLAUDE.md / AGENTS.md）
+
+    def orch_pair(self, kind: str) -> list:
+        """顶层编排者 t3 和它的子编排者 t3-shop 各 --dry-run 一次：[(交给宿主的参数, 开场 prompt)]。"""
+        self.install_entries()
+        (self.state / "t3").mkdir(exist_ok=True)
+        (self.state / "t3" / "dispatch.md").write_text("# dispatch: t3\n")
+        outs = [self.orch_start("t3", "--kind", kind), self.orch_start("t3-shop", "--kind", kind, "--parent", "t3")]
+        return [(shlex.split(next(p for p in out["planned"] if p.startswith("herdr agent start")).split(" -- ", 1)[1]),
+                 out["kickoff"]) for out in outs]
+
+    def set_workspace(self, path: Path) -> None:
+        (self.state / "config.json").write_text(json.dumps({"workspace": str(path), "repo_dirs": [str(path)]}))
+
+    def test_claude_orch_does_not_load_main_rules(self) -> None:
+        """claude 编排者、子编排者的启动参数带 --settings，按主工作台的绝对路径排除 CLAUDE.md 和 AGENTS.md；主工作台经软链、
+        路径带单引号（herdr 的续命令不收单引号）时也排得掉、续命令也合格。codex 的参数里没有"""
+        for args, _ in self.orch_pair("claude"):
+            self.assertEqual(args[-2:], no_main_rules_args(self.work))
+        for args, _ in self.orch_pair("codex"):
+            self.assertNotIn("--settings", args)
+            self.assertNotIn("claudeMdExcludes", " ".join(args))
+        link = self.tmp / "link"
+        link.symlink_to(self.work)
+        self.set_workspace(link)
+        for args, _ in self.orch_pair("claude"):
+            self.assertEqual(args[-2:], no_main_rules_args(link, self.work))
+        quoted = self.tmp / "it's"
+        quoted.mkdir()
+        self.set_workspace(quoted)
+        for args, _ in self.orch_pair("claude"):
+            self.assertNotIn("'", args[-1])
+            self.assertEqual(json.loads(args[-1]), json.loads(no_main_rules_args(quoted)[1]))
+
+    def test_claude_kickoff_points_at_users_own_rules(self) -> None:
+        """整份不加载，区块外用户自己写的也没了：claude 编排者、子编排者的开场给出文件和行号（区块前后各一段；CLAUDE.md 里
+        @AGENTS.md 之外的；没有区块、标记不成对的整份算），并说清只读这几行（只写"先读第几行"时，真实 claude 会把整份读进来，
+        等于没排除）；只有区块和 @AGENTS.md 时不提"""
+        begin, end = "<!-- drover:routing:begin -->", "<!-- drover:routing:end -->"
+        block = f"{begin}\n主会话的规则\n\n{end}\n"
+        agents, claude = self.work / "AGENTS.md", self.work / "CLAUDE.md"
+        cases = {
+            "两份都没有": (None, None, []),
+            "只有区块": (block, "@AGENTS.md\n", []),
+            "区块前后都有": (f"# 工作台\n\n仓库在下面\n\n{block}\n## 我的补充\n\n- 一\n- 二\n", "@AGENTS.md\n",
+                       [f"{agents} 第 1–3、10–13 行"]),
+            "CLAUDE.md 也有": (f"{block}\n- 一行\n", "@AGENTS.md\n\n用中文回答\n",
+                             [f"{agents} 第 6 行", f"{claude} 第 3 行"]),
+            "没有区块": ("# 工作台\n\n- 一\n", None, [f"{agents} 第 1–3 行"]),
+            "标记不成对": (f"{begin}\n主会话的规则\n", "@AGENTS.md\n", [f"{agents} 第 1–2 行"]),
+        }
+        for name, (agents_text, claude_text, want) in cases.items():
+            with self.subTest(name):
+                for path, text in ((agents, agents_text), (claude, claude_text)):
+                    path.unlink(missing_ok=True)
+                    if text is not None:
+                        path.write_text(text)
+                for _, kickoff in self.orch_pair("claude"):
+                    last = kickoff.splitlines()[-1]
+                    self.assertTrue(last.startswith("主会话的路由规则没给你加载"), last)
+                    self.assertNotIn("你忽略它", kickoff)
+                    if want:
+                        self.assertIn("只读这几行（Read 带 offset 和 limit）", last)
+                        self.assertTrue(last.endswith(f"不要读：{'；'.join(want)}。"), last)
+                    else:
+                        self.assertNotIn("先读", last)
+        # CLAUDE.md 是 AGENTS.md 的软链：同一份内容只说一次
+        claude.unlink()
+        claude.symlink_to(agents)
+        agents.write_text(f"{block}\n- 一行\n")
+        for _, kickoff in self.orch_pair("claude"):
+            self.assertTrue(kickoff.splitlines()[-1].endswith(f"不要读：{agents} 第 6 行。"), kickoff)
+
+    def test_codex_kickoff_still_says_ignore(self) -> None:
+        """codex 照旧自动加载 AGENTS.md（没有排除它的设置）：开场最后一句还是让它忽略，区块外有没有补充都不变"""
+        (self.work / "AGENTS.md").write_text("# 工作台\n\n- 我的补充\n")
+        for _, kickoff in self.orch_pair("codex"):
+            self.assertEqual(kickoff.splitlines()[-1],
+                             f"{self.work / 'AGENTS.md'}（CLAUDE.md 引用的就是它）的路由规则是给主会话用的，你忽略它。")
+
+    def test_sub_orch_kickoff_trial_first(self) -> None:
+        """子编排者的开场和 flow/sub-orch.md 说法一致：条目验收通过后先做试集成，再写「等上层转达提交推送」停下"""
+        for kind in ("claude", "codex"):
+            (_, top), (_, sub) = self.orch_pair(kind)
+            self.assertIn("条目验收通过后先读 ~/.drover/pkg/flow/integrate.md 做「试集成」（不提交、不推），"
+                          "再在 rollup 写「等上层转达提交推送」并停下", sub)
+            self.assertNotIn("试集成", top)
 
     def test_sub_orch_kickoff_new_names(self) -> None:
         """子编排者（claude、codex 都试）：子编排者 / 上层编排者、--orch <slug> --parent <上层>、拆出去的 flow/sub-orch.md"""

@@ -39,8 +39,8 @@ class StateDirTests(DroverTestCase):
         self.assert_default_state(self.load_drover())
 
     def test_drover_cmd_is_literal_tilde(self) -> None:
-        """写进任务书的 CLI 入口 DROVER_CMD 是字面的 ~/.drover/bin/drover：不展开成 HOME 的绝对路径（权限规则按字面前缀
-        匹配，展开了就对不上 install.py 加进全局的 Bash(~/.drover/bin/drover heavy:*)，worker 每跑一次 heavy 都弹框），也不跟
+        """写进任务书的 CLI 入口 DROVER_CMD 是字面的 ~/.drover/bin/drover，不展开成 HOME 的绝对路径（权限规则按字面前缀匹配，
+        和 install.py 加进全局的 Bash(~/.drover/bin/drover heavy:*) 对得上，worker 跑 heavy 不弹框），也不跟
         DROVER_STATE_DIR 走"""
         d = self.load_drover()
         self.assertEqual(d.DROVER_CMD, "~/.drover/bin/drover")

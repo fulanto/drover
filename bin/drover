@@ -151,10 +151,9 @@ SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,59}$")
 # releases 是发布包解开的各个版本、downloads 是下到一半的包），任务 slug 不能和它们重名。
 RESERVED_SLUGS = ("pkg", "src", "bin", "backups", "baselines", "locks", "oncall-images", "tools", "releases", "downloads")
 HERDR_WORKTREES = HOME / ".herdr" / "worktrees"
-# 安装后的 CLI 固定入口（install.py 的 BIN_LINK），写进任务书让 worker 执行的命令用它。写成字面的 ~ 路径：
-# 权限规则 Bash(~/.drover/bin/drover heavy:*)（install.py 加进全局，worker 也有）按命令文本的字面前缀匹配，
-# 展开成 /Users/<名字>/... 就对不上，worker 每跑一次
-# heavy 都弹确认框（实测一个 Java 任务弹了 8 次、等了 145 秒）。也不跟 DROVER_STATE_DIR 走：临时状态目录下没有 bin/drover。
+# 安装后的 CLI 固定入口（install.py 的 BIN_LINK），写进任务书让 worker 执行的命令用它。写成字面的 ~ 路径：权限规则按命令文本的
+# 字面前缀匹配，install.py 现在 ~ 和完整路径两种都放行（以前只有 ~ 那种，展开成 /Users/<名字>/... 的 worker 每跑一次
+# heavy 都弹确认框，实测一个 Java 任务弹了 8 次、等了 145 秒）。也不跟 DROVER_STATE_DIR 走：临时状态目录下没有 bin/drover。
 DROVER_CMD = "~/.drover/bin/drover"
 # 开主会话的命令（从普通终端敲：开 Herdr、在主工作台起主会话、接进界面；已经开着就直接接进去）。提示里要人敲它的地方都引用
 # 这个常量，子命令名只写在这里（install.py 不 import 本文件，那边另有一份同名常量）。和 DROVER_CMD 一样写完整路径：
@@ -3825,7 +3824,7 @@ ORCH_KICKOFF = """你是任务 {slug} 的「编排者」（orchestrator），由
 4. 之后按 dispatch.md 的「编排者模式」一节运行：所有要用户确认或决定的事，以及阶段结论和最终汇报，都写进 {rollup}，写完就停下（结束这一轮），等主会话转达用户的答复。不要用向用户提问的工具（{ask_tool}），用户不看这个窗口。用户直接在这个窗口跟你说话时，可以直接回答。
 {reread}{model_note}
 {host_notes}
-{routing}（CLAUDE.md 引用的就是它）的路由规则是给主会话用的，你忽略它。"""
+{rules_note}"""
 
 # 子编排者：上层编排者给某个仓库起的编排者（跨仓任务里某个仓库工作量大时），往上只交 rollup，由上层转达。
 ORCH_SUB_KICKOFF = """你是任务 {slug} 的「子编排者」，由上层编排者（任务 {parent}，状态文件 ~/.drover/{parent}/dispatch.md）派来负责其中一个仓库的那部分。
@@ -3834,10 +3833,10 @@ ORCH_SUB_KICKOFF = """你是任务 {slug} 的「子编排者」，由上层编�
 2. {load_skill}
    参数里有 resume 时，是接手之前的子编排者：先读 ~/.drover/{slug}/dispatch.md 和 rollup.md 恢复进度，按 dispatch.md「子模式」的 resume 接着做，不要从头分析。
 3. request.md 里的「目标」是上层给你的目标（开头是用户的目标），直接用它，不用再复述；每份 worker 任务书（brief --goal）和最终汇报都以它开头。发现行不通或者和其他仓库的约定对不上，把证据写进 {rollup}，状态标「等你决定」后停下。
-4. 之后先读 ~/.drover/pkg/flow/sub-orch.md（子编排者的规则，从 dispatch.md 拆出来的），照它运行：要决定的事、阶段结论都写进 {rollup}，写完就停下，等上层编排者转达答复（上层读你的 rollup，用户和主会话不直接看）。条目验收通过后在 rollup 写「等上层转达提交推送」并停下；收到上层转达的「提交推送」（写明用户已要求推送、带用户原话和这个仓库的目标分支）再提交、集成、检查、迁移、推送，没带这些的不做、写进 rollup 问上层。不要用向用户提问的工具（{ask_tool}）。
+4. 之后先读 ~/.drover/pkg/flow/sub-orch.md（子编排者的规则，从 dispatch.md 拆出来的），照它运行：要决定的事、阶段结论都写进 {rollup}，写完就停下，等上层编排者转达答复（上层读你的 rollup，用户和主会话不直接看）。条目验收通过后先读 ~/.drover/pkg/flow/integrate.md 做「试集成」（不提交、不推），再在 rollup 写「等上层转达提交推送」并停下；收到上层转达的「提交推送」（写明用户已要求推送、带用户原话和这个仓库的目标分支）再提交、集成、检查、迁移、推送，没带这些的不做、写进 rollup 问上层。不要用向用户提问的工具（{ask_tool}）。
 {reread}{model_note}
 {host_notes}
-{routing}（CLAUDE.md 引用的就是它）的路由规则是给主会话用的，你忽略它。"""
+{rules_note}"""
 
 # 编排者被自动压缩后先重读哪几份（编排者、子编排者，两种宿主同一句；规则在 dispatch.md 编排者模式"你自己的上下文"）。
 # 开场 prompt 里也写，是因为 Claude Code 压缩后重挂技能正文只留前 5,000 token（code.claude.com/docs/en/skills
@@ -3879,13 +3878,34 @@ def codex_host_notes() -> str:
     return "\n".join(lines)
 
 
-# 开场 prompt 里和宿主有关的几处：怎么加载 drover 流程、提问工具叫什么、Codex 要额外知道的事；
+def claude_rules_note() -> str:
+    """claude 编排者开场 prompt 的最后一句。主工作台的 CLAUDE.md / AGENTS.md 整份不加载（no_main_rules_args），用户写在 drover
+    区块外的补充也跟着没了：有的话给出文件和行号让它先读，没有就不提。两份是同一个文件（软链）时只说一次。
+    要写明只读这几行：只写"先读第几行"时，实测 claude 照样把整份读进来，等于没排除。"""
+    files: dict = {}
+    for path in (ROUTING_FILE, ORCH_CWD / "CLAUDE.md"):
+        files.setdefault(path.resolve(), path)
+    own = []
+    for path in files.values():
+        with contextlib.suppress(OSError):  # 没有这个文件
+            if lines := user_rule_lines(path.read_text(errors="replace")):
+                own.append(f"{path} 第 {lines} 行")
+    note = "主会话的路由规则没给你加载，也不用去读。"
+    if not own:
+        return note
+    return (f"{note}规则之外有用户自己写的补充，开始前先读，只读这几行（Read 带 offset 和 limit），"
+            f"文件里其余的是主会话的规则，不要读：{'；'.join(own)}。")
+
+
+# 开场 prompt 里和宿主有关的几处：怎么加载 drover 流程、提问工具叫什么、Codex 要额外知道的事、主会话的路由规则怎么办
+# （claude 没加载；Codex 会自动加载主工作台的 AGENTS.md，让它忽略）；
 # 加上 orch-start 起编排者之前要确认装好的入口（Claude Code 的 /drover 命令、Codex 的 drover 技能）。
 ORCH_HOSTS = {
     "claude": {
         "load_skill": "然后用 Skill 工具调用 drover，参数是：{skill_args}",
         "ask_tool": "AskUserQuestion",
         "host_notes": lambda: "",
+        "rules_note": claude_rules_note,
         "entry": CLAUDE_DROVER_COMMAND,
         "entry_label": "/drover 命令",
     },
@@ -3894,6 +3914,7 @@ ORCH_HOSTS = {
                        + str(DISPATCH_DOC) + " 并照做；流程里的 $ARGUMENTS 就是：{skill_args}"),
         "ask_tool": "request_user_input / request_user_input_async",
         "host_notes": codex_host_notes,
+        "rules_note": lambda: f"{ROUTING_FILE}（CLAUDE.md 引用的就是它）的路由规则是给主会话用的，你忽略它。",
         "entry": CODEX_DROVER_SKILL,
         "entry_label": "drover 技能",
     },
@@ -3990,13 +4011,24 @@ def orch_kinds(explicit: Optional[str], parent: Optional[str], previous: dict) -
     return kind, source if chosen else "caller", inherited or caller or kind
 
 
+def no_main_rules_args() -> list:
+    """claude 编排者不加载主工作台的 CLAUDE.md / AGENTS.md 的启动参数。它的工作目录是主工作台（见 ORCH_CWD），Claude Code 会把给
+    主会话用的路由规则也加载进来，整个任务一直占着上下文（约 2.6 万 token）。
+    两份都要列：只排除 CLAUDE.md 时 Claude Code 改为直接读 AGENTS.md。排除按绝对路径匹配，config 里的写法和解开软链的都列。
+    直接传 JSON、不写成文件：文件没了 herdr 重启后就拉不回来。herdr 的续命令不收单引号，路径里的写成 JSON 转义。"""
+    if ORCH_CWD is None:
+        return []
+    files = [str(d / name) for d in dict.fromkeys((ORCH_CWD, ORCH_CWD.resolve())) for name in ("CLAUDE.md", "AGENTS.md")]
+    return ["--settings", json.dumps({"claudeMdExcludes": files}).replace("'", r"\u0027")]
+
+
 def orch_agent_args(kind: str, slug: str, model: Optional[str], effort: Optional[str]) -> list:
     """编排者（子编排者同）交给宿主的参数（不含续会话的）。orch-start 起它、后台维护给 herdr 报续命令（launch_target）共用，后者按
     orch.json 记的 kind / slug / model / effort 重建。Codex 的 model / effort 是顶层 orch-start 解析后的主会话快照，
     Claude 仍是 task_model 的未补默认任务值；worker 和续命令都复用这份记录。"""
     if kind == "claude":
         return [*claude_model_args(model, effort), "--permission-mode", "acceptEdits",
-                "--name", f"orch-{slug}", "--add-dir", str(STATE_HOME)]
+                "--name", f"orch-{slug}", "--add-dir", str(STATE_HOME), *no_main_rules_args()]
     # Codex 的 model / effort 已在顶层 orch-start 快照；旧 orch.json 没有值时由 codex_model_args 走兼容回退。
     return [*CODEX_ORCH_ARGS, *codex_model_args(model, effort)]
 
@@ -4114,7 +4146,7 @@ def cmd_orch_start(a: argparse.Namespace) -> dict:
         template = ORCH_KICKOFF
         docs = f"流程文档 {DISPATCH_DOC}"
     kickoff = template.format(slug=a.slug, parent=parent, request=request, rollup=rollup, workspace=ORCH_CWD,
-                              routing=ROUTING_FILE,
+                              rules_note=host["rules_note"](),
                               load_skill=host["load_skill"].format(skill_args=skill_args),
                               reread=ORCH_REREAD.format(docs=docs, request=request, slug=a.slug, rollup=rollup),
                               ask_tool=host["ask_tool"], host_notes=host["host_notes"](),
@@ -4218,6 +4250,13 @@ MAIN_WAKE_RETRY_SECONDS = 60  # 送不进去时每轮接着试，连着这么久
 MAIN_WAKE_TEXT_MAX = 1500  # 一次送进主会话的字数上限（插件超过 2000 字会截断），放不下的行下一轮再送
 MAIN_WAKE_PREFIX = '追踪事件（不是用户的话，按"追踪与转达"逐行处理）：'  # 插件在它前面加"[看板] "
 MAIN_WAKE_EXIT = 3  # --wake 叫醒不了主会话时的退出码（插件没装、送不进去）
+# 主会话这一轮只有确认框要批时，批完该不出文字就结束（规则在 routing.md "追踪与转达"）。规则埋在长文里、离用到时很远，
+# 120 次里 119 次照样写了一段，所以报事件时带上（main_event_lines）。插在" @时间"前面、不带"；"：飞书插件按
+# "；"切开送进来的话，每段都是 EVENT … @时:分:秒 才认作追踪送来的，否则当成用户说的话（herdr-oncall 的 src/lib/transcript.mjs）。
+MAIN_BLOCKED_RE = re.compile(r"EVENT \S+ blocked @")
+# 后半句是给 Claude Code 的：它不让一轮空着结束，会自己插话催模型说话（silent_turn_reminder 附件、"no visible output" 那句，
+# 没有正式的开关），只写"不写文字"时实测每轮都被催出一段说明。
+MAIN_BLOCKED_NOTE = "（非破坏性的批完照常追踪，不向用户写文字，系统催你说话时只回「已批」）"
 MAIN_WAKE_FALLBACK = ('改用前台等法：用户说"等着"时跑 drover watch --main --until-event --timeout 600 阻塞等待；'
                       "没送进去的事件下一次 watch --main 会再报")
 # 编排者现在的状态（按屏幕修正后）从什么时候开始：herdr 不给状态开始的时间（agent get
@@ -5768,9 +5807,10 @@ APPROVAL_FRIENDLY_CLAUDE = (
     "- 审批友好写法（你跑在 acceptEdits 下，写文件自动放行、bash 命令要命中白名单前缀）：脚本一律先用 Write 写成文件再用单条命令执行，"
     "不要把 Python 用 heredoc 内联在 bash 里；不要 `echo … && …` 串联多条命令；git 用 `git -C <path>` 不要 `cd && git`；"
     "不用变量赋值前缀（`W=/path; grep … $W/…`），路径写全；"
-    "避免 `$(...)` 命令替换和带引号的 `{}`——这些会触发无法加白名单的强制人工审批。"
-    "派子 agent（Explore 等）时，把这几条写法（git 用 `git -C <path>`、不 `cd && git`、一条 Bash 只做一件事、不用 `$(...)`）"
-    "写进子 agent 的 prompt：它看不到这里的规则，自己写的 `cd … && git …` 会弹强制审批，你在等它时没人批。"
+    "避免 `$(...)` 命令替换和带引号的 `{}`；`cp` 不带参数（要带的写成脚本）；搜索的正则里不写反引号、`$`、`${…}`，用 `.` 代替"
+    "——这些会触发无法加白名单的强制人工审批。"
+    "派子 agent（Explore 等）时，把这几条写法（git 用 `git -C <path>`、不 `cd && git`、一条 Bash 只做一件事、不用 `$(...)`、"
+    "`cp` 和搜索正则那两条）写进子 agent 的 prompt：它看不到这里的规则，自己写的 `cd … && git …` 会弹强制审批，你在等它时没人批。"
     "测试需要的环境变量放进 conftest.py 或测试代码里，不要在命令前拼 `VAR=...`；任务书给的构建 / 测试命令自带 `VAR=值` 前缀的"
     f"（如 `JAVA_HOME=… mvn …`），套上 heavy 执行（`{DROVER_CMD} heavy -- JAVA_HOME=… mvn …`），不会弹框。"
 )
@@ -6413,7 +6453,8 @@ watch 起来之后新起的也算），写了名字只盯这些；子编排者�
 没有时间线的老任务算读过）不盯。每件事报一次，rollup 和弹框报过 {MAIN_REPEAT_MINUTES} 分钟还没处理（仍未读、弹框还在）再报一次：
   rollup:<状态>           状态以 等你决定 / 完成 / 受阻 / 需要换编排者 开头，内容和主会话用 drover rollup 读过的不同（未读），
                           也和上次报过的不同（编排者写完完成就退出了的照报）
-  blocked                 同上（herdr 报 blocked，或按屏幕修正成 blocked）；同一个弹框只报一次，弹框换了再报
+  blocked                 同上（herdr 报 blocked，或按屏幕修正成 blocked）；同一个弹框只报一次，弹框换了再报。这一轮报的全是
+                          blocked 时，最后一行的时间前面带一句提醒：{MAIN_BLOCKED_NOTE}
   api-error               同上，进入时报一次
   gone                    编排者不在 herdr 里了，rollup 却不是 完成 / 需要换编排者（意外退出）；同名的编排者换上来以后又退出，再报
   stalled(Nm)             停了没更新：显示状态是进行中（没写 rollup、状态写成别的词的也算）或已转答复（drover prompt 转过答复、
@@ -6993,7 +7034,7 @@ def watch_main(a: argparse.Namespace) -> int:
             elif held:
                 main_wake_store([])
                 lines = held + lines
-        for line in lines:
+        for line in main_event_lines(lines):
             print(line, flush=True)
         if a.wake:
             error = main_wake_send(queue) if queue else None
@@ -7060,17 +7101,26 @@ def main_wake_merge(held: list, lines: list) -> list:
     return [line for line in held if line.rsplit(" @", 1)[0] not in fresh] + lines
 
 
+def main_event_lines(lines: list) -> list:
+    """一起报给主会话的这几行事件给它看的样子：全是 blocked 时最后一行带上 MAIN_BLOCKED_NOTE，混有要转达的事时原样。
+    只在输出、送出时加：去重和待送记录（main_wake_merge、MAIN_WAKE_PENDING_FILE）用的都是原来的行。"""
+    if not lines or not all(map(MAIN_BLOCKED_RE.match, lines)):
+        return lines
+    event, at = lines[-1].rsplit(" @", 1)
+    return [*lines[:-1], f"{event}{MAIN_BLOCKED_NOTE} @{at}"]
+
+
 def main_wake_text(queue: list) -> tuple[str, list]:
     """送进主会话的那句话（插件在前面加"[看板] "）和它带上的行：一行一件事，"；"隔开，最多 MAIN_WAKE_TEXT_MAX 字，
     放不下的留给下一轮（第一行再长也带上）。"""
     taken: list = []
-    size = len(MAIN_WAKE_PREFIX)
+    size = len(MAIN_WAKE_PREFIX) + len(MAIN_BLOCKED_NOTE)
     for line in queue:
         if taken and size + len(line) + 1 > MAIN_WAKE_TEXT_MAX:
             break
         taken.append(line)
         size += len(line) + 1
-    return MAIN_WAKE_PREFIX + "；".join(taken), taken
+    return MAIN_WAKE_PREFIX + "；".join(main_event_lines(taken)), taken
 
 
 def main_wake_send(queue: list) -> Optional[str]:
@@ -13518,7 +13568,7 @@ def wrapup_draft(res: dict, lines: list) -> str:
         out += [f"  - {b['repo']} {b['branch']}（{b['head'][:9]}）" for b in res["branches"]]
     if not res["worktrees"] and not res["branches"]:
         out.append(f"- 待清理：没找到集成记录里的或 task/{slug} 开头的 worktree / 分支")
-    out += [f"- 已删：{todo}", f"- 保留：{todo}", ""]
+    out += [f"- 停了的本地服务：{todo}", f"- 已删：{todo}", f"- 保留：{todo}", ""]
     return "\n".join(out)
 
 
@@ -15831,18 +15881,38 @@ def drover_board(now: float) -> tuple[dict, list]:
 # 以前规则变了要 /clear。现在 drover 记下主会话"载入时"的区块（MAIN_RULES_FILE：SessionStart hook、Codex 的 main-register、
 # 每次主会话跑 drover rules 读完都写），drover rules 把现在的区块和它的差别送进主会话的上下文。
 
+def routing_span(text: str) -> Optional[slice]:
+    """drover 区块在 text 里的位置（从 begin 行到 end 行，含标记）；没有、标记不成对返回 None。"""
+    begins, ends = list(ROUTING_BEGIN_RE.finditer(text)), list(ROUTING_END_RE.finditer(text))
+    if len(begins) != 1 or len(ends) != 1 or ends[0].start() < begins[0].end():
+        return None
+    return slice(begins[0].start(), ends[0].end())
+
+
 def routing_block() -> Optional[str]:
-    """主工作台 AGENTS.md 里的 drover 区块（从 begin 行到 end 行，含标记）；没配主工作台、没有文件、标记不成对返回 None。"""
+    """主工作台 AGENTS.md 里的 drover 区块；没配主工作台、没有文件、标记不成对返回 None。"""
     if ROUTING_FILE is None:
         return None
     try:
         text = ROUTING_FILE.read_text()
     except OSError:
         return None
-    begins, ends = list(ROUTING_BEGIN_RE.finditer(text)), list(ROUTING_END_RE.finditer(text))
-    if len(begins) != 1 or len(ends) != 1 or ends[0].start() < begins[0].end():
-        return None
-    return text[begins[0].start():ends[0].end()]
+    span = routing_span(text)
+    return text[span] if span else None
+
+
+def user_rule_lines(text: str) -> str:
+    """主工作台的 AGENTS.md / CLAUDE.md 里用户自己写的内容在第几行，如 "1–3、10–13"；没有是空串。除了 drover 区块和 @AGENTS.md
+    那一行都算（没有区块、标记不成对时就是整份：宁可多读，不漏），空行不把一段拆开。"""
+    span = routing_span(text)
+    block = range(text.count("\n", 0, span.start) + 1, text.count("\n", 0, span.stop) + 2) if span else range(0)
+    parts = []
+    for own, group in itertools.groupby(enumerate(text.split("\n"), 1),
+                                        lambda item: item[0] not in block and item[1].strip() != "@AGENTS.md"):
+        numbers = [number for number, line in group if line.strip()]
+        if own and numbers:
+            parts.append(f"{numbers[0]}–{numbers[-1]}" if len(numbers) > 1 else str(numbers[0]))
+    return "、".join(parts)
 
 
 def text_digest(text: str) -> str:

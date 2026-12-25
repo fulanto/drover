@@ -608,17 +608,18 @@ worktree、workspace 留着（什么时候删见第 7 节和下面"任务收尾"
 ## 附录 A：Claude Code
 
 - **加载技能**：Skill 工具加载 `drover`（就是本文件）和 `herdr`。
-- **规则和记忆**：自动加载 `~/.claude/CLAUDE.md`（全局规则）、`<workspace>/CLAUDE.md`（主工作台的，它引用 `AGENTS.md`，主会话的路由规则，编排者忽略）和主工作台的记忆索引，不用另读。项目规则在项目仓库的 `AGENTS.md` / `CLAUDE.md` 里，第 2 节第 1 步读；团队 profile（可选）和仓库 playbook 不会自动加载，第 2 节用 `drover playbook` 读。
+- **规则和记忆**：自动加载 `~/.claude/CLAUDE.md`（全局规则）和主工作台的记忆索引，不用另读。主工作台的 `CLAUDE.md` / `AGENTS.md`（主会话的路由规则）不给编排者加载，也不用去读；里面有用户自己写的补充时，开场说明给出文件和行号，只读那几行。项目规则在项目仓库的 `AGENTS.md` / `CLAUDE.md` 里，第 2 节第 1 步读；团队 profile（可选）和仓库 playbook 不会自动加载，第 2 节用 `drover playbook` 读。
 - **追踪**：Monitor 工具跑 `~/.drover/bin/drover watch <agent名>...`，`timeout_ms` 用 1800000；每来一行 EVENT 你会被唤醒，到期就重新 arm。子编排者还会有单独的 `rollup:<状态>` 行（第 6 节事件表）。写"等你决定"时 Monitor 照常挂着、写"完成 / 受阻 / 需要换编排者"前用 TaskStop 停掉，见编排者模式。
   - watch 后面不接 grep 过滤，每行照第 6 节事件表处理（`working`、`waiting-background(N)` 就是继续等）。确实要过滤只用 `/usr/bin/grep --line-buffered`：Claude Code 给 Bash / Monitor 的 shell 里 `grep` 是内置的 ugrep，`--line-buffered -v` 会扣住最新一行，等下一行进来才放出去，worker 卡在确认框上的 `blocked` 会一直扣到下一行事件进来（实测最长晚到 24 分钟，见 routing.md 的"宿主差异"）。
 - **向用户提问**（只有主会话直接编排时）：选项明确的用 AskUserQuestion，其他用文字。编排者模式一律写 rollup。
 - **长命令**：Bash 前台最多 10 分钟，更长的（全量测试的 accept、第一次基线比对）用 `run_in_background`，完成会通知。单独一条 `sleep N` 会被直接拦掉。
-- **子代理**：Agent 工具的 `Explore`（只读搜索）。prompt 里要写上审批友好写法（`git -C <path>`、不 `cd && git`、一条 Bash 只做一件事、不用 `$(...)`）：子代理看不到 CLAUDE.md 和这些规则，自己写的 `cd … && git …` 是强制审批（没有 don't ask again），你在等它时就卡住没人批（实测 Explore 子代理就这样卡过）。
+- **子代理**：Agent 工具的 `Explore`（只读搜索）。prompt 里要写上审批友好写法（`git -C <path>`、不 `cd && git`、一条 Bash 只做一件事、不用 `$(...)`、`cp` 不带参数、搜索的正则里不写反引号、`$`、`${…}`，用 `.` 代替）：子代理看不到 CLAUDE.md 和这些规则，自己写的 `cd … && git …` 是强制审批（没有 don't ask again），你在等它时就卡住没人批（实测 Explore 子代理就这样卡过）。
 - **权限**：跑在 acceptEdits 下，写文件自动放行，bash 命令要命中白名单前缀，否则弹窗。下面这些写法要么触发没有 "don't ask again" 的强制审批，要么对不上白名单前缀，一律不用（规则就写在这里随 drover 分发，不依赖个人的全局 CLAUDE.md：全局 CLAUDE.md 里没有这一节的机器上，实测编排者自己的只读命令一个任务弹了 16 次框）：
   - 写文件用 Write / Edit，不用 heredoc、`cat >>`、`sed -i`；
   - 一条 Bash 只做一件事，不用 `&&` / `;` 串联；
   - git 用 `git -C <path> …`；`cd X && git …` 会被 drover 装的 hook 拦下（子代理也一样），按提示改写；
   - 不用 `$(...)` 命令替换和带引号的 `{}`；
+  - `cp` 不带参数（`cp -p` 这类写成脚本）；搜索的正则里不写反引号、`$`、`${…}`，用 `.` 代替；
   - 不用变量赋值前缀（`W=/path; grep … $W/…`），路径写全；
   - 不把命令输出管道给 `python3 -c`：要处理 JSON 用 drover 的子命令（`accept-summary`、`orch-status` 这类），或者先用 Write 写成脚本再单条执行。
 
