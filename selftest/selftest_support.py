@@ -63,6 +63,9 @@ def events(stdout: str) -> list:
     return [line.split(" @")[0] for line in stdout.splitlines() if line.startswith("EVENT ")]
 
 
+ORCH_WINDOW_ARGS = ["--autocompact", "600000"]  # claude 编排者启动参数里调大自动压缩窗口的那两个
+
+
 def no_main_rules_args(*dirs: Path) -> list:
     """claude 编排者启动参数里"不加载主会话规则"的那两个：dirs 是主工作台的写法（config 里的，和解开软链的，一样时只写一个）。"""
     files = [f"{d}/{name}" for d in dirs for name in ("CLAUDE.md", "AGENTS.md")]

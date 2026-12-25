@@ -14,7 +14,7 @@ import json
 import shlex
 import unittest
 
-from selftest_support import DroverTestCase, no_main_rules_args
+from selftest_support import ORCH_WINDOW_ARGS, DroverTestCase, no_main_rules_args
 
 TRUST_ERROR = {"code": "repository_not_trusted", "message": "fake herdr: repository is not trusted"}
 # 没配置主工作台时给的命令：装着的那份 install.py（~/.drover/pkg 三种安装方式下都指向它；发布包装的机器上没有 clone）
@@ -150,7 +150,7 @@ class ConfigPresentTests(DroverTestCase):
 
     def test_orch_start_dry_run_uses_workspace(self) -> None:
         """orch-start --dry-run 用的都是 config 里的主工作台：编排者的 workspace 建在它下面、label 是 orch；开场第一句说主会话是
-        它的工作台会话；启动参数按它的路径排除 CLAUDE.md 和 AGENTS.md（主会话的规则不给编排者加载）"""
+        它的工作台会话；启动参数最后两项按它的路径排除 CLAUDE.md 和 AGENTS.md（主会话的规则不给编排者加载），前面是自动压缩窗口"""
         command = self.home / ".claude" / "commands" / "drover.md"
         command.parent.mkdir(parents=True)
         command.write_text("# drover\n")
@@ -162,7 +162,7 @@ class ConfigPresentTests(DroverTestCase):
         self.assertEqual(out["planned"][0], f"herdr workspace create --cwd {self.work} --label orch --no-focus")
         self.assertIn(f"由主会话（{self.work} 的工作台会话）", out["kickoff"].splitlines()[0])
         start = next(step for step in out["planned"] if step.startswith("herdr agent start"))
-        self.assertEqual(shlex.split(start)[-2:], no_main_rules_args(self.work))
+        self.assertEqual(shlex.split(start)[-4:], [*ORCH_WINDOW_ARGS, *no_main_rules_args(self.work)])
 
     def test_wt_auto_trusts_under_workspace(self) -> None:
         repo = self.work / "beta"

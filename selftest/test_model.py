@@ -19,7 +19,7 @@ import unittest
 from typing import Optional
 
 from selftest_screens import IDLE_AFTER_START
-from selftest_support import DroverTestCase, no_main_rules_args
+from selftest_support import ORCH_WINDOW_ARGS, DroverTestCase, no_main_rules_args
 
 FABLE = "claude-fable-5-2"
 GPT = "gpt-5.5"
@@ -294,8 +294,8 @@ class ModelFlagTests(DroverTestCase):
 
     def test_without_model_launch_args_unchanged(self) -> None:
         """没人给 --model（任务 orch.json 没有 model / effort，或是旧版写的没这两个键）：启动参数和改之前一字不差（codex 的
-        三种都带 -c check_for_update_on_startup=false：起 codex 不弹升级框；claude 编排者带不加载主会话规则的 --settings），
-        开场 prompt 里没有模型那句"""
+        三种都带 -c check_for_update_on_startup=false：起 codex 不弹升级框；claude 编排者带调大自动压缩窗口的 --autocompact 和
+        不加载主会话规则的 --settings，claude worker、codex 编排者都没有），开场 prompt 里没有模型那句"""
         s1, heavy = str(self.state / "s1"), str(self.state / "locks" / "heavy")
         no_update = ["-c", "check_for_update_on_startup=false"]
         want = {
@@ -304,7 +304,8 @@ class ModelFlagTests(DroverTestCase):
             "agent codex": ["-a", "on-request", "-s", "workspace-write", "--no-daemon", "--no-alt-screen", *no_update,
                             "--add-dir", s1, "--add-dir", heavy, "-c", "model_reasoning_effort=xhigh"],
             "orch claude": ["--model", "opus[1m]", "--effort", "xhigh", "--permission-mode", "acceptEdits",
-                            "--name", "orch-t1", "--add-dir", str(self.state), *no_main_rules_args(self.work)],
+                            "--name", "orch-t1", "--add-dir", str(self.state), *ORCH_WINDOW_ARGS,
+                            *no_main_rules_args(self.work)],
             "orch codex": ["-s", "danger-full-access", "-a", "on-request", "--no-daemon", "--no-alt-screen", *no_update,
                            "-c", "model_reasoning_effort=xhigh"],
             "review": ["-a", "on-request", "-s", "read-only", "--no-daemon", "--no-alt-screen", *no_update,

@@ -152,7 +152,7 @@ drover 是这套派发体系的名字，也是它的命令（Claude Code 的 `/d
 
 - **rollup 只写结论，不写过程**：不贴 diff、日志、报告原文，要引用就写文件路径（"需要你决定"的来由是结论，不算过程）。主会话不读摸底、设计稿、报告和 diff，用户要细节时会让你答，或者直接来你的窗口问。依据要写到主会话能直接打开核对的位置（仓库@分支 文件:行）。
 - **提交、推送、收尾** 也由你做，前提是主会话转达了用户的明确要求（转达里会带用户原话）：提交推送先读 `~/.drover/pkg/flow/integrate.md`（第 9.1 节），在你自己的集成 worktree 里做；收尾、清理、出汇总先读 `~/.drover/pkg/flow/wrapup.md`（第 9 节"任务收尾"）。
-- **你自己的上下文**：快满了不停下，原地压缩接着做。平时就把进度、待办、用户定的事、发给 worker 的文件随时记进状态文件 `dispatch.md`（做完一步记一步，不等快满才写）；被自动压缩后（对话开头变成一段摘要），先重读本文件、`request.md`、状态文件 `dispatch.md` 和 `rollup.md`，再接着做。只有压缩后出错（忘了用户或你定过的事、反复做同一步），或者请求太大被接口断开（报请求过长、经网关迟迟不出被断开）时才换人：把进度和待办写全到 `dispatch.md`，rollup 状态标为"需要换编排者"，停掉你所有的 Monitor 和后台命令（同"完成"），然后停下。主会话会起一个新编排者，用 `resume <slug>` 接着做。Claude Code 和 Codex 同一条。原因：两边快满时都会自动压缩（把前面的对话换成一段摘要接着做），Codex 没有关掉它的开关（learn.chatgpt.com/docs/config-file/config-reference 只有调压缩线的 `model_auto_compact_token_limit`）；Claude Code 2.1.336 起状态栏的百分比按自动压缩线算（code.claude.com/docs/en/statusline#context-window-fields），1M 模型默认约 92% 就压缩（自动压缩线 400K、约 367K 时压缩，model-config#compaction-near-400k-on-a-1m-model），原来"到 80% 左右换人"那条线常常来不及；压缩后留得住的是文件里的东西，只在对话里说过的细节可能丢（glossary#compaction："instructions given only in conversation may not"）。技能正文压缩后只带回前 5,000 token（skills#skill-content-lifecycle），这一条在那之后，所以开场 prompt 里也写了压缩后先重读。
+- **你自己的上下文**：快满了不停下，原地压缩接着做。平时就把进度、待办、用户定的事、发给 worker 的文件随时记进状态文件 `dispatch.md`（做完一步记一步，不等快满才写）；被自动压缩后（对话开头变成一段摘要），先重读本文件、`request.md`、状态文件 `dispatch.md` 和 `rollup.md`，再接着做。只有压缩后出错（忘了用户或你定过的事、反复做同一步），或者请求太大被接口断开（报请求过长、经网关迟迟不出被断开）时才换人：把进度和待办写全到 `dispatch.md`，rollup 状态标为"需要换编排者"，停掉你所有的 Monitor 和后台命令（同"完成"），然后停下。主会话会起一个新编排者，用 `resume <slug>` 接着做。Claude Code 和 Codex 同一条。原因：两边快满时都会自动压缩（把前面的对话换成一段摘要接着做），Codex 没有关掉它的开关（learn.chatgpt.com/docs/config-file/config-reference 只有调压缩线的 `model_auto_compact_token_limit`）；Claude Code 2.1.336 起状态栏的百分比按自动压缩线算（code.claude.com/docs/en/statusline#context-window-fields），claude 编排者的自动压缩窗口由 orch-start 设成 60 万 token（`--autocompact`），约 56.7 万、即约 94% 时压缩（比窗口低约 3.3 万，按 model-config#compaction-near-400k-on-a-1m-model 的 40 万约 36.7 万压缩、100 万约 96.7 万算），原来"到 80% 左右换人"那条线常常来不及；压缩后留得住的是文件里的东西，只在对话里说过的细节可能丢（glossary#compaction："instructions given only in conversation may not"）。技能正文压缩后只带回前 5,000 token（skills#skill-content-lifecycle），这一条在那之后，所以开场 prompt 里也写了压缩后先重读。
 - 你开的 worker pane 照第 9 节"pane 清理"处理；你自己所在的 tab 由 drover 在主会话读到你收尾的"完成"时自动关闭（收尾行是"已经收尾过了"、没有留的）；只要汇总、没清理、留了东西的不关。
 
 ### 子编排者
@@ -207,6 +207,13 @@ slug：由你从任务描述生成，英文 kebab-case，≤ 30 字符，只含 
 
 ## 2. 任务与仓库分析（在本会话完成，只读）
 
+**怎么读**：摸底你自己做，链路上的代码都要看到，范围不缩。
+
+- **先搜再读完整函数**：`git -C <仓库> grep -n -W -E '<词>' <ref> -- <文件>` 给出命中处的整个函数；类里的方法它会带出整个类（git 默认只认顶格的函数开头），改用 `-A <行数>`；本地文件用 Read 带 offset / limit。相关的函数要读完整，漏看的回头补读；短文件、确实要通看的才整份读。不用 `git show <ref>:<文件>` 倒出整份长文件；输出太大被存成文件的，先在里面搜再读那一段，不从头读回。
+- **边读边记**：每摸清一块（一个文件或一条链路），就把事实和 文件:行、读过哪些记进状态文件的"摸底发现"（文件还没有就先照第 6 步的开头建）。压缩后先看它，记过的不重读。
+
+原因：实测有编排者 3 分钟整份读了 37 个文件，方案没出就压缩；一个字没记，压缩后读的文件 70% 是重读。
+
 1. 对每个首选仓库：读 `AGENTS.md`、`CLAUDE.md`、`README`、目录结构，了解技术栈、构建/测试命令、约定（很多仓库忽略 `CLAUDE.md`，项目规则写在提交了的 `AGENTS.md` 里）。然后读 playbook（可选的补充：团队 profile 和个人覆盖里写的规则）：
 
    ```bash
@@ -248,7 +255,7 @@ slug：由你从任务描述生成，英文 kebab-case，≤ 30 字符，只含 
    目标：<第 1.1 节的复述，用户纠正过就改成纠正后的；brief --goal 和最终汇报都用这一段>
    ```
 
-   然后写任务原文、用户对复述的纠正（如有）、拓扑、agent 类型、分支名、完成证据、是否摸底及理由、history 查到的线索；后续每步追加 workspace_id / worktree 路径 / pane_id / agent 名 / 状态 / 你替用户做的决定。上下文被压缩或会话中断后靠这个文件恢复。
+   然后写任务原文、用户对复述的纠正（如有）、摸底发现（本节开头"边读边记"，读的时候就写）、拓扑、agent 类型、分支名、完成证据、是否摸底及理由、history 查到的线索；后续每步追加 workspace_id / worktree 路径 / pane_id / agent 名 / 状态 / 你替用户做的决定。上下文被压缩或会话中断后靠这个文件恢复。
 
 ## 3. 建 worktree 和装依赖（每个条目一个，分支 `task/<slug>-<条目>`）
 

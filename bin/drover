@@ -4011,6 +4011,12 @@ def orch_kinds(explicit: Optional[str], parent: Optional[str], previous: dict) -
     return kind, source if chosen else "caller", inherited or caller or kind
 
 
+# claude 编排者的自动压缩窗口（claude --autocompact <tokens>，只管这一次启动，不改用户保存的设置；要 Claude Code 2.1.221 以上）。
+# 默认的 40 万约 36.7 万就压缩，编排者要自己大范围读代码，常常摸底没完、方案还没写就压缩一次，读过的又得重读；60 万约 56.7 万
+# 才压缩。只给编排者：worker 只读自己那一条的代码，主会话的窗口归用户自己设。超过模型自己的窗口时按模型的算。
+ORCH_AUTOCOMPACT_TOKENS = 600_000
+
+
 def no_main_rules_args() -> list:
     """claude 编排者不加载主工作台的 CLAUDE.md / AGENTS.md 的启动参数。它的工作目录是主工作台（见 ORCH_CWD），Claude Code 会把给
     主会话用的路由规则也加载进来，整个任务一直占着上下文（约 2.6 万 token）。
@@ -4028,7 +4034,8 @@ def orch_agent_args(kind: str, slug: str, model: Optional[str], effort: Optional
     Claude 仍是 task_model 的未补默认任务值；worker 和续命令都复用这份记录。"""
     if kind == "claude":
         return [*claude_model_args(model, effort), "--permission-mode", "acceptEdits",
-                "--name", f"orch-{slug}", "--add-dir", str(STATE_HOME), *no_main_rules_args()]
+                "--name", f"orch-{slug}", "--add-dir", str(STATE_HOME),
+                "--autocompact", str(ORCH_AUTOCOMPACT_TOKENS), *no_main_rules_args()]
     # Codex 的 model / effort 已在顶层 orch-start 快照；旧 orch.json 没有值时由 codex_model_args 走兼容回退。
     return [*CODEX_ORCH_ARGS, *codex_model_args(model, effort)]
 

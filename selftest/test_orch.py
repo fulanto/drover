@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Optional
 
 from selftest_screens import CODEX_QUOTE_WORKING, IDLE_AFTER_START, QUOTE_NAMED, SUBAGENT_DIALOG
-from selftest_support import DROVER, DroverTestCase, no_main_rules_args, rollup_digest
+from selftest_support import DROVER, ORCH_WINDOW_ARGS, DroverTestCase, no_main_rules_args, rollup_digest
 
 # 写完 rollup 还挂着 Monitor 的编排者（herdr 报 done，屏幕修正成 waiting-background(1)）
 MONITOR = """⏺ 两个 worker 都在干活，等 monitor 的事件。
@@ -160,6 +160,19 @@ class OrchStartTests(DroverTestCase):
         for args, _ in self.orch_pair("claude"):
             self.assertNotIn("'", args[-1])
             self.assertEqual(json.loads(args[-1]), json.loads(no_main_rules_args(quoted)[1]))
+
+    def test_autocompact_window_only_for_claude_orch(self) -> None:
+        """claude 编排者、子编排者的启动参数里有 --autocompact 600000（自动压缩窗口只给编排者调大）；codex 编排者、
+        claude worker 都没有"""
+        for args, _ in self.orch_pair("claude"):
+            at = args.index("--autocompact")
+            self.assertEqual((args[at:at + 2], args.count("--autocompact")), (ORCH_WINDOW_ARGS, 1))
+        others = [args for args, _ in self.orch_pair("codex")]
+        worker = self.drover_json("agent-start", "--name", "w1", "--kind", "claude", "--slug", "t3", "--pane", "w1:p1",
+                                  "--dry-run")
+        others.append(shlex.split(worker["planned"][0]))
+        for args in others:
+            self.assertNotIn("--autocompact", args)
 
     def test_claude_kickoff_points_at_users_own_rules(self) -> None:
         """整份不加载，区块外用户自己写的也没了：claude 编排者、子编排者的开场给出文件和行号（区块前后各一段；CLAUDE.md 里
