@@ -319,6 +319,7 @@ class TrialCommandTests(TrialCase):
         (wt / "shared.txt").write_text("from a and c\n")
         self.git(wt, "add", "shared.txt")
         done = self.trial(a, c, d)
+        self.assert_reads(done["next"], "integrate.md")
         self.assertEqual([s["subject"] for s in done["applied"]], ["没提交的改动"])
         self.assertEqual([(s["branch"], s["conflicts"]) for s in done["resolved"]], [(c, ["shared.txt"])])
         self.assertEqual(((wt / "shared.txt").read_text(), (wt / "app/d.py").read_text()), ("from a and c\n", "D = 1\n"))

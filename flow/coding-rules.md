@@ -8,8 +8,8 @@
      pom.xml / build.gradle(.kts)，MySQL 看被 git 跟踪的 .sql 文件和依赖清单里的 mysql / mariadb 字样），一节到下一个标记或文件末尾，
      标记本身是 HTML 注释、不进任务书。判断错了只是多带或少带一节；验收按整份核对。
      config.json 写 "default_coding_rules": false 时整份不追加（团队 profile、个人覆盖照旧）；不执行迁移这类安全和流程规则
-     在 bin/drover 的任务书模板和 flow/dispatch.md 里，不跟着关。
-     编排者验收时也按这份核对（dispatch.md 第 6.1 节第 9 项；路径见 drover playbook 输出的 coding_rules）。
+     在 bin/drover 的任务书模板和编排者流程（flow/accept.md、flow/track.md）里，不跟着关。
+     编排者验收时也按这份核对（accept.md 第 6.1 节第 9 项；路径见 drover playbook 输出的 coding_rules）。
      只放和团队、机器无关的；每条一行，专项的每条开头写清适用条件。 -->
 
 这是 drover 默认的编码规范，只在改到相关代码时适用；仓库自己的 `AGENTS.md` / `CLAUDE.md`、团队 profile、个人覆盖和这里冲突时按它们的。

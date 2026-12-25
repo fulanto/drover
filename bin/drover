@@ -962,7 +962,7 @@ def uses_mysql(wt: Path) -> bool:
 
 def coding_rules_sections(paths: list) -> set:
     """编码规范里有分节标记的几节，这次带哪几节：paths（brief 是任务书涉及的各 worktree，playbook 是各 --repo）任一满足就带。
-    java：根目录有 JAVA_BUILD_FILES 之一；mysql：uses_mysql。判断错了只是多带或少带一节，验收按整份核对（dispatch.md 第 6.1 节）。"""
+    java：根目录有 JAVA_BUILD_FILES 之一；mysql：uses_mysql。判断错了只是多带或少带一节，验收按整份核对（flow/accept.md 第 6.1 节）。"""
     sections = set()
     if any((Path(p) / name).is_file() for p in paths for name in JAVA_BUILD_FILES):
         sections.add("java")
@@ -2777,7 +2777,7 @@ def startup_step(name: str, kind: str) -> dict:
         return answer_startup_dialog(name, status, *found)
     if status == "blocked":
         return {"status": status, "screen": tail(screen, 3000),
-                "error": "agent 卡在不认识的界面上，按 dispatch.md 第 7 节决策表处理"}
+                "error": "agent 卡在不认识的界面上，按 track.md 第 7 节决策表处理"}
     return claude_ready(name, status)
 
 
@@ -2796,7 +2796,7 @@ def settle_startup(name: str, kind: str) -> dict:
             break
     else:
         step = {"status": step["status"], "screen": tail(agent_screen(name), 3000),
-                "error": "启动后状态一直没稳定到 idle（连续处理弹窗或等待后仍不就绪），看 screen 后按第 7 节决策表处理"}
+                "error": "启动后状态一直没稳定到 idle（连续处理弹窗或等待后仍不就绪），看 screen 后按 track.md 第 7 节决策表处理"}
     return {**step, "startup_dialogs_handled": handled}
 
 
@@ -3798,9 +3798,30 @@ def release_idle(dry_run: bool, agents: Optional[list]) -> dict:
 # 没配置主工作台时下面三个是 None，orch-start 一开始就报错。
 ORCH_WORKSPACE_LABEL = "orch"
 ORCH_CWD = TRUSTED_ROOT
-# 流程文档：在包里（flow/dispatch.md），Claude Code 的 /drover 命令软链到它；Codex 的 drover 技能只是一层壳，
-# 让 codex 去读同一份（主体只写一次）。
+# 流程文档：主干在包里（flow/dispatch.md），Claude Code 的 /drover 命令软链到它；Codex 的 drover 技能让 codex 去读同一份
+# （主体只写一次），只有 Codex 用的附录 B 写在技能里。主干开场整份读，其余几步的规则拆在同目录的几份里，走到那一步才读
+# （主干开头有目录）。
 DISPATCH_DOC = PKG_ROOT / "flow" / "dispatch.md"
+# 上面这些在包里的相对路径（drover update 用它判断"编排者流程变没变"）。
+FLOW_FILES = ("flow/dispatch.md", "flow/spawn.md", "flow/track.md", "flow/accept.md", "flow/report.md", "flow/review.md",
+              "flow/integrate.md", "flow/wrapup.md", "flow/sub-orch.md", "codex/skills/drover/SKILL.md")
+# 编排者跑完哪条命令、接下来先读哪一份：(什么时候, 文件名)。main() 把它接在结果的 next / note 后面，watch 接在 worker 的 done / idle
+# 行尾。只提醒，不拦、不改退出码。统一在 main() 加，是因为 integrate、trial 自己会调 wt、deps，写在各命令里会漏进它们的结果。
+# prompt 不带：主会话也用它给编排者转答复；worker 开工都经过 brief --send，由它提醒。和主干目录、实际文件对不上时 test_orch.py 失败。
+FLOW_READS = {
+    "wt": (("装依赖、启动 agent、发任务书之前", "spawn.md"),),
+    "brief --send": (("追踪、处理弹窗之前", "track.md"),),
+    "watch 报告": (("报告写好了，验收之前", "accept.md"),),
+    "watch 摸底": (("摸底写好了，按第 5.1 节处理之前", "spawn.md"),),
+    "accept": (("写 rollup 的「需要你决定」「结论」和最终汇报之前", "report.md"), ("试集成、请用户批推送之前", "integrate.md")),
+    "accept --integration": (("写 rollup 的「需要你决定」「结论」和最终汇报之前", "report.md"),),
+    "trial": (("接着往下做之前", "integrate.md"),),
+    "integrate": (("接着往下做之前", "integrate.md"),),
+    "push": (("接着往下做之前", "integrate.md"),),
+    "review": (("处理复审结果之前", "review.md"),),
+    "cleanup": (("接着往下做之前", "wrapup.md"),),
+    "wrapup": (("接着往下做之前", "wrapup.md"),),
+}
 CLAUDE_DROVER_COMMAND = HOME / ".claude" / "commands" / "drover.md"
 CODEX_HOME = Path(os.environ.get("CODEX_HOME") or HOME / ".codex")
 CODEX_DROVER_SKILL = CODEX_HOME / "skills" / "drover" / "SKILL.md"
@@ -3838,7 +3859,8 @@ ORCH_SUB_KICKOFF = """你是任务 {slug} 的「子编排者」，由上层编�
 {host_notes}
 {rules_note}"""
 
-# 编排者被自动压缩后先重读哪几份（编排者、子编排者，两种宿主同一句；规则在 dispatch.md 编排者模式"你自己的上下文"）。
+# 编排者被自动压缩后先重读哪几份（编排者、子编排者，两种宿主同一句；规则在 dispatch.md 编排者模式"你自己的上下文"）：流程文档
+# 是主干加上正在走的那一步的那份，别的步骤的走到时再读。Codex 的附录 B 在技能里，由 codex_host_notes 另说一句。
 # 开场 prompt 里也写，是因为 Claude Code 压缩后重挂技能正文只留前 5,000 token（code.claude.com/docs/en/skills
 # #skill-content-lifecycle），dispatch.md 里那条规则在这之后、带不回来；Codex 编排者的流程文档是 shell 读进对话的，
 # 压缩时跟着对话一起换成摘要（Codex 文档没写压缩后重新带回读过的文件）。开场 prompt 是第一条用户消息，比读进来的文件更可能留在摘要里
@@ -3865,7 +3887,7 @@ def codex_host_notes() -> str:
         preload.append(f"{GLOBAL_CLAUDE_MD}（用户全局规则，里面的编码规范、git 规则同样适用）")
     if ORCH_MEMORY_INDEX and ORCH_MEMORY_INDEX.is_file():
         preload.append(f"{ORCH_MEMORY_INDEX}（主工作台的记忆索引，和任务相关的条目再读原文）")
-    lines = ["", "5. 你跑在 Codex 里，宿主相关的做法按 dispatch.md 末尾「附录 B：Codex」："]
+    lines = ["", f"5. 你跑在 Codex 里，宿主相关的做法按 {CODEX_DROVER_SKILL} 里的「附录 B：Codex」（被自动压缩后也重读它）："]
     if preload:
         lines.append("   - Codex 不会自动加载这些，开始前先读：" + "；".join(preload) + "。")
     lines += [
@@ -4144,14 +4166,14 @@ def cmd_orch_start(a: argparse.Namespace) -> dict:
     if not host["entry"].is_file():
         raise DroverError(f"{kind} 编排者要用 {host['entry_label']}，但 {host['entry']} 不存在："
                           f"先跑 {INSTALL_PY_CMD} --host {kind}")
+    docs = f"流程文档 {DISPATCH_DOC}（主干，加上它开头目录里你正在走的那一步的那份）"
     if parent:
         skill_args = f"--orch {a.slug} --parent {parent} {a.args or ''}".strip()
         template = ORCH_SUB_KICKOFF
-        docs = f"流程文档 {DISPATCH_DOC} 和 {DISPATCH_DOC.parent / 'sub-orch.md'}"
+        docs += f"和 {DISPATCH_DOC.parent / 'sub-orch.md'}"
     else:
         skill_args = f"--orch {a.slug} {a.args or ''}".strip()
         template = ORCH_KICKOFF
-        docs = f"流程文档 {DISPATCH_DOC}"
     kickoff = template.format(slug=a.slug, parent=parent, request=request, rollup=rollup, workspace=ORCH_CWD,
                               rules_note=host["rules_note"](),
                               load_skill=host["load_skill"].format(skill_args=skill_args),
@@ -5634,7 +5656,7 @@ PROMPT_HINTS = {
     "timeout": "herdr 在等待时间内没报出 agent 的新状态（少见，正常 1 秒内就有）：交给 watch 追踪，"
                "长时间不变成 working 再 herdr agent read 看屏幕。",
     "agent_prompt_stalled": "agent 没有开始工作：先 herdr agent read 看屏幕（常见是弹窗或输入框残留），处理后重发一次。",
-    "agent_blocked": "agent 停在审批或提问界面，prompt 没有发出去：先看屏幕，按第 7 节处理后再发。",
+    "agent_blocked": "agent 停在审批或提问界面，prompt 没有发出去：先看屏幕，处理后再发（编排者按 track.md 第 7 节）。",
 }
 # 发 prompt 只等到 agent 开工（实测）：herdr 的 --wait 默认只把 idle / done / blocked 当结束，agent 正常开工就
 # 一定等满 --timeout（实测 30.01 秒报 timeout）。加上 --until working，四种状态都写明（不依赖 herdr 怎么合并 --until
@@ -5916,7 +5938,7 @@ def brief_deps_section(worktrees: list, deps_files: list, warnings: list) -> str
 # 上下文快满时原地压缩接着做（用户定的，flow/dispatch.md 编排者模式"你自己的上下文"，编排者和 worker 同一条）：Claude Code、
 # Codex 快满时都会自动压缩，把前面的对话换成一段摘要，只在对话里说过的细节可能丢（code.claude.com/docs/en/glossary#compaction
 # "instructions given only in conversation may not"），留得住的是文件。所以 worker 边做边记进度文件，压缩后先重读任务书、
-# 编排者发来的文件（prompt --file 发的是内容、不带路径，靠 dispatch.md 第 5 节定的 <agent名>. 前缀找回来）和进度文件。
+# 编排者发来的文件（prompt --file 发的是内容、不带路径，靠 spawn.md 第 5 节定的 <agent名>. 前缀找回来）和进度文件。
 # 两种宿主一字不差（不看 kind）。放两处：约束里写全；完成协议里再写一句，因为它是 worker 最后还要做的事，压缩的摘要最可能
 # 带着它（报告路径和格式），进度文件的路径和"先重读"跟它放在一起更可能一起留下；写报告前对照进度文件，也能在交差前
 # 找回压缩时丢掉的约束。
@@ -6028,9 +6050,9 @@ def build_brief(a: argparse.Namespace, worktrees: list, task: str, evidence: lis
             parts.append("## 编码规范（用户全局规则；codex 不会自动加载，必须遵守）\n" + user_rules)
 
     # 篇幅要求和"对话里只回复路径"：实际见过报告写到 18.7KB、生成约 3 分钟，还要在对话里再写一遍。
-    # 编排者验收时自己重跑关键命令，verification 只要能对上命令和结果；报告文件找不到时让 worker 补写（第 6 节事件表）。
+    # 编排者验收时自己重跑关键命令，verification 只要能对上命令和结果；报告文件找不到时让 worker 补写（track.md 第 6 节事件表）。
     # root_cause 附证据位置：编排者按位置核对根因，不靠 worker 的自述；还要写"为什么"，只说哪一层不算根因。
-    # external_api_changes、db_changes：最终汇报固定列对外接口变更、数据库变更（dispatch.md"完成"的结论那一段），来源是这两项，
+    # external_api_changes、db_changes：最终汇报固定列对外接口变更、数据库变更（report.md"完成"的结论那一段），来源是这两项，
     # 编排者验收时对照 diff 核。worker 不执行迁移、不写共享库，所以数据写的是"你写的改数据的脚本、迁移"，不是"改过的数据"。
     repo_label = worktrees[0]["name"] if len(worktrees) == 1 else "<仓库名>"
     report = slug_dir / (a.name + '.md')
@@ -6433,6 +6455,7 @@ MAIN_REPEAT_MINUTES = 10
 WATCH_START_EVENTS = ("blocked", "api-error", "gone")
 WATCH_DESCRIPTION = f"""\
 轮询 agent 状态，启动时输出每个 agent 的当前状态，之后变化时输出一行 EVENT <名> <状态> @<时:分:秒>。
+worker 报 done / idle 时，时间后面再写先读哪一份流程文档（报告写好了是 accept.md，只有摸底文件是 spawn.md，都没有就不写）。
 状态是 herdr 的 working / blocked / done / idle / unknown，agent 退出是 gone；watch 会按屏幕改报或补报：
   released                herdr 里没有这个名字，它是被释放的 worker（drover release 或闲置自动释放：进程退了，pane 还在）：
                           不用处理，drover prompt / brief --send 发给它会自动续上。只在启动时和 --once 显示，done / idle
@@ -6660,6 +6683,19 @@ def watch_reports(shown: str, prev_shown: str, again: bool, once: bool, first_ro
     return prev_shown != shown or again
 
 
+def worker_reads(name: str, shown: str) -> str:
+    """worker 停下（done / idle）时接在 EVENT 行尾的提醒：先读哪一份流程文档。报告写好了是验收，只有摸底文件是处理摸底，两样都没有的
+    （没写报告就停了）按事件表处理，不提醒。没有 agent-start 记录的（复审、子编排者）不走这两步，也是空串。"""
+    record = find_agent_record(name) if shown in ("done", "idle") else None
+    if not record:
+        return ""
+    task = Path(record["path"]).parent
+    for step, wrote in (("watch 报告", f"{name}.md"), ("watch 摸底", f"{name}.survey.md")):
+        if (task / wrote).is_file():
+            return " " + flow_reads(step)
+    return ""
+
+
 def cmd_watch(a: argparse.Namespace) -> int:
     for name in a.agents:
         check_agent_name(name)
@@ -6799,7 +6835,7 @@ def cmd_watch(a: argparse.Namespace) -> int:
                 dialog_fps.pop(name, None)
             if watch_reports(shown, prev_shown, again, a.once, first_round):
                 # 带上时间，方便事后分开算"agent 实际耗时"和"编排者自己的耗时"。
-                print(f"EVENT {name} {shown} @{time.strftime('%H:%M:%S')}", flush=True)
+                print(f"EVENT {name} {shown} @{time.strftime('%H:%M:%S')}{worker_reads(name, shown)}", flush=True)
                 changed = changed or not first_round or shown in WATCH_START_EVENTS
             previous[name] = (status, shown)
             # rollup 事件单独一行，和 agent 状态那行互不影响（可以同时有 waiting-background(1) 和 rollup:完成）。
@@ -11571,7 +11607,7 @@ HEAVY_RUNS_FILE = "heavy-runs.jsonl"
 
 
 def run_log_for(top: str) -> tuple:
-    """worktree（git 顶层）的流水记在哪：(~/.drover/<slug>/heavy-runs.jsonl 或 None, 分支)。分支 task/<slug>…（第 3 节的条目分支、
+    """worktree（git 顶层）的流水记在哪：(~/.drover/<slug>/heavy-runs.jsonl 或 None, 分支)。分支 task/<slug>…（flow/spawn.md 第 3 节的条目分支、
     flow/integrate.md 的集成分支）按 task_owner 归任务；别的分支名、detached、任务目录不在、git 出错都返回 None，不记。"""
     try:
         branch = current_branch(top)
@@ -14515,8 +14551,8 @@ RELEASE_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 UPDATE_INSTALL_TIMEOUT = 900  # 秒：install 装 / 更新飞书插件最多要 600 秒
 UPDATE_CHECK_TIMEOUT = 300
 UPDATE_SHOW_COMMITS = 5
-# --dry-run 报这几个文件在要拉的范围里变没变：路由规则、安装脚本、编排流程。
-UPDATE_WATCH_FILES = ("flow/routing.md", "install.py", "flow/dispatch.md")
+# --dry-run 报这几个文件在要拉的范围里变没变：路由规则、安装脚本、编排者流程的几份。
+UPDATE_WATCH_FILES = ("flow/routing.md", "install.py", *FLOW_FILES)
 UPDATE_CMD = f"{DROVER_CMD} update"
 UPDATE_TMP_CLONE = "/tmp/drover-update"
 # 从 git clone 装 drover 的做法写在哪（包里的相对路径和小节名）：README 的「安装」一节只讲安装命令，不讲 git clone。
@@ -14815,13 +14851,18 @@ def update_check() -> dict:
     return info
 
 
+def flow_docs_changed(changed_files: list) -> bool:
+    """编排者流程变没变：主干、拆出去的每一份、Codex 入口都算。拆出去的是走到那一步才读的，正在跑的编排者会读到新的，也要让人知道。"""
+    return not set(FLOW_FILES).isdisjoint(changed_files)
+
+
 def update_next_steps(install: dict, changed_files: list) -> list:
     steps = []
     if "routing" in install["changed_keys"]:
         steps.append("主工作台 AGENTS.md 里的 drover 规则更新了：主会话跑 drover rules 读入改动就生效，不用 /clear"
                      "（也可以 /clear、Codex 用 /new，或新开会话）")
-    if "flow/dispatch.md" in changed_files:
-        steps.append("正在跑的编排者还按旧流程，新起的编排者用新流程")
+    if flow_docs_changed(changed_files):
+        steps.append("流程文档变了：正在跑的编排者已经读过的按旧的做，还没走到的步骤会读到新的；新起的用新流程")
     if not install["ok"]:
         steps.append(f"安装有失败项：按提示处理后重跑 {UPDATE_CMD}（装对的项会跳过）")
     return steps
@@ -15272,8 +15313,8 @@ def update_dry_text(res: dict) -> list:
     if res["behind"]:
         lines.append(f"落后 {res['behind']} 个提交：")
         lines += commit_lines(res["upstream_commits"])
-        watch = "、".join(f"{f} {'变了' if changed else '没变'}" for f, changed in res["watch_files"].items())
-        lines.append(f"这段范围里：{watch}")
+        changed = [f for f, one in res["watch_files"].items() if one]
+        lines.append("路由规则、安装脚本、编排者流程：" + ("、".join(f"{f} 变了" for f in changed) or "都没变"))
     elif res["status"] == "ahead":
         lines.append(f"没有要拉的；{update_ahead_note(res)}")
     elif res["status"] == "up_to_date":
@@ -15412,7 +15453,7 @@ def cmd_update(a: argparse.Namespace) -> int:
 #   update                   最近一次真的更新：from、to（完整 sha）、from_tag、to_tag（那个提交的版本号：发布包取清单里的，
 #                            git 取那个提交上的版本 tag，没有是 null；
 #                            旧记录没有）、count、titles（最多 5 条）、routing_changed（这次改了
-#                            AGENTS.md 里的区块）、flow_changed（编排者流程文档 flow/dispatch.md 变了：正在跑的编排者还按旧流程）、
+#                            AGENTS.md 里的区块）、flow_changed（编排者流程文档变了，FLOW_FILES 里哪一份都算）、
 #                            at、source（auto 后台自动更新 / manual 手动 drover update 换了跑着的版本；旧记录没有，当 auto）、
 #                            announced（主会话知道了没有：watch --main 报了、drover rules 读了都算；手动的跑的人看到了输出，
 #                            记 true）。上一次还没报就又更新了，并成一次（from、from_tag 留上一次的，announced 还是 false）
@@ -15609,7 +15650,7 @@ def merged_update(old: Any, res: dict, now: float, source: str) -> dict:
     new = {"from": res["before"], "to": res["after"], "from_tag": res.get("from_tag"), "to_tag": res.get("to_tag"),
            "count": commits["count"], "titles": list(commits["titles"]),
            "routing_changed": "routing" in res["install"]["changed_keys"],
-           "flow_changed": "flow/dispatch.md" in res["changed_files"], "at": now, "announced": False, "source": source}
+           "flow_changed": flow_docs_changed(res["changed_files"]), "at": now, "announced": False, "source": source}
     if isinstance(old, dict) and old.get("announced") is False and old.get("from"):
         new["from"], new["from_tag"] = old["from"], old.get("from_tag")
         new["count"] += int(as_float(old.get("count")) or 0)
@@ -16580,7 +16621,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="只看要更新什么，不装、不写文件。release 通道：只查发布页上最新的版本，报当前版本、最新版本、去掉 "
                         "--dry-run 会怎样（不下载，更新了什么在包里，报不了）。main 通道："
                         "会联网 git fetch（只更新 clone 的远端跟踪分支和版本 tag），报落后几个提交和标题、"
-                        "能不能快进、flow/routing.md / install.py / flow/dispatch.md 变没变；不快进、不跑 install")
+                        "能不能快进、路由规则 / install.py / 编排者流程的几份变没变；不快进、不跑 install")
     p.add_argument("--json", action="store_true",
                    help="输出一个 JSON 对象（给脚本 / agent 读：ok、更新前后的提交、新提交、install 改了的项、check 结果、"
                         "next_steps），代替默认的几行中文")
@@ -16688,6 +16729,33 @@ def accept_usage(a: argparse.Namespace) -> Optional[str]:
     return None
 
 
+def flow_step(a: argparse.Namespace) -> str:
+    """这条命令在 FLOW_READS 里叫什么。多数就是命令名；accept 分条目和集成；brief 不带 --send 时 worker 还没开工、cleanup --probe
+    删的是探测 worktree，都不进下一步，表里没有。"""
+    if a.command == "accept" and a.integration:
+        return "accept --integration"
+    if a.command == "brief" and a.send:
+        return "brief --send"
+    if a.command == "cleanup" and a.probe:
+        return "cleanup --probe"
+    return a.command
+
+
+def flow_reads(step: str) -> str:
+    """FLOW_READS 里这一步的提醒，路径写全。"""
+    reads = "；".join(f"{when}先读 {DISPATCH_DOC.parent / name}" for when, name in FLOW_READS[step])
+    return f"{reads}（读过、还在上下文里的不用再读）"
+
+
+def with_flow_reads(step: str, result: dict) -> dict:
+    """结果里加上这一步的提醒：有 next 接在它后面，没有 next 有 note 接在 note 后面，都没有就新增 next。"""
+    if step not in FLOW_READS:
+        return result
+    field = "note" if result.get("note") and not result.get("next") else "next"
+    said = result.get(field)
+    return {**result, field: (f"{said.rstrip('。')}。" if said else "") + flow_reads(step)}
+
+
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
@@ -16715,7 +16783,7 @@ def main() -> int:
             return cmd_update(args)
         if args.command == "start":
             return cmd_start(args)
-        result = HANDLERS[args.command](args)
+        result = with_flow_reads(flow_step(args), HANDLERS[args.command](args))
     except DroverError as exc:
         emit({"ok": False, "error": exc.message, **exc.extra})
         return 1

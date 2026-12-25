@@ -86,8 +86,9 @@ class WtSyncTests(WtSyncCase):
         self.assertEqual((Path(res["worktree_path"]) / "app" / "core.py").read_text(), "VALUE = 2\n")
 
     def test_up_to_date(self) -> None:
-        """主目录已是最新 → 不动，worktree 从 HEAD 起"""
+        """主目录已是最新 → 不动，worktree 从 HEAD 起；note 提醒接下来派 worker 先读 flow/spawn.md"""
         res = self.wt()
+        self.assert_reads(res["note"], "spawn.md")
         self.assertEqual(res["source_sync"]["status"], "up_to_date")
         self.assertEqual(res["source_sync"]["after"], self.old)
         self.assertEqual((res["head_sha"], res["base_ref"], res["warnings"]), (self.old, "HEAD", []))

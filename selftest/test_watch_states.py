@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import subprocess
 import sys
 import unittest
@@ -244,6 +245,30 @@ class WatchStateCliTests(DroverTestCase):
                                "EVENT ghost gone"])
         read = [c[2] for c in self.herdr_calls() if c[:2] == ["agent", "read"]]
         self.assertEqual(read, names[:9])
+
+    def test_done_worker_line_names_the_doc_to_read(self) -> None:
+        """worker 报 done / idle 时，行尾（时间后面，不另起一行）提醒先读哪一份流程文档：报告写好了 → accept.md；只有摸底文件 →
+        spawn.md；两样都没有、working、没有 agent-start 记录的（复审 agent、子编排者）→ 行和以前一样，时间后面什么都没有"""
+        task = self.state / "t1"
+        task.mkdir()
+        workers, others = ("reported", "surveyed", "nothing", "busy"), ("w1-rev", "sub")
+        for name in workers:
+            (task / f"{name}.agent.json").write_text(json.dumps({"name": name, "slug": "t1", "started_at": 1}))
+        for name in ("reported", "surveyed", "busy"):
+            (task / f"{name}.survey.md").write_text("摸底\n")
+        for name in ("reported", "busy", *others):
+            (task / f"{name}.md").write_text("=== DISPATCH RESULT ===\n")
+        self.set_agents(**{name: {"status": "done", "screen": NORMAL} for name in ("reported", "nothing", *others)},
+                        surveyed={"status": "idle", "screen": NORMAL}, busy={"status": "working", "screen": NORMAL})
+        out = self.drover("watch", "--once", *workers, *others).stdout
+        rows = {line.split()[1]: line for line in out.splitlines()}
+        self.assertEqual(events(out), ["EVENT reported done", "EVENT surveyed idle", "EVENT nothing done", "EVENT busy working",
+                                       "EVENT w1-rev done", "EVENT sub done"])
+        self.assertRegex(rows["reported"], r"^EVENT reported done @\d\d:\d\d:\d\d ")
+        self.assert_reads(rows["reported"], "accept.md")
+        self.assert_reads(rows["surveyed"], "spawn.md")
+        for name in ("nothing", "busy", *others):
+            self.assertRegex(rows[name], r" @\d\d:\d\d:\d\d$")
 
     def watch_until_change(self, before: dict, after: dict) -> tuple:
         """watch --until-event：先按 before 输出第一行，改成 after 后等它退出，返回 (退出码, 第一行事件, 之后的事件)。"""

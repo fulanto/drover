@@ -527,7 +527,8 @@ class ResumeTests(ReleaseCase):
         self.assertEqual([text for _, text in self.prompts()], ["第一轮", "第二轮"])
 
     def test_brief_send_resumes(self) -> None:
-        """brief --send 发给已释放的 worker：不写 --kind 时宿主取 worker 记录的（herdr 里暂时没有它），发之前先续上"""
+        """brief --send 发给已释放的 worker：不写 --kind 时宿主取 worker 记录的（herdr 里暂时没有它），发之前先续上；
+        发出去就开始追踪，next 提醒先读 flow/track.md"""
         wt = self.work / "app"
         self.init_repo(wt, {"a.py": "x = 1\n"})
         self.released_worker("w1", kind="codex", session="sess-cx")
@@ -538,6 +539,7 @@ class ResumeTests(ReleaseCase):
         out = self.cli("brief", "--slug", "s1", "--name", "w1", "--repo", str(wt), "--wt", str(wt), "--deps-json", str(deps),
                        "--task-file", str(task), "--goal", "自测目标", "--evidence", "跑一遍：通过", "--send")
         self.assertEqual((out["kind"], out["kind_source"]), ("codex", "record"))
+        self.assert_reads(out["next"], "track.md")
         self.assertEqual((out["sent"]["ok"], out["sent"]["resumed"]), (True, True))
         self.assertEqual(self.start_calls()[1][:2], ["resume", "sess-cx"])
         self.assertEqual([name for name, _ in self.prompts()], ["w1"])

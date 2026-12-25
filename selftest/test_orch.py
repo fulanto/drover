@@ -19,8 +19,9 @@ from pathlib import Path
 from typing import Optional
 
 from selftest_screens import CODEX_QUOTE_WORKING, IDLE_AFTER_START, QUOTE_NAMED, SUBAGENT_DIALOG
-from selftest_support import DROVER, ORCH_WINDOW_ARGS, DroverTestCase, no_main_rules_args, rollup_digest
+from selftest_support import DROVER, ORCH_WINDOW_ARGS, PKG, DroverTestCase, no_main_rules_args, rollup_digest
 
+FLOW = PKG / "flow"
 # 写完 rollup 还挂着 Monitor 的编排者（herdr 报 done，屏幕修正成 waiting-background(1)）
 MONITOR = """⏺ 两个 worker 都在干活，等 monitor 的事件。
 
@@ -107,23 +108,25 @@ class OrchStartTests(DroverTestCase):
 
     def test_kickoff_rereads_files_after_compaction(self) -> None:
         """上下文快满时原地压缩接着做（用户定的）：编排者、子编排者，claude、codex 的开场 prompt 都写被自动压缩后先重读
-        流程文档、request.md、状态文件和 rollup.md（技能正文压缩后只带回前 5,000 token，dispatch.md 里那条规则带不回来）；
-        两种宿主这一句逐字相同"""
+        流程文档（主干，加上目录里正在走的那一步的那份）、request.md、状态文件和 rollup.md（技能正文压缩后只带回前 5,000
+        token，dispatch.md 里那条规则带不回来）；两种宿主这一句逐字相同。codex 另有一句：附录 B 在技能文件里，压缩后也重读"""
         self.install_entries()
         (self.state / "t5").mkdir()
         (self.state / "t5" / "dispatch.md").write_text("# dispatch: t5\n")
-        flow = DROVER.parent.parent / "flow"
+        step = "加上它开头目录里你正在走的那一步的那份"
         sentences = {}
         for kind in ("claude", "codex"):
-            for slug, extra, docs in (("t4", (), f"流程文档 {flow / 'dispatch.md'}"),
-                                      ("t5-shop", ("--parent", "t5"), f"流程文档 {flow / 'dispatch.md'} 和 {flow / 'sub-orch.md'}")):
+            for slug, extra, docs in (("t4", (), f"流程文档 {FLOW / 'dispatch.md'}（主干，{step}）"),
+                                      ("t5-shop", ("--parent", "t5"),
+                                       f"流程文档 {FLOW / 'dispatch.md'}（主干，{step}）和 {FLOW / 'sub-orch.md'}")):
                 with self.subTest(kind=kind, slug=slug):
                     kickoff = self.orch_start(slug, "--kind", kind, *extra)["kickoff"]
                     want = (f"上下文快满了不用停下：被自动压缩后（对话开头变成一段摘要），先重读{docs}、{self.request}、"
                             f"状态文件 ~/.drover/{slug}/dispatch.md 和 {self.state / slug / 'rollup.md'}，再接着做")
                     self.assertIn(want, kickoff)
                     self.assertNotIn("80%", kickoff)
-                    sentences[kind, slug] = next(line for line in kickoff.splitlines() if "被自动压缩后" in line)
+                    self.assertEqual(f"{self.codex_skill} 里的「附录 B：Codex」（被自动压缩后也重读它）" in kickoff, kind == "codex")
+                    sentences[kind, slug] = next(line for line in kickoff.splitlines() if "上下文快满了" in line)
         for slug in ("t4", "t5-shop"):
             self.assertEqual(sentences["claude", slug], sentences["codex", slug], slug)
 
@@ -1114,6 +1117,58 @@ class PromptTests(DroverTestCase):
                                 "--kind", "claude", "--dry-run")
         self.assertEqual(orch["planned"][-1], f"herdr agent prompt orch-t9 <开场 prompt> {' '.join(self.UNTIL)} "
                                               f"--timeout {d.PROMPT_TIMEOUT_MS}")
+
+
+class FlowDocsTests(DroverTestCase):
+    """编排者的流程文档：主干 flow/dispatch.md（开场整份读）和走到那一步才读的几份。"""
+
+    TRUNK_LIMIT = 25_000  # 字符。开场和每次自动压缩后都整份读主干，按步骤拆开就是为了让它小
+    NOT_STEPS = {"dispatch.md", "routing.md", "coding-rules.md"}  # 主干自己；主会话的路由规则；brief 自动追加给 worker 的编码规范
+    ROW_RE = re.compile(r"^\| (.+?) \| `~/\.drover/pkg/flow/([a-z-]+\.md)` \| (.+?) \|$", re.M)
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.trunk = (FLOW / "dispatch.md").read_text()
+
+    def test_trunk_stays_small(self) -> None:
+        """主干不超过上限"""
+        self.assertLessEqual(len(self.trunk), self.TRUNK_LIMIT,
+                             f"flow/dispatch.md 有 {len(self.trunk)} 字符，超过上限 {self.TRUNK_LIMIT}：新规则放进对应步骤的那一份"
+                             "（看主干开头的目录），主干只留全程都要守的和摸底、出计划要用的")
+
+    def test_index_matches_files(self) -> None:
+        """主干开头的目录：每一行的文件都在；flow/ 下除了 NOT_STEPS 每一份都在目录里、只出现一行；目录在核心原则之前（自动压缩后
+        Claude Code 只带回技能正文的前 5,000 token）；除了目录，主干正文在对应的位置也写了先读它"""
+        index, _, rest = self.trunk.partition("**核心原则**")
+        names = [name for _, name, _ in self.ROW_RE.findall(index)]
+        self.assertEqual(sorted(names), sorted({p.name for p in FLOW.glob("*.md")} - self.NOT_STEPS))
+        self.assertEqual([n for n in names if f"~/.drover/pkg/flow/{n}" not in rest], [])
+        self.assertLess(len(index), 3_000)
+
+    def test_reminders_point_into_index(self) -> None:
+        """命令输出里提醒先读的每一份（FLOW_READS）都在目录里；目录里除了 sub-orch.md（起之前就要读，没有命令进入那一步）都有命令提醒"""
+        names = {name for _, name, _ in self.ROW_RE.findall(self.trunk)}
+        reads = {name for steps in self.load_drover().FLOW_READS.values() for _, name in steps}
+        self.assertEqual(names - reads, {"sub-orch.md"})
+        self.assertEqual(reads - names, set())
+
+    def test_section_numbers_survive(self) -> None:
+        """拆开以后节号不变：正文按"第 N 节"引用的每一节，在主干有标题（原文或占位），内容在哪一份只有一处"""
+        heads = {name: set(re.findall(r"^#{2,3} (?:.*?、)?(\d(?:\.\d)?)[. ]", (FLOW / name).read_text(), re.M))
+                 for name in ("spawn.md", "track.md", "accept.md", "report.md")}
+        self.assertEqual(heads, {"spawn.md": {"3", "3.1", "3.2", "4", "5", "5.1"}, "track.md": {"6", "6.2", "7"},
+                                 "accept.md": {"6.1"}, "report.md": {"9"}})
+        titles = " ".join(line for line in self.trunk.splitlines() if line.startswith("#"))
+        for number in ("0", "1", "1.1", "2", "3", "4", "5", "5.1", "6", "6.1", "6.2", "7", "8", "9", "9.1"):
+            self.assertRegex(titles, rf"(?<![\d.]){re.escape(number)}(?:\.? )", number)
+
+    def test_codex_appendix_in_skill(self) -> None:
+        """附录 B 只有 Codex 用：在 drover 技能里，主干只留一句指过去"""
+        skill = (PKG / "codex" / "skills" / "drover" / "SKILL.md").read_text()
+        self.assertIn("\n## 附录 B：Codex\n", skill)
+        self.assertIn("drover watch --until-event --timeout 1500", skill)
+        self.assertNotIn("--until-event --timeout", self.trunk)
+        self.assertIn("~/.codex/skills/drover/SKILL.md", self.trunk.partition("## 附录 B：Codex")[2])
 
 
 class ResidueTests(unittest.TestCase):

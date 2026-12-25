@@ -317,6 +317,7 @@ class WrapupTests(WrapupCase):
                          ["- 停了的本地服务", "- 已删", "- 保留"])
         self.assertNotIn("\n## 数据库\n", text)
         self.assertIn("对外接口变更、数据库变更和执行情况", res["next"])
+        self.assert_reads(res["next"], "wrapup.md")
         self.assertEqual(res["draft"]["path"], str(draft))
         self.assertGreater(res["draft"]["todo"], 0)
         self.assertEqual(res["checks"][0]["upstream"], "origin/main")

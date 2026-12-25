@@ -24,9 +24,11 @@ class PushTests(IntegrationCase):
 
     def test_no_upstream_change_pushes_and_verifies(self) -> None:
         """上游没有新提交 → 推送，ls-remote 核对远端就是 HEAD，推送记进任务的 pushes.jsonl（不再写进集成状态），记录里带着
-        覆盖它的整体检查（检查的提交、树）；再跑一次没有要推的"""
+        覆盖它的整体检查（检查的提交、树）；再跑一次没有要推的。整体检查的 next 提醒先读 report.md，push 的提醒先读 integrate.md"""
+        self.assert_reads(self.check(self.wt)["next"], "report.md")
         head = self.head(self.wt)
         res = self.push(self.wt)
+        self.assert_reads(res["next"], "integrate.md")
         self.assertTrue(res["pushed"])
         self.assertTrue(res["verified"])
         self.assertEqual(res["remote_sha"], head)

@@ -2196,12 +2196,12 @@ footer.end { margin-top: 64px; font-size: 13px; color: var(--muted); display: fl
     <p class="eyebrow">宿主差异</p>
     <h2>换个宿主，差在哪几处</h2>
   </header>
-  <div class="prose"><p>流程正文 <code>flow/dispatch.md</code> 只写一份，两边共用；宿主不同的做法放在文末附录 A（Claude Code）和附录 B（Codex）。差别集中在这几处：</p></div>
+  <div class="prose"><p>流程正文 <code>flow/dispatch.md</code> 只写一份，两边共用；宿主不同的做法放在附录 A（Claude Code，在正文末尾）和附录 B（Codex，在 <code>codex/skills/drover/SKILL.md</code>）。差别集中在这几处：</p></div>
   <div class="table-wrap">
     <table class="t-hosts">
       <thead><tr><th></th><th><span class="host-cc">Claude Code</span>（附录 A）</th><th><span class="host-cx">Codex</span>（附录 B）</th></tr></thead>
       <tbody>
-        <tr><td>技能入口</td><td>Skill 工具加载 <code>drover</code>（也就是 <code>/drover</code> 命令）和 <code>herdr</code></td><td><code>$drover</code> 只是一层壳，让它去读流程正文；herdr 技能是 <code>$herdr</code></td></tr>
+        <tr><td>技能入口</td><td>Skill 工具加载 <code>drover</code>（也就是 <code>/drover</code> 命令）；<code>herdr</code> 要直接操作 herdr 时才加载</td><td><code>$drover</code> 只是一层壳，让它去读流程正文；herdr 技能是 <code>$herdr</code>，同样到要用时才加载</td></tr>
         <tr><td>规则和记忆</td><td>全局规则、主工作台的 <code>CLAUDE.md</code>（引用 <code>@AGENTS.md</code>）自动加载</td><td><code>AGENTS.md</code> 自动加载；全局规则和记忆索引要开始前先读</td></tr>
         <tr><td>主会话追踪编排者</td><td>后台 Bash 挂 <code>watch --main --until-event</code>，有事才退出、叫醒主会话，处理完再挂；被宿主结束时退回 Monitor</td><td>后台命令退出时不会叫醒对话：会话刚开始的第一条消息先跑 <code>board --json</code>，要主会话处理的先处理，追踪不在（<code>drover.wake</code> 是 <code>missing</code>）就把 <code>watch --main --wake</code> 挂在后台终端里（一直跑着，有事经飞书插件往主会话送一句话叫醒它；多起一次也不会多一个），之后的消息不先查看板；追踪断了靠看板的“接上”，收到后再查一遍、重新挂；叫醒不了时退回每条消息先跑 <code>board --json</code>、你说“盯着”才 <code>watch --main --until-event --timeout 600</code> 阻塞等待（exec_command 启动、write_stdin 轮询到退出）</td></tr>
         <tr><td>编排者追踪 worker</td><td>Monitor 跑 <code>watch</code>，每来一行 EVENT 被唤醒，到期重新挂</td><td><code>watch --until-event --timeout 1500</code> 阻塞等待，exec_command 启动、write_stdin 轮询到退出</td></tr>
@@ -2396,7 +2396,7 @@ footer.end { margin-top: 64px; font-size: 13px; color: var(--muted); display: fl
     <p class="eyebrow">几条原则</p>
     <h2>赶羊的几条规矩</h2>
   </header>
-  <div class="prose"><p>上面各节的做法，背后是这几条规矩。它们写在编排者的流程正文 <code>flow/dispatch.md</code>（主干；集成推送、收尾清理、子编排者、复审拆在同目录的几份里，走到那一步再读）和主会话的路由规则 <code>flow/routing.md</code> 里，编排者、主会话每次都照着做。</p></div>
+  <div class="prose"><p>上面各节的做法，背后是这几条规矩。它们写在编排者的流程正文 <code>flow/dispatch.md</code>（主干；派 worker、追踪、验收、写给用户、集成推送、收尾清理、子编排者、复审拆在同目录的几份里，走到那一步再读）和主会话的路由规则 <code>flow/routing.md</code> 里，编排者、主会话每次都照着做。</p></div>
   <div class="borrow">
     <div>
       <h3>一个任务一个编排者</h3>
@@ -2450,8 +2450,12 @@ footer.end { margin-top: 64px; font-size: 13px; color: var(--muted); display: fl
       <pre class="code"><code>drover/
 ├── bin/drover           <span class="cm"># drover CLI，Python 标准库</span>
 ├── flow/
-│   ├── dispatch.md      <span class="cm"># 流程主干 + 附录 A / B</span>
-│   ├── integrate.md     <span class="cm"># 走到那一步才读：集成与推送</span>
+│   ├── dispatch.md      <span class="cm"># 流程主干 + 附录 A</span>
+│   ├── spawn.md         <span class="cm"># 走到那一步才读：派 worker</span>
+│   ├── track.md         <span class="cm"># 同上：追踪、阻塞决策</span>
+│   ├── accept.md        <span class="cm"># 同上：验收</span>
+│   ├── report.md        <span class="cm"># 同上：写给用户</span>
+│   ├── integrate.md     <span class="cm"># 同上：集成与推送</span>
 │   ├── wrapup.md        <span class="cm"># 同上：收尾与清理</span>
 │   ├── sub-orch.md      <span class="cm"># 同上：子编排者</span>
 │   ├── review.md        <span class="cm"># 同上：复审</span>
@@ -2459,7 +2463,7 @@ footer.end { margin-top: 64px; font-size: 13px; color: var(--muted); display: fl
 ├── profiles/            <span class="cm"># 团队 profile</span>
 ├── third_party/         <span class="cm"># herdr 钉的版本和许可证、ub-mode</span>
 ├── codex/skills/drover/
-│   └── SKILL.md         <span class="cm"># Codex 入口壳</span>
+│   └── SKILL.md         <span class="cm"># Codex 入口 + 附录 B</span>
 ├── hooks/
 │   └── cd_git_guard.py  <span class="cm"># cd+git 拦截 hook</span>
 ├── install.sh           <span class="cm"># 安装入口：curl 下来跑时</span>

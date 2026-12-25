@@ -823,6 +823,24 @@ class BoardDroverTests(AutoUpdateCase):
         self.assertIsNone(d.manual_update_change(dict(res, after=SHA_A), SHA_A, None))
         self.assertIsNone(d.manual_update_change({"before": SHA_A}, None, None))  # 被挡住：没有 after
 
+    def test_flow_changed_covers_split_docs(self) -> None:
+        """编排者流程变没变看主干、拆出去的每一份和 Codex 入口（附录 B 在里面）：哪一份变了都记 flow_changed、下一步里都提醒；
+        路由规则、编码规范、别的文件变了不算"""
+        d = self.load_drover()
+        others = {"flow/routing.md", "flow/coding-rules.md"}
+        flow = {f"flow/{p.name}" for p in (PKG / "flow").glob("*.md")} - others | {"codex/skills/drover/SKILL.md"}
+        self.assertEqual(len(flow), 10)
+        install = {"changed_keys": [], "ok": True}
+        for name in sorted(flow | others | {"docs/usage.md"}):
+            with self.subTest(name):
+                res = {"before": SHA_A, "after": SHA_B, "new_commits": {"count": 1, "titles": ["t1"]},
+                       "changed_files": ["README.md", name], "install": install}
+                self.assertIs(d.merged_update(None, res, 1.0, "auto")["flow_changed"], name in flow)
+                steps = d.update_next_steps(install, res["changed_files"])
+                self.assertEqual(len(steps), int(name in flow), steps)
+                if steps:
+                    self.assertIn("还没走到的步骤会读到新的", steps[0])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

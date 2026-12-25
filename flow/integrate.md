@@ -2,7 +2,7 @@
 
 这一份是编排者流程主干（`~/.drover/pkg/flow/dispatch.md`）第 9.1 节拆出来的，走到这一步时读：所有条目验收通过、要请用户批推送之前（先做下面的"试集成"）；主会话转达了用户提交 / 推送的明确要求（带用户原话）时；你是子编排者、条目验收都通过要请上层批推送时，或收到上层转达的"提交推送"时；`wt` / `integrate` 因为"新一轮的起点"核实不过被拒时（看文末"新一轮的起点"）。
 
-**推送只有一条路**：按条目提交 → `drover integrate` 建集成 worktree → `accept --integration` 整体检查 → 迁移 → `drover push`。用户授权之前不提交：条目验收（主干第 6.1 节）都通过后，先做一次试集成（下一节），把各条目没提交的改动在最新上游上叠起来、跑和正式集成同样的整体检查，结果写进请用户批推送的 rollup；试集成永远不推，推送照旧只走上面这条路。
+**推送只有一条路**：按条目提交 → `drover integrate` 建集成 worktree → `accept --integration` 整体检查 → 迁移 → `drover push`。用户授权之前不提交：条目验收（accept.md 第 6.1 节）都通过后，先做一次试集成（下一节），把各条目没提交的改动在最新上游上叠起来、跑和正式集成同样的整体检查，结果写进请用户批推送的 rollup；试集成永远不推，推送照旧只走上面这条路。
 
 ## 试集成（请用户批推送之前；不提交、永不推）
 
@@ -20,8 +20,8 @@
    - 起点带着目标分支没有的提交（`foreign`）：和 integrate 一样交用户定（`--target` 还是 `--carry-base`）；定了 `--carry-base` 的不做试集成，批推送后直接正式集成、在集成 worktree 上整体检查。
    - 重跑时和上次对得上的步骤不重叠（全对上就什么都不动，`applied` 为空）；某个条目之后又改了（发回 worker 修过），从它那一步起重叠，叠完之后在试集成里做过的改动先存成 `saved_fixes` 的 patch（`git -C <试集成WT> apply --3way <patch>` 打回去）。上游之后又动了不换起点（`upstream_moved`，已解的冲突不白解）；要在最新上游上重来加 `--restart`。
 2. **合并才有的修正**：只有合在一起才需要的改动（比如一个条目删了另一个条目还在调的函数）：能归到某个条目的发回那个条目的 worker 改，改完重跑 `trial`；两边都在才能改的，直接在试集成 worktree 里改（不提交）。重跑 `trial` 时 `fixes` 列出叠完之后改过的文件。
-3. **整体检查**：命令和下面正式集成第 3 步一样，只是 `--wt` 换成试集成 worktree、存档换成 `accept-trial-<仓库名>.json`（`trial` 返回的 `next` 里有）。结论记进试集成状态：检查的是工作区整体状态写成的树（没提交，不是 HEAD 的树）；还没叠完、有没解决的冲突时不检查。没过就照主干第 6.1 节发回对应条目的 worker（或者改合并修正），重跑 `trial` 再检查。
-4. **写进请用户批推送的 rollup**："需要你决定"里问推送那一条带上"验证"：一行试集成的整体检查（命令 → 结果 → 编排者重跑 → `accept-trial-<仓库名>.json`，写明试集成的树：`integration_check.tree` 的短 sha），一行解了哪些冲突（`resolved`：哪个条目、哪些文件、怎么合的），一行合并才有的修正（`fixes`，没有写"无"），一行"复杂度、重复"（重复取这次整体检查的 `duplicates`），写法同主干"编排者模式"的"验证"。然后照常标"等你决定"问推送；主会话转达前按这几行审（routing.md"转达前先审"第 5 条），没有试集成的会打回。
+3. **整体检查**：命令和下面正式集成第 3 步一样，只是 `--wt` 换成试集成 worktree、存档换成 `accept-trial-<仓库名>.json`（`trial` 返回的 `next` 里有）。结论记进试集成状态：检查的是工作区整体状态写成的树（没提交，不是 HEAD 的树）；还没叠完、有没解决的冲突时不检查。没过就照 accept.md 第 6.1 节发回对应条目的 worker（或者改合并修正），重跑 `trial` 再检查。
+4. **写进请用户批推送的 rollup**："需要你决定"里问推送那一条带上"验证"：一行试集成的整体检查（命令 → 结果 → 编排者重跑 → `accept-trial-<仓库名>.json`，写明试集成的树：`integration_check.tree` 的短 sha），一行解了哪些冲突（`resolved`：哪个条目、哪些文件、怎么合的），一行合并才有的修正（`fixes`，没有写"无"），一行"复杂度、重复"（重复取这次整体检查的 `duplicates`），写法同 report.md 的"验证"。然后照常标"等你决定"问推送；主会话转达前按这几行审（routing.md"转达前先审"第 5 条），没有试集成的会打回。
 5. **批了之后**：照下面第 1–5 步正式集成。按条目提交时把条目 worktree 里的改动全部提交（和试集成叠的那份一样），integrate 遇到试集成里解过的同一个冲突（同一份提交、摘之前的树也一样）就按试集成解过的直接还原、接着摘（返回 `replayed`），不用再解。integrate 返回的 `trial` 写明集成完的树和试集成验过的树对不对得上（`matches_head`、`differs`）：对得上就跳过第 3 步的整体检查，push 认试集成的检查（`check_from: trial`）；只差合并修正时按返回的 `next` 补一个"集成修正"提交（`git -C <集成WT> restore --source=<试集成的树> --staged --worktree :/` 再提交），树就相等了；差的不止这些（批了之后条目又改过）就照第 3 步跑（照传同一份命令，drover 按试集成那一遍补跑）。
 6. 试集成 worktree 留着，收尾时 `cleanup --slug` 和别的 worktree 一起核实、清掉（没提交的内容都在推上去的分支里才删）；不推了、要提前丢掉的用 `cleanup --slug <slug> --probe --wt <试集成WT>`（先存 patch）。
 
@@ -36,16 +36,16 @@
    ~/.drover/bin/drover integrate --repo <仓库> --slug <slug> --target <上游分支> --from task/<slug>-<条目1> --from task/<slug>-<条目2> ...
    ```
 
-   脚本先 fetch，再从最新的 `origin/<上游分支>` 建集成 worktree（已有这个目标的就复用），按 `--from` 的顺序摘每个条目分支起点（主干第 3.1 节 `wt` 记的）之后、集成分支里还没有的提交，最后装依赖。可以重复执行。每个（仓库，目标分支）一个集成 worktree：同一轮推第二条分支只换 `--target`，脚本自动另建 `task/<slug>-<目标>`（`branch_note` 写明）。建、复用、"已应用"怎么核实见 docs/reference.md 的 integrate。看返回：
+   脚本先 fetch，再从最新的 `origin/<上游分支>` 建集成 worktree（已有这个目标的就复用），按 `--from` 的顺序摘每个条目分支起点（spawn.md 第 3.1 节 `wt` 记的）之后、集成分支里还没有的提交，最后装依赖。可以重复执行。每个（仓库，目标分支）一个集成 worktree：同一轮推第二条分支只换 `--target`，脚本自动另建 `task/<slug>-<目标>`（`branch_note` 写明）。建、复用、"已应用"怎么核实见 docs/reference.md 的 integrate。看返回：
    - 起点带着目标分支没有的提交（条目从别的分支起、主检出有没推的本地提交）→ `ok: false`、一个都不摘，列出这些提交（`foreign`）和两种做法，写进 rollup 交用户定：`--target <起点那条线>`，或 `--carry-base "<用户的原话或理由>"` 带上；没有起点记录的旧条目照旧摘、`warnings` 提示，`picked` 逐个核对。
    - 遇到冲突就停下，返回冲突文件：在集成 worktree 里解完 → `git -C <集成WT> add <文件>` → `git -C <集成WT> -c core.editor=true cherry-pick --continue` → 再跑一次同样的 integrate。试集成里解过的同一个冲突不停，按试集成解过的还原、接着摘（`replayed`，状态里记 `replayed_from_trial`）。不要 `--abort`，要放弃某个提交先写明理由；abort / reset 过（HEAD 没前进）的冲突提交重跑时会重摘、列在 `abandoned`。cherry-pick 没能开始（git 直接拒绝、没有冲突文件，比如集成 worktree 里有会被覆盖的未跟踪文件）时状态记 `failed`、报错带 git 的输出：把挡路的原因处理掉后重跑同样的 integrate，会重试这个提交。
    - 做过试集成的看 `trial`：`matches_head: true` 是集成完的树就是试集成验过的树，第 3 步跳过；`false` 时 `differs` 列出差的文件，怎么补见上面"试集成"第 5 步（返回的 `next` 也写了）。
    - 目标分支远端还没有（新建远程分支，比如按日期建的 release）→ `ok: false`：从哪条分支建写进 rollup 交用户定，定了加 `--create-from <远端>/<源分支>`，push 照常核对和记录。
    - 新建集成 worktree 时同样核实起点含这个任务上一轮推到远端的提交（返回里有 `round_check`，见文末"新一轮的起点"）；`--from` 的条目分支里已有的不算缺（一轮推两条分支时第二条集成的就是同一批条目提交，条目 worktree 用 `--carry` 带上过的也在条目分支里）。还缺 → `ok: false`、不建，交用户定：加 `--carry "<理由>"` 先带上再摘条目，或者 `--target` 改回上一轮的分支。
-   - `source_sync` / `warnings` 和主干第 3.1 节一样看；`base` 是下一步整体检查的 `--base`；`source_workspace_opened` 记进状态文件。
-3. **整体检查一次**（集成完的树等于试集成验过的树时跳过：push 认试集成的检查，见第 5 步）：`drover accept --wt <集成WT> --base <base> --save <slug>/accept-integrate-<仓库名>.json --brief --integration --verify "<tsc>" --verify "<build>" --verify-baseline "<全量测试>" [--verify-baseline "<lint>"] [--verify "<i18n 等仓库门禁>"]`，放后台跑（见附录）。这份命令（试集成第 3 步是同一份）之后每次再跑都**照传同一份完整的**，不自己挑子集：每条这一遍全量跑、补跑还是沿用由 drover 按检查记录定（下面"再跑检查"）。vitest 整套里才出现的偶发失败会自动复核（主干第 6.1 节）。`--integration` 不建图、不跑 crapper，改由 dryer 扫全仓找重复；它还把检查的提交、树和过没过记进集成状态（返回的 `integration_check`），第 5 步 push 按它核对，所以整体检查一定带 `--integration`、在干净的（都提交了的）集成 worktree 上跑。
+   - `source_sync` / `warnings` 和 spawn.md 第 3.1 节一样看；`base` 是下一步整体检查的 `--base`；`source_workspace_opened` 记进状态文件。
+3. **整体检查一次**（集成完的树等于试集成验过的树时跳过：push 认试集成的检查，见第 5 步）：`drover accept --wt <集成WT> --base <base> --save <slug>/accept-integrate-<仓库名>.json --brief --integration --verify "<tsc>" --verify "<build>" --verify-baseline "<全量测试>" [--verify-baseline "<lint>"] [--verify "<i18n 等仓库门禁>"]`，放后台跑（见附录）。这份命令（试集成第 3 步是同一份）之后每次再跑都**照传同一份完整的**，不自己挑子集：每条这一遍全量跑、补跑还是沿用由 drover 按检查记录定（下面"再跑检查"）。vitest 整套里才出现的偶发失败会自动复核（accept.md 第 6.1 节）。`--integration` 不建图、不跑 crapper，改由 dryer 扫全仓找重复；它还把检查的提交、树和过没过记进集成状态（返回的 `integration_check`），第 5 步 push 按它核对，所以整体检查一定带 `--integration`、在干净的（都提交了的）集成 worktree 上跑。
    - 有前后依赖的加 `--serial` 逐条跑，比如某条门禁要读 build 的产物，或者两条命令会写同一个产物目录。
-   - **重复**（`duplicates`，dryer，相似度 ≥ 0.8）：只留至少一边碰到这次改动行的重复对（`duplicates.pairs`，`文件:起-止` 两两一对；`candidates` 是全仓一共几对）。每一对要么合并，要么在汇报里写不合并的理由，发回对应条目的 worker 改或让它补理由；没碰到改动的旧重复不管。`duplicates.ok: false` 带 `error`（"测不了：…"）**不算不通过**，状态文件记一行，同时写进汇报"验证"里"复杂度、重复"那一行（写法见主干"编排者模式"的"验证"一段）；`skipped: true` 是开关关了，那一行写"关了"。
+   - **重复**（`duplicates`，dryer，相似度 ≥ 0.8）：只留至少一边碰到这次改动行的重复对（`duplicates.pairs`，`文件:起-止` 两两一对；`candidates` 是全仓一共几对）。每一对要么合并，要么在汇报里写不合并的理由，发回对应条目的 worker 改或让它补理由；没碰到改动的旧重复不管。`duplicates.ok: false` 带 `error`（"测不了：…"）**不算不通过**，状态文件记一行，同时写进汇报"验证"里"复杂度、重复"那一行（写法见 report.md 的"验证"一段）；`skipped: true` 是开关关了，那一行写"关了"。
 
    **和基线比**（`--verify-baseline`）：仓库基线本来就有失败的命令（常见是全量测试、lint；具体哪些，看仓库规范或 playbook）放 `--verify-baseline`，不放 `--verify`。命令通过就和普通 verify 一样；失败时脚本和 `--base` 比失败条目，只看有没有新增（基线上重跑哪些文件、缓存，见 docs/reference.md 的 accept）：
    - 没有新增失败 → 判通过，`note` 写明"失败 N 条全部是基线上本来就有的"，`baseline.fixed` 列出这次修好的（只统计重跑了的文件）；
@@ -61,7 +61,7 @@
    - 认不出补跑方式的照原样跑（原因"照原样跑：认不出补跑方式"）：包脚本（`bun run test`、`pnpm lint`）看不到里面是什么，**要自动补跑就把命令写成直接调用的** `bunx vitest run`、`bunx eslint <范围>`；pytest、自定义脚本都照原样跑。
    - **补跑的限制**：`vitest related` 只沿 import 关系找测试，直接读文件的测试（源码守卫、读 fixture / 迁移 / SQL / JSON 的、快照这类）不会被选中，补跑的 vitest 条目都带这句说明（`--brief` 里也有）。这不影响"和上游比没有新增失败"：上游带来的问题在上游上一样失败；会漏的只是第一遍全量之后我们自己改的代码碰到这类测试，下一次全量会查出来。拿不准时加 `--full`：这一遍全部照原样跑（dryer 也重跑），记成新的全量。
    - 有没提交的改动时这一遍照原样全量跑、照记，但不当之后补跑的依据（push 也不认），所以整体检查都在提交之后跑。
-4. **迁移**（有数据库迁移的仓库）：整体检查通过后、推送前执行。先看授权：仓库规范或仓库 playbook 没写编排者可以执行迁移的（主干第 7 节的例外），执行迁移属于第 7 节"必须升级"，先问用户。有授权时（仓库写了，或用户这次答应了）按仓库写的迁移步骤做（主干第 2 节第 1 步的 `AGENTS.md` / `CLAUDE.md` 和 `drover playbook --repo <仓库>`：怎么改名、在哪个环境执行、执行前后核对什么、执行记录写到哪、生产怎么上），和下面不同的以仓库为准；仓库没写步骤的按下面的默认步骤。生产只走发布流程，不在本地执行（第 7 节）。
+4. **迁移**（有数据库迁移的仓库）：整体检查通过后、推送前执行。先看授权：仓库规范或仓库 playbook 没写编排者可以执行迁移的（track.md 第 7 节的例外），执行迁移属于第 7 节"必须升级"，先问用户。有授权时（仓库写了，或用户这次答应了）按仓库写的迁移步骤做（主干第 2 节第 1 步的 `AGENTS.md` / `CLAUDE.md` 和 `drover playbook --repo <仓库>`：怎么改名、在哪个环境执行、执行前后核对什么、执行记录写到哪、生产怎么上），和下面不同的以仓库为准；仓库没写步骤的按下面的默认步骤。生产只走发布流程，不在本地执行（第 7 节）。
    1. **定时间戳**：迁移文件名带时间戳的，执行前一刻按仓库现有文件名的格式定时间戳，`git mv` 改名并提交（这时还没推送），改完立即执行；一批多条的，每条都这样一条条来。提前写好或手工取整的时间戳，可能排在这期间别人已执行的迁移前面，文件名顺序和账本里的执行顺序就对不上了。
    2. **试跑**：先在事务里执行一遍再回滚，确认能跑通。数据库不支持事务里的 DDL 时（MySQL 的 DDL 会隐式提交，回滚不了）跳过这一步，在执行记录里写明。
    3. **执行**。
@@ -90,4 +90,4 @@
 - 传没传都一样：建之前核实上一轮推到远端的提交在起点里（同一条分支看祖先；换了分支按补丁内容比，挑过去的也算）。不过 → `ok: false`、不建，`error` 可以直接转给用户：缺哪几个提交（短 sha、标题、什么时候推到哪条分支）和两种做法（`missing` / `choices` 是结构化的同样内容）。写进 rollup"需要你决定"交用户定（两个选项，名字就用引号里的）："带上这些提交"，在新分支上起：重跑加 `--carry "<用户的原话或理由>"`，新 worktree 建好后先按顺序 cherry-pick 它们（`head_sha` 即 BASE_SHA 在它们之后；理由和带上的提交记进 `<slug>/carry.jsonl`；冲突时停在那个提交上，解完 `git -C <WT> -c core.editor=true cherry-pick --continue` 接着摘剩下的）；"在旧分支上接着改"：`--base <远端>/<上一轮的分支>`。
 - 远端换过地址（比如仓库从一个托管搬到另一个，新地址上是重建的历史）：推送记录记着推送时的地址 `remote_url`，和现在同名 remote 的地址不同、或者这个 remote 已经没了的，算**推到了别处**：不拿来定起点（"推过两条以上"也只看推到这里的）、不拿来核实，也不会进 `--carry`（那些提交本来就不在新远端里，带上就是把那边的提交搬进现在的仓库）。它们列在 `round_check.other_remote`，`warnings` 里有一句，汇报里提。全推到了别处时起点照第一轮的规则定；有的推到这里时照常核实推到这里的。地址怎么比见 docs/reference.md 的 wt；对不上的结果只是不核实、给提示，不挡人。
 - 旧版本记的推送没有 `remote_url`，照旧当作推到现在这个远端核实。缺的提交（`missing` 或 `unknown`）来自这种记录时，拒绝的 `error` 末尾多一段说明：remote 之后换过地址的话这些提交本来就不在新远端里，**不要 `--carry`**；在记录所在的文件里给这几条补上 `"remote_url": "<当时的地址>"` 再重跑，就按推到别处处理。结构化的在 `no_remote_url`（时间、`upstream`、记录所在文件的完整路径 `file`：`pushes.jsonl` 或旧的 `integrate-*.json`、现在的地址）。remote 换没换过、当时是哪个地址，问用户确认后再补，不要猜。有 `remote_url` 的记录缺提交是真的漏了，报错照上面一条，没有这段。
-- 没有推送记录（第一轮）：起点照主干第 3.1 节，不变；复用已有 worktree 不核实。`base_from` 非空表示起点是按推送记录定的，汇报里提一句；`round_check.status` 各个值见 docs/reference.md 的 wt。`--dry-run` 不 fetch，按本地记录预测（`round_check.would_refuse`）。
+- 没有推送记录（第一轮）：起点照 spawn.md 第 3.1 节，不变；复用已有 worktree 不核实。`base_from` 非空表示起点是按推送记录定的，汇报里提一句；`round_check.status` 各个值见 docs/reference.md 的 wt。`--dry-run` 不 fetch，按本地记录预测（`round_check.would_refuse`）。

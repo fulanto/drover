@@ -493,6 +493,7 @@ class CleanupTests(CleanupCase):
         self.assertTrue(a.is_dir() and integ.is_dir())
         self.assertTrue(self.has_branch(f"task/{SLUG}-a") and self.has_branch(f"task/{SLUG}"))
         self.assertIn("去掉 --dry-run", res["next"])
+        self.assert_reads(res["next"], "wrapup.md")
 
     def test_probe_saves_patches_then_removes(self) -> None:
         """--probe：本地独有的提交存成 format-patch、没提交和没被忽略的未跟踪改动存成 diff（到任务目录），存成了再删；
@@ -505,6 +506,7 @@ class CleanupTests(CleanupCase):
         (busy / "x.txt").write_text("x\n")
         self.set_agents(**{"c1-probe2": {"status": "working", "cwd": str(busy)}})
         res = self.cleanup("--probe", "--wt", str(pr), "--wt", str(busy))
+        self.assert_reads(res["next"])  # 删探测 worktree 不是收尾，不提醒读 wrapup.md
         e = self.by_path(res)
         self.assertEqual((e[pr]["result"], e[pr]["force"]), ("removed", True))
         patches = {p["kind"]: Path(p["path"]) for p in e[pr]["patches"]}

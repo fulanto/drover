@@ -134,4 +134,4 @@ drover 记着主会话"载入时"的规则（`~/.drover/main-rules.json`：会�
 
 - 不因为有任务在跑就推迟更新：几乎一直有编排者活着，推迟了就几乎永远更新不了。
 - 它们的下一条 `drover` 命令跑的就是新代码：发布包是 `~/.drover/pkg` 换了指向，link 模式是 clone 原地快进，copy 模式是 install 重写了副本。已经在跑的 Python 进程（`watch`、`heavy`、`accept`）是旧代码，跑完为止；发布包留着上一版的目录，就是给它们读的。
-- `flow/dispatch.md`（主干）变了的，正在跑的编排者照旧按它上下文里的旧流程做，新起的用新流程。拆出去的几份（`integrate.md`、`wrapup.md`、`sub-orch.md`、`review.md`）是走到那一步时现读的，正在跑的编排者读到的就是新版；"流程变了"的提示（`flow_changed`）只看主干。所以 CLI 必须向后兼容，见[开发约定](development.md#开发约定)。
+- 编排者流程变了的（`flow_changed`：主干 `flow/dispatch.md`，拆出去的 `spawn.md`、`track.md`、`accept.md`、`report.md`、`review.md`、`integrate.md`、`wrapup.md`、`sub-orch.md`，和 Codex 入口 `codex/skills/drover/SKILL.md`，变了哪一份都算）：正在跑的编排者已经读过的按旧的做，还没走到的步骤会读到新的；新起的用新流程。以前只看主干，因为那时大部分流程都在主干里；现在派 worker、追踪、验收、汇报的规则都拆出去了，只看主干会漏报。所以 CLI 必须向后兼容，见[开发约定](development.md#开发约定)。

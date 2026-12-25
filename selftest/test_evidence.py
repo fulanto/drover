@@ -70,6 +70,7 @@ class BriefEvidenceTests(EvidenceTestBase):
         out = self.brief("--evidence", "相关测试全过", "--evidence-cmd", "pytest tests/test_ok.py -q",
                          "--evidence-cmd", "tsc --noEmit", "--evidence", "登录页手动走一遍")
         path = self.slug_dir / "w1.evidence.json"
+        self.assertNotIn("next", out)  # 没带 --send，worker 还没开工：不提醒读追踪那份
         self.assertEqual(out["evidence_file"], str(path))
         data = json.loads(path.read_text())
         self.assertEqual((data["slug"], data["agent"], data["worktree"], data["base"]),
@@ -157,7 +158,7 @@ class BriefEvidenceTests(EvidenceTestBase):
 class AcceptEvidenceTests(EvidenceTestBase):
     def test_accept_name_runs_evidence_and_saves_per_agent(self) -> None:
         """accept --slug --name：证据命令当 verify 跑（排在前面，和 --verify 字面相同的只跑一次），默认存 accept-<agent>.json，
-        摘要给四个数和每条证据的结论；accept-summary 读存档给同样的结论"""
+        摘要给四个数和每条证据的结论；accept-summary 读存档给同样的结论；next 提醒接下来先读哪两份，存档里没有这一句"""
         self.brief("--evidence", "相关测试全过", "--evidence-cmd", "pytest tests/test_ok.py -q",
                    "--evidence", "回归用例通过", "--evidence-cmd", "pytest tests/test_a.py -q",
                    "--evidence", "登录页手动走一遍")
@@ -175,6 +176,8 @@ class AcceptEvidenceTests(EvidenceTestBase):
         self.assertFalse(ev["items"][1]["commands"][0]["ok"])
         archive = json.loads(saved.read_text())
         self.assertEqual((archive["agent"], archive["slug"]), ("w1", SLUG))
+        self.assert_reads(res["next"], "report.md", "integrate.md")
+        self.assertNotIn("next", archive)
         summary = self.drover_json("accept-summary", str(saved))
         self.assertEqual(summary["evidence"], ev)
 
@@ -218,6 +221,7 @@ class ReviewArchiveTests(EvidenceTestBase):
             "worktree_path": "/elsewhere", "verify": [{"command": "eslint src", "ok": True, "exit_code": 0}]}))
         res = self.review()
         self.assertTrue(res["ok"], res)
+        self.assert_reads(res["next"], "review.md")
         self.assertEqual(res["accept_json"], str(self.slug_dir / "accept-w1.json"))
         self.assertIn("`tsc --noEmit` 通过", res["prompt"])
         self.assertNotIn("eslint", res["prompt"])

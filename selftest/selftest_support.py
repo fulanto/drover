@@ -21,6 +21,7 @@ import io
 import json
 import math
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -260,6 +261,12 @@ class DroverTestCase(unittest.TestCase):
     def assert_fake_herdr(self) -> None:
         """PATH 里的 herdr 是假的（真 herdr 连本机 server，会动到真实 pane）。"""
         self.assertEqual(shutil.which("herdr", path=self.env["PATH"]), str(self.fakebin / "herdr"))
+
+    def assert_reads(self, text: str, *names: str) -> None:
+        """text（命令输出的 next / note、watch 的一行）提醒编排者先读的流程文档正好是 flow/ 下的 names（按顺序），文件都在。"""
+        paths = re.findall(r"先读 (/\S+\.md)", text)
+        self.assertEqual(paths, [str(PKG / "flow" / name) for name in names], text)
+        self.assertEqual([p for p in paths if not Path(p).is_file()], [])
 
     # ---- 执行 bin/drover
 

@@ -78,7 +78,7 @@ claude 的编排者和 worker 都用 Opus（1M 上下文），在 `acceptEdits` 
 5. 按证据验收：脚本在 worktree 里重跑相关测试、类型检查、lint（退出码 0 却一个测试都没真跑，比如没找到测试文件、全部跳过，不算通过），建图看风险和没有测试覆盖的函数，读 diff 看是否改在产生问题的那一层、新增的特例和兜底有没有依据，不只看 worker 的自述。不通过就把缺口发回去补。
 6. 写 rollup 汇报，停下来等你。
 
-流程细节在 [`flow/dispatch.md`](../flow/dispatch.md)（编排者读的主干，每个任务都走的部分），集成推送、收尾清理、子编排者、复审各拆成一份（[`flow/integrate.md`](../flow/integrate.md)、[`flow/wrapup.md`](../flow/wrapup.md)、[`flow/sub-orch.md`](../flow/sub-orch.md)、[`flow/review.md`](../flow/review.md)），编排者走到那一步时再读；图解在 [`docs/architecture.html`](architecture.html)。
+流程细节在 [`flow/dispatch.md`](../flow/dispatch.md)（编排者开场读的主干：全程都要守的和摸底、出计划要用的），派 worker、追踪、验收、写给用户、集成推送、收尾清理、子编排者、复审各拆成一份（[`flow/spawn.md`](../flow/spawn.md)、[`flow/track.md`](../flow/track.md)、[`flow/accept.md`](../flow/accept.md)、[`flow/report.md`](../flow/report.md)、[`flow/integrate.md`](../flow/integrate.md)、[`flow/wrapup.md`](../flow/wrapup.md)、[`flow/sub-orch.md`](../flow/sub-orch.md)、[`flow/review.md`](../flow/review.md)），编排者走到那一步时再读；图解在 [`docs/architecture.html`](architecture.html)。
 
 ## 查进度
 
@@ -200,4 +200,4 @@ rollup 的状态：
 - 主会话派发时**不用**加载 `$drover`：按路由规则写 `request.md`、跑 `orch-start` 就够了。`$drover` 是给编排者用的：完整读流程主干，拆出去的几份走到那一步再读，主会话读了白占上下文。
 - 脚本启动 codex 主会话、编排者、worker、复审时都会带 `--no-daemon`（codex 的界面默认连一个共享后台服务，命令在后台服务里跑、用的是后台服务启动时的环境，不是 agent 所在窗格的：官方 [app-server-daemon/README.md](https://github.com/openai/codex/blob/main/codex-rs/app-server-daemon/README.md) 原文 "Shared clients use the environment inherited when the daemon started"；带上它，命令在 agent 自己的窗格里跑）、`--no-alt-screen`（输出留在滚动缓冲区，`herdr agent read` 才读得到）和 `-c check_for_update_on_startup=false`（有新版本时不弹升级框、不卡在启动上；升级你自己来），不用你管。
 
-以上以 [`flow/dispatch.md`](../flow/dispatch.md) 的附录 B 和 `bin/drover` 为准。
+以上以 [`codex/skills/drover/SKILL.md`](../codex/skills/drover/SKILL.md) 的附录 B 和 `bin/drover` 为准。

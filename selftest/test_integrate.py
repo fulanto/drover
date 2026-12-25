@@ -45,7 +45,8 @@ class IntegrateTests(IntegrationCase):
 
     def test_builds_from_latest_upstream_and_picks_items(self) -> None:
         """先 fetch、从最新上游建集成 worktree，按 --from 顺序 cherry-pick 两个条目；状态、依赖记录在状态目录；
-        next 提示的整体检查带 --integration（push 按它记下的结论核对）"""
+        next 提示的整体检查带 --integration（push 按它记下的结论核对），后面接着提醒先读 flow/integrate.md；里面自己建
+        worktree、装依赖的那几步不带 wt 的提醒"""
         a = self.item("a", {"app/a.py": "A = 1\n"})
         b = self.item("b", {"app/b.py": "B = 1\n"})
         latest = self.upstream_commit("upstream docs", {"docs/guide.md": "guide\n"})
@@ -56,6 +57,8 @@ class IntegrateTests(IntegrationCase):
         self.assertEqual(res["skipped"], [])
         self.assertFalse(res["reused"])
         self.assertIn("--integration", res["next"])
+        self.assert_reads(res["next"], "integrate.md")
+        self.assertNotIn("spawn.md", json.dumps(res))
         wt = Path(res["worktree_path"])
         self.assertEqual(wt.parent, self.home / ".herdr" / "worktrees" / self.REPO)
         self.assertEqual(self.head(wt, "HEAD~2"), latest)

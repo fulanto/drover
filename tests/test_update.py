@@ -445,7 +445,10 @@ class UpdateDryRunTests(UpdateTestBase):
         self.assertTrue(out["ok"], dump(out))
         self.assertEqual((out["dry_run"], out["status"], out["behind"]), (True, "behind", 2))
         self.assertEqual(out["upstream_commits"], {"count": 2, "titles": ["readme 改了", "routing 改了"]})
-        self.assertEqual(out["watch_files"], {"flow/routing.md": True, "install.py": False, "flow/dispatch.md": False})
+        changed = {f for f, one in out["watch_files"].items() if one}
+        self.assertEqual(changed, {"flow/routing.md"})
+        self.assertLessEqual({"install.py", "flow/dispatch.md", "flow/accept.md", "codex/skills/drover/SKILL.md"},
+                             set(out["watch_files"]))
         self.assertTrue(out["can_fast_forward"])
         self.assertNotIn("install", out)
         self.assertEqual(self.head(self.clone), head)
